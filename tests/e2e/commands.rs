@@ -338,14 +338,14 @@ fn events_are_lines_with_the_local_time_or_what_came() {
 }
 
 /// Waits for a client and reads its request.
-fn accept(listener: &UnixListener) -> UnixStream {
+pub fn accept(listener: &UnixListener) -> UnixStream {
     listener.set_nonblocking(true).unwrap();
     let (stream, _) = eventually("a client", || listener.accept().ok());
     stream.set_nonblocking(false).unwrap();
     stream
 }
 
-fn request(stream: &UnixStream) -> Value {
+pub fn request(stream: &UnixStream) -> Value {
     let mut line = String::new();
     BufReader::new(stream).read_line(&mut line).unwrap();
     serde_json::from_str(&line).unwrap()

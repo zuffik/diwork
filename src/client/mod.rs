@@ -53,6 +53,10 @@ const QUIET: Duration = Duration::from_secs(5);
 /// more than 20 s, and some more are for a machine that is busy.
 const RESTARTS_WITHIN: Duration = Duration::from_secs(30);
 
+/// How long a nested command waits for one answer of a coordinator that is there. It
+/// usually takes milliseconds, so this one hangs.
+const ANSWERS_WITHIN: Duration = Duration::from_secs(30);
+
 /// Prints a message of diwork. Whoever does not listen misses it.
 pub fn say(message: &str) {
     let _ = io::stderr().write_all(format!("diwork: {message}\n").as_bytes());
@@ -148,12 +152,21 @@ impl Conn {
     }
 
     /// Asks again if the coordinator is restarted meanwhile, for a nested command. Only for
-    /// what may be asked twice.
+    /// what may be asked twice. Fails if there is no answer although the coordinator is
+    /// there.
     async fn ask_patiently(&mut self, socket: &Path, request: Request) -> anyhow::Result<Response> {
-        let begin = Instant::now();
+        let mut gone_since = None;
         loop {
-            match self.ask(request.clone()).await {
-                Err(e) if may_be_restarting(&e) && begin.elapsed() < RESTARTS_WITHIN => {}
+            let answer = timeout(ANSWERS_WITHIN, self.ask(request.clone())).await;
+            let answer = answer.with_context(|| {
+                let limit = ANSWERS_WITHIN.as_secs();
+                format!("the coordinator has not answered within {limit} s, although it is running")
+            })?;
+            match answer {
+                Err(e)
+                    if may_be_restarting(&e)
+                        && gone_since.get_or_insert_with(Instant::now).elapsed()
+                            < RESTARTS_WITHIN => {}
                 answer => return Ok(answer?),
             }
             // One that closes every connection must not be asked all the time.

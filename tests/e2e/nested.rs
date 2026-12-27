@@ -1,8 +1,10 @@
 //! diwork called by a command that diwork runs. Each of these would wait for its own
 //! outer run if it were queued: they share a directory.
 
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 
+use super::commands::{accept, request};
 use super::*;
 
 /// Runs `script` as the outer command. In it, `$diwork` is the program.
@@ -201,6 +203,122 @@ fn a_nested_call_waits_for_a_coordinator_that_is_being_restarted() {
     place.start("coordinator");
     let ended = client.end();
     assert_eq!(ended.out(), "here\n0\nthere\n0\n", "{ended:?}");
+}
+
+/// A coordinator to play, which has an active run in `work`.
+struct Played {
+    place: Place,
+    listener: UnixListener,
+    status: Value,
+    run: String,
+}
+
+impl Played {
+    fn new() -> Played {
+        let place = Place::running();
+        std::fs::create_dir(place.path("other")).unwrap();
+        let outer = outer(&place, &[], WAIT_FOR_GO);
+        let run = place.until_state("running")["run"].as_str().unwrap().into();
+        let status = place.ask(json!({"type": "status"}));
+        // Nobody else may connect.
+        for service in ["runner", "coordinator"] {
+            place.end(service, SIGKILL);
+        }
+        drop(outer);
+        let socket = place.path("state/diwork.sock");
+        std::fs::remove_file(&socket).unwrap();
+        let listener = UnixListener::bind(socket).unwrap();
+        Played {
+            place,
+            listener,
+            status,
+            run,
+        }
+    }
+
+    fn nested(&self, dir: &str) -> Client {
+        let mut command = self.place.diwork();
+        command.args([dir, "echo ran"]).env("DIWORK_RUN", &self.run);
+        Client::start(command)
+    }
+
+    /// The next connection, once it has asked for this.
+    fn asked(&self, kind: &str) -> UnixStream {
+        let stream = accept(&self.listener);
+        assert_eq!(request(&stream)["type"], kind);
+        stream
+    }
+
+    fn tell_status(&self, mut stream: &UnixStream) {
+        writeln!(stream, "{}", self.status).unwrap();
+    }
+
+    /// A nested client that has asked for `other` when the coordinator goes away.
+    fn left_alone(self) -> (Place, Client) {
+        let client = self.nested("other");
+        let stream = self.asked("status");
+        self.tell_status(&stream);
+        assert_eq!(request(&stream)["type"], "nest");
+        std::fs::remove_file(self.place.path("state/diwork.sock")).unwrap();
+        drop(self.listener);
+        drop(stream);
+        // It has to notice that.
+        std::thread::sleep(MOMENT);
+        (self.place, client)
+    }
+}
+
+#[test]
+fn a_nested_client_whose_command_never_started_says_goodbye_only_for_a_moment() {
+    let (_place, client) = Played::new().left_alone();
+    let begin = Instant::now();
+    client.signal(SIGTERM);
+    let ended = client.end();
+    assert!(begin.elapsed() < Duration::from_secs(5), "{ended:?}");
+    assert_eq!((ended.code, ended.out()), (Some(143), ""));
+    assert!(ended.err().contains("cannot reach the coordinator"));
+}
+
+#[test]
+fn a_second_signal_ends_the_goodbye_of_a_nested_client() {
+    let (_place, client) = Played::new().left_alone();
+    client.signal(SIGTERM);
+    // Two at once would count as one.
+    std::thread::sleep(MOMENT / 2);
+    client.signal(SIGINT);
+    let ended = client.end();
+    assert_eq!((ended.code, ended.out()), (Some(143), ""));
+    // It did not come to that.
+    assert!(!ended.err().contains("cannot reach"), "{ended:?}");
+}
+
+#[test]
+fn a_coordinator_that_never_answers_fails_a_nested_call_after_a_while() {
+    let played = Played::new();
+    let first = played.nested("work");
+    let _no_status = played.asked("status");
+    let second = played.nested("other");
+    let no_nest = played.asked("status");
+    played.tell_status(&no_nest);
+    assert_eq!(request(&no_nest)["type"], "nest");
+    for client in [first, second] {
+        let ended = client.end();
+        ended.failed_with("the coordinator has not answered within 30 s");
+    }
+}
+
+#[test]
+fn the_time_for_a_restart_begins_when_the_coordinator_is_gone() {
+    let played = Played::new();
+    let client = played.nested("work");
+    for pause in [28, 4] {
+        let stream = played.asked("status");
+        std::thread::sleep(Duration::from_secs(pause));
+        drop(stream);
+    }
+    played.tell_status(&played.asked("status"));
+    let ended = client.end();
+    assert_eq!((ended.code, ended.out()), (Some(0), "ran\n"), "{ended:?}");
 }
 
 #[test]
