@@ -289,6 +289,7 @@ fn lost_record(order: u64, run: RunId, json: ValueRef, now: SystemTime) -> RunRe
         reason: Some("what was stored about it is damaged".into()),
         incomplete: false,
         cancel: None,
+        nested: Vec::new(),
     }
 }
 
@@ -353,6 +354,7 @@ mod tests {
             reason: None,
             incomplete: false,
             cancel: None,
+            nested: Vec::new(),
         }
     }
 

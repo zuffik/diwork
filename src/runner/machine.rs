@@ -20,6 +20,7 @@ use crate::runner::health::Health;
 use crate::runner::leftovers::{RunsFile, SavedRun, end_processes};
 use crate::runner::procs::{Proc, ProcSource};
 use crate::runner::runlog::LogWriter;
+use crate::runner::scope::Scope;
 
 /// Between two looks when nothing else asks for one.
 const LOOK_EVERY: Duration = Duration::from_secs(2);
@@ -30,6 +31,8 @@ pub struct Machine {
     /// Held only for a moment, as the service waits for it.
     eyes: Mutex<Eyes>,
     report: watch::Sender<RunnerReport>,
+    /// Directory of the scopes of all runs.
+    scopes: PathBuf,
 }
 
 struct Eyes {
@@ -53,6 +56,7 @@ impl Machine {
         file: RunsFile,
     ) -> Machine {
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let scopes = file.scopes();
         let eyes = Eyes {
             procs,
             health,
@@ -72,6 +76,7 @@ impl Machine {
             cfg,
             eyes: Mutex::new(eyes),
             report: watch::Sender::new(nothing_seen),
+            scopes,
         }
     }
 
@@ -188,6 +193,7 @@ impl Machine {
             nice: cfg.nice,
             shared: &cfg.shared,
             grace,
+            scope: Some(Scope::of_run(&self.scopes, &run)),
         };
         let running = spawn(submit, &settings, Output::Log(log, grew), owned)?;
         let (pid, start) = (running.pid, running.start);
@@ -221,7 +227,8 @@ impl Machine {
         self.look().await;
         let saved = self.eyes.lock().await.saved();
         let mine = saved.into_iter().filter(|saved| saved.run == run).collect();
-        end_processes(mine, &self.cfg.shared, grace, |_| {}).await;
+        end_processes(mine, &self.cfg.shared, &self.scopes, grace, |_| {}).await;
+        Scope::of_run(&self.scopes, run).remove();
     }
 }
 

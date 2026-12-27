@@ -1030,6 +1030,75 @@ fn a_coordinator_that_hangs_is_replaced_and_the_runner_left_for_later() {
 }
 
 #[test]
+fn an_installation_sees_a_run_with_nested_commands_as_active() {
+    let place = Place::new();
+    let launchd = Launchd::installed(&place);
+    std::fs::create_dir(place.path("other")).unwrap();
+    let start = || {
+        let nested = "touch started; until [ -e ../work/go ]; do sleep 0.05; done; echo in";
+        let mut command = place.diwork();
+        command.args(["work", &format!("\"$diwork\" ../other '{nested}'; echo $?")]);
+        command.env("diwork", binary());
+        let client = Client::start(command);
+        let started = place.path("other/started");
+        eventually("the nested command", || started.exists().then_some(()));
+        std::fs::remove_file(started).unwrap();
+        let run = place.until_state("running")["run"].clone();
+        (client, run.as_str().unwrap().to_string())
+    };
+    let queue = || {
+        let ended = place.client(["--detach", "other", "true"]).end();
+        assert_eq!(ended.code, Some(0), "{ended:?}");
+    };
+    let waits = |outer: &str| {
+        let reason = format!("directory in use by {outer} on box");
+        eventually(&reason, || {
+            let runs = place.runs();
+            let run = runs.last().unwrap();
+            assert_eq!(run["state"], "queued", "{run}");
+            (run["waiting_for"] == *reason).then_some(())
+        });
+    };
+
+    let (client, run) = start();
+    for act in [
+        &|| launchd.install(Runner) as Result<(), String>,
+        &|| launchd.uninstall(Runner),
+        &|| launchd.uninstall(Coordinator),
+    ] as [&dyn Fn() -> Result<(), String>; 3]
+    {
+        let error = act().unwrap_err();
+        assert!(error.contains(&run), "{error}");
+        assert_eq!(launchd.changes(), NOTHING);
+    }
+    queue();
+    waits(&run);
+    // The program is another one now, so the runner is left for later. The nested
+    // command goes on, and the new coordinator still knows its directory.
+    another_program(&launchd);
+    launchd.install(Coordinator).unwrap();
+    assert_eq!(launchd.changes(), [OUT_COORDINATOR, UP_COORDINATOR]);
+    assert!(launchd.told().contains(&run));
+    waits(&run);
+    place.go();
+    let ended = client.end();
+    assert_eq!((ended.code, ended.out()), (Some(0), "in\n0\n"), "{ended:?}");
+    is_over(&place);
+
+    // Force ends it as a whole, which frees the directory.
+    std::fs::remove_file(place.work("go")).unwrap();
+    let (client, run) = start();
+    queue();
+    waits(&run);
+    launchd.install_with(Runner, true).unwrap();
+    assert!(launchd.told().contains(&format!("ending {run}")));
+    assert_ne!(client.end().code, Some(0));
+    eventually("the run that waited", || {
+        (place.runs().last().unwrap()["state"] == "finished").then_some(())
+    });
+}
+
+#[test]
 fn the_copy_is_known_by_its_content() {
     let place = Place::new();
     let launchd = Launchd::installed(&place);

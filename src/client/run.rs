@@ -28,7 +28,7 @@ use crate::proto::{Request, Response, RunId, RunInfo, RunState};
 const GIVE_UP: Duration = Duration::from_secs(10 * 60);
 /// How long the client, told to end, tries to say so to the coordinator. Without
 /// having heard it, that one cancels the run when the client does not come back.
-const HEARD_WITHIN: Duration = Duration::from_secs(10);
+pub(super) const HEARD_WITHIN: Duration = Duration::from_secs(10);
 /// How long the client stays after it was told to end. Longer than a runner takes
 /// to end a command that does not want to: 10 s, and 5 s more.
 const LEAVE_WITHIN: Duration = Duration::from_secs(20);
@@ -45,11 +45,9 @@ pub async fn run(prepared: Prepared) -> anyhow::Result<i32> {
     if let Request::Submit(submit) | Request::Why(submit) = &request
         && let Some(outer) = nested::outer(&mut conn, submit, &machine).await?
     {
-        // Nothing of the coordinator is needed any more, and it may restart.
-        drop(conn);
         return match request {
-            Request::Submit(submit) => nested::run(*submit, &outer, &machine).await,
-            Request::Why(submit) => nested::why(&submit, &outer, &machine),
+            Request::Submit(submit) => nested::run(*submit, &outer, &machine, conn, &socket).await,
+            Request::Why(submit) => nested::why(&submit, &outer, &machine, conn).await,
             _ => unreachable!("checked above"),
         };
     }

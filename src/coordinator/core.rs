@@ -10,7 +10,7 @@ use std::time::Duration;
 use anyhow::bail;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use super::model::{Effect, Input, Now, Timing};
+use super::model::{Effect, Input, Nested, Now, Timing};
 use super::state::State;
 use super::store::{Damaged, Store};
 use crate::proto::{
@@ -88,6 +88,17 @@ pub enum Missing {
     Unknown,
     /// It has ended, and what is stored about it cannot be read.
     Damaged,
+}
+
+/// Why a command must not run inside of a run.
+pub enum NotNested {
+    Missing(Missing),
+    NotRunning,
+    /// Another run uses the directory.
+    InUse {
+        run: RunId,
+        runner: String,
+    },
 }
 
 /// How far a run is, for those who follow it.
@@ -350,6 +361,43 @@ impl Core {
             inner.apply(Input::Cancel(run.into()))?;
         }
         Ok(going)
+    }
+
+    /// Counts a directory as used by a command inside of `run`, or with `why` only says
+    /// whether it could. Checked and done in one step, as the lock is held.
+    pub fn nest(
+        &self,
+        run: &str,
+        nested: Nested,
+        why: bool,
+    ) -> Result<Result<(), NotNested>, Stopped> {
+        let mut inner = self.lock()?;
+        match inner.info(run)? {
+            Ok((info, _)) if info.state.is_active() => {}
+            Ok(_) => return Ok(Err(NotNested::NotRunning)),
+            Err(missing) => return Ok(Err(NotNested::Missing(missing))),
+        }
+        if let Some((run, runner)) = inner.state.other_in(run, &nested.used) {
+            return Ok(Err(NotNested::InUse { run, runner }));
+        }
+        let state = &inner.state;
+        // Its own directory is its own until its end anyway.
+        let is_known = state.is_in(run, &nested.used) || state.has_nested(run, &nested.id);
+        if !why && !is_known {
+            let run = run.into();
+            inner.apply(Input::Nested { run, nested })?;
+        }
+        Ok(Ok(()))
+    }
+
+    /// Changes nothing if there is no such command, or not any more.
+    pub fn nest_end(&self, run: &str, id: String) -> Result<(), Stopped> {
+        let mut inner = self.lock()?;
+        if inner.state.has_nested(run, &id) {
+            let run = run.into();
+            inner.apply(Input::NestEnded { run, id })?;
+        }
+        Ok(())
     }
 
     /// Whether there is such a runner.

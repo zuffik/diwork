@@ -327,7 +327,7 @@ fn matches(rule: &ExternalRule, p: &Proc) -> bool {
 
 /// Which of `procs` are shared programs or were started by one, seen from a run with
 /// this main process. `known` are those found earlier.
-pub(super) fn shared_among(
+pub(crate) fn shared_among(
     procs: &[Proc],
     names: &[String],
     known: &[(i32, u64)],

@@ -14,6 +14,7 @@ use crate::proto::RunId;
 use crate::runner::exec::{KILL_PATIENCE, is_same, is_shared, look_again, may_signal};
 use crate::runner::external::Tracker;
 use crate::runner::procs;
+use crate::runner::scope::{self, Scope};
 use crate::runner::trouble::Trouble;
 
 /// A run and its processes: nothing of its command or environment.
@@ -46,6 +47,11 @@ impl RunsFile {
             written: None,
             trouble: Trouble::default(),
         }
+    }
+
+    /// The directory for the scopes of the runs.
+    pub fn scopes(&self) -> PathBuf {
+        self.path.with_file_name("scopes")
     }
 
     /// The runs of a runner that crashed. A damaged file must not keep the next
@@ -104,15 +110,18 @@ pub async fn end_leftovers(file: &mut RunsFile, shared: &[String], grace: Durati
     let runs = file.load();
     // Kept up to date meanwhile: once a process has ended, its children could no
     // longer be told from others, should this be interrupted.
-    end_processes(runs, shared, grace, |runs| file.save(runs)).await;
+    let scopes = file.scopes();
+    end_processes(runs, shared, &scopes, grace, |runs| file.save(runs)).await;
+    scope::remove(&scopes);
 }
 
 /// Ends the known processes of `runs` and all that they started. Processes that
 /// were not seen to belong to one of the runs get no signal. `found` hears what
-/// belongs to them before each signal.
+/// belongs to them before each signal. `scopes` is the directory of their scopes.
 pub async fn end_processes(
     mut runs: Vec<SavedRun>,
     shared: &[String],
+    scopes: &Path,
     grace: Duration,
     mut found: impl FnMut(Vec<SavedRun>),
 ) {
@@ -123,6 +132,13 @@ pub async fn end_processes(
         run.owned.retain(|(pid, _)| may_signal(*pid));
         let id = run.run.clone();
         tracker.resume_run(id, run.pid, run.start, &run.owned, &run.shared);
+    }
+    // Before the look that finds who gets the signal, as in `exec`.
+    for run in &runs {
+        // Without it, some processes get the signal more than once.
+        if let Err(e) = Scope::of_run(scopes, &run.run).mark() {
+            eprintln!("diwork: cannot tell nested commands about their end: {e}");
+        }
     }
     let begin = Instant::now();
     let mut termed = false;

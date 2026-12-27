@@ -59,7 +59,7 @@ last one is complete:
 
 | Request | Its answer is complete after |
 |---|---|
-| `status`, `why`, `cancel`, `drain`, `hold` | one message |
+| `status`, `why`, `cancel`, `drain`, `hold`, `nest`, `nest_end` | one message |
 | `submit` with `detach` | one message |
 | `submit` without `detach`, `attach` | the last `run`, or an `error` instead of the first message |
 | `logs` | `log_end` or `error` |
@@ -456,7 +456,8 @@ The task:
 it is.
 
 `submit` always queues. It is the program `diwork` that runs a command directly when it is
-called inside of a run, and the socket does not hear of that command.
+called inside of a run. The socket hears of that command only with
+[`nest`](#nest-and-nest_end).
 
 The variables in `env` never appear in a snapshot, an event or an answer. The
 coordinator keeps them on its disk until the command starts.
@@ -554,6 +555,46 @@ It would not:
 {"type":"why","reason":"mac: 1 of 4 slots free"}
 ```
 
+### `nest` and `nest_end`
+
+For a program that starts a command as a part of the active run it belongs to itself, as
+`diwork` does inside of a run. It asks before it uses a directory that is not the one of
+that run:
+
+```json request
+{"api":1,"type":"nest","run":"r-91bc04d2","id":"5f0c7a1be2d94836","origin":"mac",
+ "dir":"/work/engine"}
+```
+
+`id` is any text that is different for each command. `origin` is the machine that `dir` is
+on. With `"why":true` it only asks, and nothing changes. The answer never waits:
+
+- `ok`: the directory counts as used by that run, and no other run starts there. Several
+  commands of the run may use it at once. The same request again changes nothing.
+- The error `directory_in_use`: another run uses it, so do not start the command. Do not
+  wait for it inside of the run either: two runs that wait for the directories of each
+  other would never end.
+
+When the command **and all processes that belong to it** have ended, say so:
+
+```json request
+{"api":1,"type":"nest_end","run":"r-91bc04d2","id":"5f0c7a1be2d94836"}
+```
+
+The answer is always `ok`, also when there is nothing to end, so send it again if the
+connection ended before the answer. The directory is free after the last command there.
+
+Without `nest_end`, the directory stays in use until the run itself ends in any way.
+**Closing the connection frees nothing**, and neither does a restart of the coordinator: a
+client that was killed cannot say whether its command goes on.
+
+For the directory of the run itself the answer is `ok` and nothing changes. The command
+does not appear in `status`, only as the reason why another run waits.
+
+A coordinator from before these requests answers `bad_request`. `diwork` then ends with
+125 instead of running a nested command in another directory, until the coordinator is
+restarted with the new version.
+
 ## Runners: `drain`
 
 Nothing new starts on a runner that drains; what runs there goes on. This is remembered
@@ -568,7 +609,8 @@ The answer is `ok`, also when nothing has changed.
 `hold` is what `diwork` uses while it updates or removes a runner. Nothing new starts on these
 runners until the connection that asked for it closes. It is not remembered, `draining` does
 not change, and `blocked` says why nothing starts. A runner that is not known yet is held
-from the moment it connects.
+from the moment it connects. What runs there goes on, and may still ask for a directory with
+[`nest`](#nest-and-nest_end), as that starts nothing new on the runner.
 
 ```json request
 {"api":1,"type":"hold","runners":["mac"]}
@@ -591,6 +633,8 @@ Decide by `code`. The `message` is for people and may change.
 | `damaged_run` | the run has ended, but what was stored about it cannot be read | stays |
 | `run_ended` | `cancel` for a run that has already ended | stays |
 | `unknown_runner` | `drain` for a runner that has never connected | stays |
+| `not_running` | `nest`: the run waits or has already ended | stays |
+| `directory_in_use` | `nest`: another run uses the directory | stays |
 | `runner_offline` | `logs`: the runner that has the output is not connected | stays |
 | `log` | some of the output cannot be read, was not stored, or did not come within 60 seconds. For `logs` this is the end of the answer, after `submit` and `attach` the result follows | stays |
 | `runner_protocol` | only for runners: its version does not fit | is closed |

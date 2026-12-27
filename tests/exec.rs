@@ -12,6 +12,7 @@ use diwork::proto::{Stream, Submit};
 use diwork::runner::exec::{Exit, Known, Output, Owned, Running, Settings, spawn};
 use diwork::runner::procs::{group, start_time};
 use diwork::runner::runlog::{LogWriter, read_from};
+use diwork::runner::scope::Scope;
 use tokio::sync::watch;
 
 const GRACE: Duration = Duration::from_secs(1);
@@ -33,6 +34,8 @@ struct Run {
     owned: Pids,
     /// The runner fails to say what it knows.
     owned_fails: bool,
+    /// Set for a command inside of another one.
+    scope: Option<Scope>,
     /// Everything to clean up: main processes, whose group goes too, and others.
     started: Vec<(i32, u64)>,
     grew: watch::Receiver<u64>,
@@ -74,6 +77,7 @@ impl Run {
             shared: Vec::new(),
             owned: Pids::default(),
             owned_fails: false,
+            scope: None,
             started: Vec::new(),
             grew: watch::channel(0).1,
         }
@@ -105,6 +109,7 @@ impl Run {
             nice: self.nice,
             shared: &self.shared,
             grace: self.grace,
+            scope: self.scope.clone(),
         };
         let running = spawn(&self.submit, &settings, Output::Log(log, grew), owned)?;
         self.started.push((running.pid, running.start));
@@ -691,4 +696,31 @@ async fn a_command_that_became_a_shared_program_may_end_by_itself() {
     let exit = run.finish().await;
     assert_eq!((exit.code, exit.reason), (Some(7), None));
     assert_eq!(run.stdout(), "x\n");
+}
+
+/// Ends a command inside of another one, which is ended as well before or after the
+/// start of this one. Returns whether it got a SIGTERM from here.
+async fn passes_the_signal_on(outer_ends_first: bool) -> bool {
+    let mut run = Run::new("trap 'echo got; exit' TERM; echo >ready; while :; do sleep 0.02; done");
+    let outer = Scope::of_run(&run.dir.path().join("scopes"), "r-1");
+    run.scope = Scope::inside(outer.variable().to_str());
+    if outer_ends_first {
+        outer.mark().unwrap();
+    }
+    let running = run.start().await;
+    let ready = run.dir.path().join("ready");
+    eventually(|| ready.exists().then_some(())).await;
+    if !outer_ends_first {
+        outer.mark().unwrap();
+    }
+    running.kill.send("cancelled".into()).await.unwrap();
+    end(running).await;
+    run.stdout() == "got\n"
+}
+
+#[tokio::test]
+async fn a_command_that_started_too_late_for_the_signal_around_it_gets_one_from_here() {
+    // The signal may have come before the command was there to get it.
+    assert!(passes_the_signal_on(true).await);
+    assert!(!passes_the_signal_on(false).await);
 }

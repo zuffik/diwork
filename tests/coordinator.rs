@@ -9,7 +9,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use diwork::config::{Kind, TaskSpec};
 use diwork::coordinator::server::serve_until;
-use diwork::coordinator::state::{Effect, Input, Now, State, Timing};
+use diwork::coordinator::state::{Effect, Input, Nested, Now, State, Timing, UsedDir};
 use diwork::proto::*;
 use diwork::runner::runlog::{LogWriter, read_from};
 use diwork::wire::{Lines, send};
@@ -2659,4 +2659,210 @@ async fn a_client_that_stops_reading_holds_up_nobody() {
     drop(stuck);
     let message: ToRunner = runner.recv().await;
     assert!(matches!(message, ToRunner::Kill { run: r, .. } if r == run));
+}
+
+impl Sim {
+    fn nested(&mut self, run: &str, id: &str, dir: &str) -> Vec<Effect> {
+        let used = UsedDir {
+            origin: "box".into(),
+            dir: format!("/work/{dir}").into(),
+        };
+        let (run, id) = (run.into(), id.into());
+        self.apply(Input::Nested {
+            run,
+            nested: Nested { id, used },
+        })
+    }
+
+    fn nest_ended(&mut self, run: &str, id: &str) -> Vec<Effect> {
+        let (run, id) = (run.into(), id.into());
+        self.apply(Input::NestEnded { run, id })
+    }
+
+    /// The runner is back after a restart, with this run.
+    fn back_with(&mut self, run: &str) {
+        self.apply(Input::RunnerUp(RunnerHello {
+            active: vec![run.into()],
+            ..hello("box", 8)
+        }));
+        self.report(calm());
+    }
+}
+
+#[test]
+fn a_directory_is_in_use_until_the_last_nested_command_there_has_ended() {
+    let mut sim = Sim::with_box();
+    let outer = sim.submit(submit("app", 1));
+    let stored = |effects: &[Effect], run: &str| effects.contains(&Effect::Persist(run.into()));
+    assert!(stored(&sim.nested(&outer, "a", "lib"), &outer));
+    sim.nested(&outer, "b", "lib");
+    // It takes the directory and nothing else.
+    assert_eq!(sim.state.snapshot().runners[0].used, 1);
+    let next = sim.submit(submit("lib", 1));
+    let elsewhere = sim.submit(Submit {
+        origin: "attic".into(),
+        ..submit("lib", 1)
+    });
+    assert_eq!(sim.state_of(&elsewhere), RunState::Assigned);
+    let reason = format!("directory in use by {outer} on box");
+    assert_eq!(sim.info(&next).waiting_for, Some(reason));
+    sim.nest_ended(&outer, "a");
+    // Said twice, as when the answer was lost.
+    sim.nest_ended(&outer, "a");
+    assert_eq!(sim.state_of(&next), RunState::Queued);
+    assert!(stored(&sim.nest_ended(&outer, "b"), &outer));
+    assert_eq!(sim.state_of(&next), RunState::Assigned);
+}
+
+#[test]
+fn over_a_restart_a_directory_stays_in_use_however_long_it_takes() {
+    let mut sim = Sim::with_box();
+    let outer = sim.submit(submit("app", 1));
+    sim.nested(&outer, "a", "lib");
+    sim.nested(&outer, "b", "lib");
+    sim.restart();
+    sim.back_with(&outer);
+    let next = sim.submit(submit("lib", 1));
+    sim.nest_ended(&outer, "a");
+    sim.after(3600);
+    assert_eq!(sim.state_of(&next), RunState::Queued);
+    sim.nest_ended(&outer, "b");
+    assert_eq!(sim.state_of(&next), RunState::Assigned);
+}
+
+#[test]
+fn any_end_of_the_outer_run_frees_the_directories_inside_of_it() {
+    for (exit_code, state) in [
+        (Some(0), RunState::Finished),
+        (None, RunState::Cancelled),
+        (None, RunState::Lost),
+    ] {
+        let mut sim = Sim::with_box();
+        let outer = sim.submit(submit("app", 1));
+        sim.nested(&outer, "a", "lib");
+        let next = sim.submit(submit("lib", 1));
+        if state == RunState::Lost {
+            sim.apply(Input::RunnerDown("box".into()));
+            // It has a chance to come back with it.
+            assert_eq!(sim.state_of(&next), RunState::Queued);
+            sim.apply(Input::RunnerUp(hello("box", 8)));
+            sim.report(calm());
+        } else {
+            sim.apply(Input::Cancel(outer.clone()));
+            assert_eq!(sim.state_of(&next), RunState::Queued);
+            sim.apply(Input::Finished {
+                runner: "box".into(),
+                ended: ended(&outer, exit_code),
+            });
+        }
+        assert_eq!(sim.state_of(&outer), state);
+        assert_eq!(sim.state_of(&next), RunState::Assigned);
+        sim.nest_ended(&outer, "a");
+    }
+}
+
+#[tokio::test]
+async fn a_nested_command_is_refused_where_another_run_is() {
+    let dir = state_dir();
+    let _coordinator = Coordinator::start(dir.path()).await;
+    let mut runner = box_with_8(dir.path()).await;
+    let (_c, app) = submitted(dir.path(), submit("app", 1)).await;
+    runner.start().await;
+    let (_c, lib) = submitted(dir.path(), submit("lib", 1)).await;
+    runner.start().await;
+    let (_c, waits) = submitted(dir.path(), submit("app", 1)).await;
+    let nest = |run: &str, dir: &str| Request::Nest {
+        run: run.into(),
+        id: format!("{run} in {dir}"),
+        origin: "box".into(),
+        dir: dir.into(),
+        why: false,
+    };
+    let mut nested = Peer::connect(dir.path()).await;
+    for (run, dir, code) in [
+        (&*app, "/work/lib", "directory_in_use"),
+        (&waits, "/work/tool", "not_running"),
+        ("r-00000000", "/work/tool", "unknown_run"),
+        (&app, "work/tool", "invalid_submit"),
+    ] {
+        match nested.request(nest(run, dir)).await {
+            Response::Error { code: got, message } => {
+                assert_eq!(got, code);
+                assert!(code != "directory_in_use" || message.contains(&lib));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    // Its own directory, another one, and that one from another run.
+    assert_eq!(nested.request(nest(&app, "/work/app")).await, Response::Ok);
+    assert_eq!(nested.request(nest(&app, "/work/tool")).await, Response::Ok);
+    let refused = ask(dir.path(), nest(&lib, "/work/tool")).await;
+    assert!(matches!(refused, Response::Error { message, .. } if message.contains(&app)));
+    // Closing the connection gives nothing back.
+    drop(nested);
+    tokio::time::sleep(MOMENT).await;
+    let refused = ask(dir.path(), nest(&lib, "/work/tool")).await;
+    assert!(matches!(refused, Response::Error { .. }));
+    let end = |run: &str| Request::NestEnd {
+        run: run.into(),
+        id: format!("{app} in /work/tool"),
+    };
+    for run in [&*lib, "r-00000000", &*app, &*app] {
+        assert_eq!(ask(dir.path(), end(run)).await, Response::Ok);
+    }
+    // Asking takes nothing.
+    let why = Request::Nest {
+        run: app.clone(),
+        id: "why".into(),
+        origin: "box".into(),
+        dir: "/work/tool".into(),
+        why: true,
+    };
+    assert_eq!(ask(dir.path(), why).await, Response::Ok);
+    let taken = nest(&lib, "/work/tool");
+    assert_eq!(ask(dir.path(), taken).await, Response::Ok);
+}
+
+#[tokio::test]
+async fn a_hold_ends_with_its_connection_and_a_nested_command_does_not() {
+    let dir = state_dir();
+    let _coordinator = Coordinator::start(dir.path()).await;
+    let mut runner = box_with_8(dir.path()).await;
+    let (_c, app) = submitted(dir.path(), submit("app", 1)).await;
+    runner.start().await;
+    // Both over the same connection.
+    let mut peer = Peer::connect(dir.path()).await;
+    let hold = Request::Hold {
+        runners: vec!["box".into()],
+    };
+    assert_eq!(peer.request(hold).await, Response::Ok);
+    // It starts nothing new on the runner.
+    let nest = Request::Nest {
+        run: app.clone(),
+        id: "1".into(),
+        origin: "box".into(),
+        dir: "/work/tool".into(),
+        why: false,
+    };
+    assert_eq!(peer.request(nest).await, Response::Ok);
+    let (_c, tool) = submitted(dir.path(), submit("tool", 1)).await;
+    let (_c, lib) = submitted(dir.path(), submit("lib", 1)).await;
+    let held = until(dir.path(), |s| s.runners[0].blocked.is_some()).await;
+    assert_eq!(held.runners[0].used, 1);
+    for run in &held.runs[1..] {
+        assert_eq!(run.state, RunState::Queued);
+    }
+    drop(peer);
+    // Only the directory is still in use.
+    assert_eq!(runner.start().await.0, lib);
+    let reason = format!("directory in use by {app} on box");
+    let is_waiting = |s: &Snapshot| s.runs[1].waiting_for.as_ref() == Some(&reason);
+    let now = until(dir.path(), is_waiting).await;
+    assert_eq!((&now.runs[1].run, &now.runners[0].blocked), (&tool, &None));
+    let end = Request::NestEnd {
+        run: app,
+        id: "1".into(),
+    };
+    assert_eq!(ask(dir.path(), end).await, Response::Ok);
+    assert_eq!(runner.start().await.0, tool);
 }

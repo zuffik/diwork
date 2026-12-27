@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-pub use super::model::{Effect, Env, Input, Now, RunRecord, RunnerRecord, Timing};
+pub use super::model::{Effect, Env, Input, Nested, Now, RunRecord, RunnerRecord, Timing, UsedDir};
 use super::model::{Run, Runner, queued, rfc3339, since};
 use crate::proto::{
     API, Event, EventBody, ExternalEvent, ExternalInfo, FinishedRun, RunEvent, RunId, RunInfo,
@@ -127,6 +127,18 @@ impl State {
                 self.holds.remove(&holder);
                 self.refresh_holds(now);
             }
+            Input::Nested { run, nested } => {
+                if let Some(i) = self.find(&run) {
+                    self.runs[i].record.nested.push(nested);
+                    self.effects.push(Effect::Persist(run));
+                }
+            }
+            Input::NestEnded { run, id } => {
+                if let Some(i) = self.find(&run) {
+                    self.runs[i].record.nested.retain(|n| n.id != id);
+                    self.effects.push(Effect::Persist(run));
+                }
+            }
             Input::Tick => {}
         }
         self.settle(now);
@@ -188,6 +200,27 @@ impl State {
         }
     }
 
+    /// Whether `run` has a nested command with this id.
+    pub fn has_nested(&self, run: &str, id: &str) -> bool {
+        let nested = self.find(run).map(|i| &self.runs[i].record.nested);
+        nested.is_some_and(|nested| nested.iter().any(|n| n.id == id))
+    }
+
+    /// Whether `run` is active and uses this directory for its own command.
+    pub fn is_in(&self, run: &str, used: &UsedDir) -> bool {
+        let submit = self.find(run).map(|i| &self.runs[i].record.submit);
+        submit.is_some_and(|s| s.origin == used.origin && s.dir == used.dir)
+    }
+
+    /// The other run that uses this directory, and the runner that has it.
+    pub fn other_in(&self, run: &str, used: &UsedDir) -> Option<(RunId, String)> {
+        let others = self.active().into_iter().filter(|a| a.run != run);
+        others
+            .filter(|a| a.origin == used.origin && a.dir == used.dir)
+            .map(|a| (a.run, a.runner))
+            .next()
+    }
+
     // --- inputs ---
 
     fn submitted(&mut self, run: RunId, mut submit: Submit, now: Now) {
@@ -207,6 +240,7 @@ impl State {
             reason: None,
             incomplete: false,
             cancel: None,
+            nested: Vec::new(),
         };
         self.next_order += 1;
         self.runs.push(Run::new(record, Some(env), now));
@@ -561,6 +595,7 @@ impl State {
         run.record.ended = Some(now.wall);
         run.env = None;
         run.owner_due = None;
+        run.record.nested.clear();
         run.waiting_for = None;
         let event = run.event();
         self.effects.push(Effect::Persist(run.record.run.clone()));
@@ -657,20 +692,31 @@ impl State {
     }
 
     /// Every run that has been assigned and is not known to have ended, also
-    /// when its runner is away.
+    /// when its runner is away. The directories of nested commands are entries of
+    /// their own, which take nothing else.
     fn active(&self) -> Vec<Active> {
-        let active = |r: &Run| {
-            let record = &r.record;
-            record.state.is_active().then(|| Active {
+        let mut active = Vec::new();
+        for run in self.runs.iter().filter(|r| r.record.state.is_active()) {
+            let record = &run.record;
+            let own = Active {
                 run: record.run.clone(),
                 runner: record.runner.clone().unwrap_or_default(),
                 origin: record.submit.origin.clone(),
                 dir: record.submit.dir.clone(),
-                weight: r.weight(),
+                weight: run.weight(),
                 locks: record.submit.task.locks.clone(),
-            })
-        };
-        self.runs.iter().filter_map(active).collect()
+            };
+            let nested = record.nested.iter().map(|Nested { used, .. }| Active {
+                origin: used.origin.clone(),
+                dir: used.dir.clone(),
+                weight: 0,
+                locks: Vec::new(),
+                ..own.clone()
+            });
+            active.extend(nested);
+            active.push(own);
+        }
+        active
     }
 }
 

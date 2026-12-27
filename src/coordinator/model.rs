@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::ops::AddAssign;
+use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
@@ -112,6 +113,16 @@ pub enum Input {
         runners: Vec<String>,
     },
     Release(u64),
+    /// A command inside of the run uses a directory.
+    Nested {
+        run: RunId,
+        nested: Nested,
+    },
+    /// It has ended with all that belongs to it.
+    NestEnded {
+        run: RunId,
+        id: String,
+    },
     Tick,
 }
 
@@ -123,6 +134,21 @@ pub enum Effect {
     Emit(Box<Event>),
     Persist(RunId),
     PersistRunner(String),
+}
+
+/// A directory and the machine it is on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsedDir {
+    pub origin: String,
+    pub dir: PathBuf,
+}
+
+/// A command inside of a run, in another directory.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Nested {
+    /// Chosen by its client.
+    pub id: String,
+    pub used: UsedDir,
 }
 
 /// What is kept about a run, on disk for good.
@@ -148,6 +174,11 @@ pub struct RunRecord {
     pub incomplete: bool,
     /// Why it is to be killed. It counts as active until its runner says it ended.
     pub cancel: Option<String>,
+    /// Commands inside of it that use another directory. Only their clients know when
+    /// all has ended there, so what one that was killed has left here stays until the
+    /// end of the run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nested: Vec<Nested>,
 }
 
 impl RunRecord {

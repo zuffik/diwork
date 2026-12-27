@@ -15,6 +15,7 @@ mod link;
 mod machine;
 pub mod procs;
 pub mod runlog;
+pub mod scope;
 mod trouble;
 
 #[cfg(test)]

@@ -20,6 +20,7 @@ use crate::proto::{Stream, Submit};
 use crate::runner::external::shared_among;
 use crate::runner::procs;
 use crate::runner::runlog::{LogWriter, MAX_RECORD};
+use crate::runner::scope::{SCOPE_VARIABLE, Scope};
 
 /// The open files a command may have, if the system allows that many. A service
 /// started by launchd gets 256, which is too few for a build.
@@ -63,6 +64,8 @@ pub struct Settings<'a> {
     pub shared: &'a [String],
     /// What processes get between SIGTERM and SIGKILL.
     pub grace: Duration,
+    /// None: clients inside of the command cannot know when it is ended.
+    pub scope: Option<Scope>,
 }
 
 /// How a run ended.
@@ -105,7 +108,12 @@ pub enum Output {
 /// Blocks until the command runs, which takes long if its directory does not
 /// respond. Must be called within a tokio runtime.
 pub fn spawn(s: &Submit, settings: &Settings, output: Output, owned: Owned) -> io::Result<Running> {
-    let &Settings { nice, grace, .. } = settings;
+    let &Settings {
+        nice,
+        grace,
+        ref scope,
+        ..
+    } = settings;
     let mut command = Command::new("bash");
     command.arg("-c").arg(match settings.setup {
         // Not a `;`, which breaks after a comment or a newline.
@@ -114,6 +122,9 @@ pub fn spawn(s: &Submit, settings: &Settings, output: Output, owned: Owned) -> i
     });
     command.current_dir(&s.dir);
     command.env_clear().envs(&s.env).envs(settings.env);
+    if let Some(scope) = scope {
+        command.env(SCOPE_VARIABLE, scope.variable());
+    }
     let runner = std::process::id() as pid_t;
     let own_group = matches!(output, Output::Log(..));
     unsafe { command.pre_exec(move || prepare(runner, nice, own_group)) };
@@ -133,6 +144,10 @@ pub fn spawn(s: &Submit, settings: &Settings, output: Output, owned: Owned) -> i
     })?;
     let started = Instant::now();
     let mut main = Main::new(child, own_group, settings.shared, owned)?;
+    main.scope = scope.clone();
+    if let Some(scope) = &mut main.scope {
+        scope.begin();
+    }
     let (out, err) = pipes.unzip();
 
     let (kill, mut kill_requests) = mpsc::channel(1);
@@ -181,6 +196,9 @@ pub fn spawn(s: &Submit, settings: &Settings, output: Output, owned: Owned) -> i
         log.open = None;
         exit.incomplete = log.failure.is_some();
         exit.reason = join(exit.reason, log.failure.take());
+        if let Some(scope) = &main.scope {
+            scope.remove();
+        }
         // Nobody may be interested any more.
         let _ = exited.send(exit);
 
@@ -357,6 +375,7 @@ struct Main {
     /// Executables that never belong to a run.
     shared: Arc<[String]>,
     owned: Owned,
+    scope: Option<Scope>,
 }
 
 impl Main {
@@ -376,6 +395,7 @@ impl Main {
             own_group,
             shared: shared.into(),
             owned,
+            scope: None,
         })
     }
 
@@ -442,7 +462,19 @@ impl Main {
             return others;
         }
         // What starts from now on may be cleaning up, so it gets no SIGTERM.
-        self.signal(SIGTERM, &others.processes);
+        if self.is_first_to_signal() {
+            let mut processes = others.processes;
+            if !self.may_signal_group() {
+                // Again after the mark: a nested command that started since the last
+                // look may already rely on a signal from here. A signal to the group
+                // finds it anyway, and a look would only leave more time in which a
+                // command gets that signal twice.
+                processes.extend(self.others().await.processes);
+                processes.sort();
+                processes.dedup();
+            }
+            self.signal(SIGTERM, &processes);
+        }
         let begin = Instant::now();
         let gone = async {
             loop {
@@ -472,13 +504,31 @@ impl Main {
         }
     }
 
+    /// Whether the processes do not get their SIGTERM from someone around this process,
+    /// who is ending them as well. From now on, those inside hear the same.
+    fn is_first_to_signal(&self) -> bool {
+        let Some(scope) = &self.scope else {
+            return true;
+        };
+        if scope.is_ended_from_outside() {
+            return false;
+        }
+        if let Err(e) = scope.mark() {
+            // Then some processes get the signal more than once.
+            eprintln!("diwork: cannot tell nested commands about their end: {e}");
+        }
+        true
+    }
+
+    /// A shared program may be in the group, or get there just now. Then what starts
+    /// right after the look at the processes gets no signal, only later the SIGKILL.
+    fn may_signal_group(&self) -> bool {
+        self.own_group && self.shared.is_empty()
+    }
+
     /// Sends a signal to its own process group and to those outside it, once to each.
     fn signal(&self, signal: c_int, others: &[(i32, u64)]) {
-        // A shared program may be in the group, or get there just now. Then what
-        // starts right after the look at the processes gets no signal, only later the
-        // SIGKILL.
-        let may_signal_group = self.own_group && self.shared.is_empty();
-        let group_is_ours = may_signal_group && is_same(self.pid, self.start);
+        let group_is_ours = self.may_signal_group() && is_same(self.pid, self.start);
         if group_is_ours {
             unsafe { libc::kill(-self.pid, signal) };
         }
@@ -608,6 +658,7 @@ mod tests {
             nice: 0,
             shared: &[],
             grace: Duration::from_secs(1),
+            scope: None,
         };
         let running = spawn(&submit, &settings, Output::Log(log, grew), owned);
         let exit = running.unwrap().done.await.unwrap();

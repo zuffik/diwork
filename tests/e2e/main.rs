@@ -64,7 +64,8 @@ fn the_command_gets_the_environment_of_the_client_and_nothing_of_ours() {
     assert_eq!(ours.code, Some(0));
     // The services have DIWORK_TEST_PROCS, sockets and locks.
     let run = place.runs()[0]["run"].as_str().unwrap().to_string();
-    let added = format!("DIWORK_RUN={run}\n");
+    let scope = place.path("state/scopes").join(&run);
+    let added = format!("DIWORK_RUN={run}\nDIWORK_SCOPE={}\n", scope.display());
     assert_eq!(ours.out().replacen(&added, "", 1), direct.out());
     assert!(ours.out().contains(&added));
     let err = ours.err();
