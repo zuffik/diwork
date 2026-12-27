@@ -50,15 +50,38 @@ pub struct TaskSpec {
     pub kind: Kind,
     pub weight: u32,
     /// Weight on particular runners, by runner name.
+    #[serde(default)]
     pub weight_on: BTreeMap<String, u32>,
+    #[serde(default)]
     pub needs: BTreeSet<String>,
+    #[serde(default)]
     pub prefer: Vec<String>,
+    #[serde(default)]
     pub on: Option<String>,
+    #[serde(default)]
     pub locks: Vec<String>,
+    /// `timeout_s` on the wire: whole seconds, rounded up.
+    #[serde(rename = "timeout_s", with = "whole_seconds")]
     pub timeout: Duration,
+    #[serde(default)]
     pub keep_children: bool,
     /// An undescribed command may only run on the machine it came from.
     pub described: bool,
+}
+
+mod whole_seconds {
+    use std::time::Duration;
+
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(d: &Duration, s: S) -> Result<S::Ok, S::Error> {
+        // Rounded up, so that a short limit never becomes none at all.
+        s.serialize_u64(d.as_secs().saturating_add(u64::from(d.subsec_nanos() > 0)))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
+        u64::deserialize(d).map(Duration::from_secs)
+    }
 }
 
 /// Both `diwork.toml` and the global `config.toml`.

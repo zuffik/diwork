@@ -11,6 +11,9 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 pub const MAX_LINE: usize = 16 * 1024 * 1024;
 
 /// Writes `m` as one line and flushes it.
+///
+/// Not cancel-safe: dropped before it finishes, it may leave half a line
+/// behind. After an interrupted `send` the connection must be closed.
 pub async fn send<T: Serialize>(w: &mut (impl AsyncWrite + Unpin), m: &T) -> io::Result<()> {
     let mut line = serde_json::to_vec(m)?;
     line.push(b'\n');
@@ -161,7 +164,7 @@ mod tests {
 
     fn submit_line(env: &str) -> String {
         format!(
-            r#"{{"type":"submit","origin":"box","dir":"/work/app","project":"app","command":"make","task":{{"id":"app","kind":"build","weight":4,"weight_on":{{}},"needs":[],"prefer":[],"on":null,"locks":[],"timeout":{{"secs":60,"nanos":0}},"keep_children":false,"described":true}},"env":{env},"detach":false,"force":false}}"#
+            r#"{{"type":"submit","origin":"box","dir":"/work/app","project":"app","command":"make","task":{{"id":"app","kind":"build","weight":4,"weight_on":{{}},"needs":[],"prefer":[],"on":null,"locks":[],"timeout_s":60,"keep_children":false,"described":true}},"env":{env},"detach":false,"force":false}}"#
         )
     }
 

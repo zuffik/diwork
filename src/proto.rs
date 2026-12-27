@@ -2,7 +2,8 @@
 //!
 //! `Request`, `ClientRequest`, `Response` and everything inside them are the
 //! public API: within `api` 1, fields and events are only ever added.
-//! `ToRunner` and `FromRunner` are internal.
+//! `RunnerHello`, `RunnerPublic`, `ToRunner` and `FromRunner` are internal and
+//! not part of it, although a runner sends its hello as a `Request`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -84,10 +85,13 @@ pub struct Submit {
     pub project: String,
     pub command: String,
     pub task: TaskSpec,
+    #[serde(default)]
     pub env: BTreeMap<String, String>,
+    #[serde(default)]
     pub detach: bool,
+    #[serde(default)]
     pub force: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_wait_s: Option<u64>,
 }
 
@@ -715,6 +719,52 @@ mod tests {
         assert_eq!(bare, ClientRequest::from(Request::Status));
         let newer: ClientRequest = serde_json::from_str(r#"{"api":2,"type":"status"}"#).unwrap();
         assert_eq!(newer.api, 2);
+    }
+
+    #[test]
+    fn a_submit_without_its_optional_fields_parses() {
+        let parsed: Submit = serde_json::from_value(json!({
+            "origin":"box","dir":"/work/webshop","project":"webshop","command":"make",
+            "task":{"id":"app","kind":"build","weight":4,"timeout_s":60,"described":true}
+        }))
+        .unwrap();
+        let sent = submit();
+        let expected = Submit {
+            task: TaskSpec {
+                weight_on: BTreeMap::new(),
+                needs: BTreeSet::new(),
+                prefer: Vec::new(),
+                on: None,
+                locks: Vec::new(),
+                keep_children: false,
+                ..sent.task
+            },
+            env: BTreeMap::new(),
+            detach: false,
+            force: false,
+            max_wait_s: None,
+            ..sent
+        };
+        assert_eq!(parsed, expected);
+    }
+
+    #[test]
+    fn a_timeout_is_sent_in_whole_seconds_rounded_up() {
+        for (timeout, seconds) in [
+            (Duration::from_secs(60), 60),
+            (Duration::from_millis(1), 1),
+            (Duration::from_millis(1500), 2),
+        ] {
+            let task = TaskSpec {
+                timeout,
+                ..submit().task
+            };
+            let value = serde_json::to_value(&task).unwrap();
+            assert_eq!(value["timeout_s"], seconds);
+            assert!(value.get("timeout").is_none(), "{value}");
+            let back: TaskSpec = serde_json::from_value(value).unwrap();
+            assert_eq!(back.timeout, Duration::from_secs(seconds));
+        }
     }
 
     #[test]
