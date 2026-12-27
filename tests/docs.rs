@@ -147,6 +147,20 @@ fn every_key_is_documented_and_none_is_made_up() {
     }
 }
 
+/// The anchors that GitHub makes of the headings.
+fn anchors(text: &str) -> BTreeSet<String> {
+    let headings = text.lines().filter(|l| l.starts_with('#'));
+    let anchor = |line: &str| {
+        let text = line.trim_start_matches('#').trim().to_lowercase();
+        let kept = |c: &char| c.is_alphanumeric() || " -_".contains(*c);
+        text.chars()
+            .filter(kept)
+            .collect::<String>()
+            .replace(' ', "-")
+    };
+    headings.map(anchor).collect()
+}
+
 #[test]
 fn links_between_the_documents_lead_somewhere() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -154,18 +168,18 @@ fn links_between_the_documents_lead_somewhere() {
     for (dir, text) in [("", README), ("docs", CONFIGURATION), ("docs", api)] {
         for link in text.split("](").skip(1) {
             let link = link.split(')').next().unwrap();
-            if let Some(anchor) = link.strip_prefix('#') {
-                // As GitHub makes them.
-                let mut headings = text.lines().filter(|l| l.starts_with('#')).map(|l| {
-                    let text = l.trim_start_matches('#').trim().to_lowercase();
-                    let kept = text
-                        .chars()
-                        .filter(|c| c.is_alphanumeric() || " -_".contains(*c));
-                    kept.collect::<String>().replace(' ', "-")
-                });
-                assert!(headings.any(|h| h == anchor), "{anchor}");
-            } else if !link.starts_with("https://") {
-                assert!(root.join(dir).join(link).exists(), "{link}");
+            if link.starts_with("https://") {
+                continue;
+            }
+            let (file, anchor) = link.split_once('#').unwrap_or((link, ""));
+            let file = root.join(dir).join(file);
+            assert!(file.exists(), "{link}");
+            if !anchor.is_empty() {
+                let text = match file.is_dir() {
+                    true => text.to_string(),
+                    false => std::fs::read_to_string(file).unwrap(),
+                };
+                assert!(anchors(&text).contains(anchor), "{link}");
             }
         }
     }

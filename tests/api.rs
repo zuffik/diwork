@@ -11,13 +11,16 @@ const API: &str = include_str!("../docs/api.md");
 
 /// The examples: what follows `json` at the beginning of a block, and its messages.
 fn examples() -> Vec<(&'static str, Value)> {
+    examples_in(API)
+}
+
+fn examples_in(document: &'static str) -> Vec<(&'static str, Value)> {
     let mut examples = Vec::new();
-    let mut blocks = API.split("```");
+    let mut blocks = document.split("```");
     // Text and blocks take turns.
     while let (Some(_), Some(block)) = (blocks.next(), blocks.next()) {
         let (info, text) = block.split_once('\n').unwrap();
         let Some(kind) = info.strip_prefix("json") else {
-            assert_eq!(info, "sh");
             continue;
         };
         for value in Deserializer::from_str(text).into_iter() {
@@ -63,6 +66,17 @@ fn every_example_is_a_real_message() {
             _ => panic!("what is {kind:?}?"),
         }
     }
+}
+
+#[test]
+fn the_example_in_the_readme_is_real() {
+    let readme = include_str!("../README.md");
+    let (_, request) = readme.split_once("echo '").unwrap();
+    let request = request.split('\'').next().unwrap();
+    is_real::<ClientRequest>(&serde_json::from_str(request).unwrap());
+    let examples = examples_in(readme);
+    assert_eq!(examples.len(), 1);
+    is_real::<Response>(&examples[0].1);
 }
 
 /// The names of the types of messages in the source of `name`, as serde has them.

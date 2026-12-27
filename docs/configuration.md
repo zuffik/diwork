@@ -21,6 +21,7 @@ A key that diwork does not know is an error that names the file and the key.
 - [Environment variables](#environment-variables)
 - [Exit codes](#exit-codes)
 - [In the background and with `nohup`](#in-the-background-and-with-nohup)
+- [When the coordinator or the runner is away](#when-the-coordinator-or-the-runner-is-away)
 
 ## `runner.toml`
 
@@ -49,7 +50,7 @@ block_from = 4
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `name` | string | required | The name of this machine in `diwork status` and for `--on` |
-| `slots` | whole number, at least 1 | required | How much may run at once. A new file gets half of the processor cores. **A command that needs more slots than this is refused**: a `build` takes 4, so with fewer slots give builds a smaller `weight` |
+| `slots` | whole number, at least 1 | required | How much may run at once. A new file gets half of the processor cores, but at least 4, so that a `build` fits. A command that needs more slots than this is refused, unless it is started with `--force` |
 | `capabilities` | list of strings | `[]` | What a task can ask for with `needs`. Any names you like. The system (`macos`) and the processor (`arm64`, `x86_64`) are always added |
 | `nice` | whole number | `0` | How much commands give way to other programs, up to 20. A negative value has no effect without the right to it |
 | `start_on_memory_warning` | true or false | `false` | Whether to start something new while macOS reports that memory is getting low. When it is critically low, nothing starts in any case |
@@ -61,9 +62,9 @@ block_from = 4
 | `priority` | whole number | `0` | Planned for several machines: the highest is chosen first. No effect with one machine |
 | `ssh` | string | none | Planned for several machines: where files are copied to. No effect yet |
 
-The new file contains `macos` in `capabilities`, and `xcode` if `xcode-select -p` finds
-something. That may also be only the command line tools: remove `xcode` in that case, if
-your tasks need the whole Xcode.
+The new file contains `macos` in `capabilities`, and `xcode` if `xcodebuild -version`
+works, which needs more than the command line tools. When you install Xcode later, add it
+yourself.
 
 ## Programs outside of diwork
 
@@ -305,9 +306,10 @@ the output is complete, whatever the code of the run. The other commands end wit
 
 ## In the background and with `nohup`
 
-A command belongs to the `diwork` that started it. When that one ends, for any reason,
-the command is ended too: SIGTERM first, and SIGKILL after 10 seconds. If it still waits,
-it is taken out of the queue. So:
+A command belongs to the `diwork` that started it. When that one ends, the coordinator has
+the command ended too: SIGTERM first, and SIGKILL after 10 seconds. If the command still
+waits, it is taken out of the queue. This needs a coordinator, see
+[below](#when-the-coordinator-or-the-runner-is-away). So:
 
 - **Ctrl+C** ends the command. A second one does not wait for its end.
 - **Closing the terminal** ends the command as well, also after `diwork … &`.
@@ -323,8 +325,25 @@ program that asks a question gets the end of the input as the answer.
 Processes that the command leaves in the background are ended when it ends, unless its
 task has `keep_children = true`.
 
-A run survives a restart of the coordinator, and `diwork` connects again by itself. A
-run does not survive the end of the runner, for example when you log out.
+## When the coordinator or the runner is away
+
+- **There is no coordinator when you start `diwork`:** it asks launchd to start it. If that
+  does not help within 5 seconds, it ends with 125 and the command does not run.
+- **The coordinator goes away later:** the command goes on, and `diwork` tries to connect
+  again. After a restart nothing is lost, also not the output. After 10 minutes without a
+  coordinator, `diwork` gives up and ends with 125. **The command may then still be
+  running.** The same holds when the runner is not connected for 10
+  minutes; the command is then ended when the runner is back.
+- **You end `diwork` while the coordinator is away**, with Ctrl+C or another signal: it tries
+  for 10 seconds to tell the coordinator. Then it ends with 128 + n and says that **the
+  command may still be running**.
+
+Without a coordinator, the command runs until it ends by itself or reaches its time limit. If the
+coordinator comes back before that, it ends the command 60 seconds later, because nobody
+has come back for it. This does not hold for `--detach`: such a run goes on.
+
+A run does not survive the end of the runner, for example when you log out. A runner that
+crashed ends what is left of its runs when it starts again, and they are `lost`.
 
 ## Logs
 

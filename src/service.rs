@@ -58,8 +58,8 @@ pub struct Mac<'a> {
     pub state: PathBuf,
     /// The login session, `gui/<uid>`.
     pub domain: String,
-    /// The `runner.toml` for a machine that has none.
-    pub default_config: String,
+    /// Makes the `runner.toml` for a machine that has none.
+    pub default_config: &'a dyn Fn() -> String,
     pub online_within: Duration,
     /// Runs `launchctl` with these arguments.
     pub launchctl: &'a dyn Fn(&[&str]) -> io::Result<Reply>,
@@ -108,11 +108,10 @@ async fn here(act: impl AsyncFnOnce(&Mac<'_>) -> anyhow::Result<()>) -> anyhow::
         config: paths::config_dir()?,
         state: paths::state_dir()?,
         domain: format!("gui/{}", unsafe { libc::getuid() }),
-        default_config: default_config(
-            &host(),
-            std::thread::available_parallelism().map_or(1, |n| n.get()),
-            has_xcode(),
-        ),
+        default_config: &|| {
+            let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+            default_config(&host(), cores, has_xcode())
+        },
         online_within: ONLINE_WITHIN,
         launchctl: &launchctl,
         tell: &say,
@@ -171,8 +170,9 @@ fn host() -> String {
 }
 
 fn has_xcode() -> bool {
-    let mut command = Command::new("xcode-select");
-    let command = command.arg("-p").stdin(Stdio::null());
+    // `xcode-select -p` is content with the command line tools.
+    let mut command = Command::new("xcodebuild");
+    let command = command.arg("-version").stdin(Stdio::null());
     let status = command.stdout(Stdio::null()).stderr(Stdio::null()).status();
     status.is_ok_and(|s| s.success())
 }
@@ -215,6 +215,12 @@ impl Mac<'_> {
                 "a {name} is running that was not started by launchd, end it first"
             );
         }
+        let binary = self.bin.join(BINARY);
+        ensure!(
+            !self.is_foreign(&binary)?,
+            "{} is there already and was not installed by diwork: move it away first",
+            binary.display()
+        );
         self.interrupted(force).await?;
 
         // Written beside the old ones, so that only renaming is left to do.
@@ -226,22 +232,24 @@ impl Mac<'_> {
         }
         let exe = self.exe.display();
         let mut program = File::open(&self.exe).with_context(|| format!("cannot read {exe}"))?;
-        let binary = Staged::new(self.bin.join(BINARY), 0o755, |file| {
-            io::copy(&mut program, file).map(|_| ())
-        })?;
-        let mut staged = vec![binary];
+        let mut staged = Vec::new();
         for (label, service) in [(COORDINATOR, "coordinator"), (RUNNER, "runner")] {
-            let exe = self.bin.join(BINARY);
-            let text = plist(label, &exe, &["daemon", service], &self.state);
+            let text = plist(label, &binary, &["daemon", service], &self.state);
             staged.push(Staged::new(self.list_of(label), 0o644, |file| {
                 file.write_all(text.as_bytes())
             })?);
         }
+        // After the lists, which show that it is ours if this ends half way.
+        staged.push(Staged::new(binary, 0o755, |file| {
+            io::copy(&mut program, file).map(|_| ())
+        })?);
         let mut config = None;
         if is_new {
-            let text = self.default_config.as_bytes();
+            let text = (self.default_config)();
             // Its variables may be secret.
-            let new = Staged::new(runner_toml.clone(), 0o600, |file| file.write_all(text))?;
+            let new = Staged::new(runner_toml.clone(), 0o600, |file| {
+                file.write_all(text.as_bytes())
+            })?;
             load(&new.temporary)?;
             config = Some(new);
         }
@@ -292,11 +300,18 @@ impl Mac<'_> {
         if let Some(runs) = self.interrupted(force).await? {
             (self.tell)(&format!("ending {runs}"));
         }
+        let binary = self.bin.join(BINARY);
+        let is_foreign = self.is_foreign(&binary)?;
         self.stop(RUNNER).await?;
         self.stop(COORDINATOR).await?;
+        if is_foreign {
+            let binary = binary.display();
+            (self.tell)(&format!("{binary} stays, it was not installed by diwork"));
+        }
         let lists = [RUNNER, COORDINATOR].map(|label| self.list_of(label));
         let mut removed = false;
-        for file in lists.into_iter().chain([self.bin.join(BINARY)]) {
+        // The lists last, as they show that the binary is ours.
+        for file in (!is_foreign).then_some(binary).into_iter().chain(lists) {
             match std::fs::remove_file(&file) {
                 Ok(()) => {
                     removed = true;
@@ -386,6 +401,25 @@ impl Mac<'_> {
         };
         let answer = timeout(ANSWER_WITHIN, ask).await;
         answer.context("the coordinator does not answer")?
+    }
+
+    /// Whether there is something at the place of our binary that we did not put
+    /// there. Ours comes with services, and is never a link.
+    fn is_foreign(&self, binary: &Path) -> anyhow::Result<bool> {
+        let file = match binary.symlink_metadata() {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e).with_context(|| binary.display().to_string()),
+        };
+        if !file.is_file() {
+            return Ok(true);
+        }
+        for label in [COORDINATOR, RUNNER] {
+            if self.list_of(label).exists() || self.is_loaded(label)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn launchctl(&self, args: &[&str]) -> anyhow::Result<Reply> {
@@ -683,7 +717,8 @@ fn escaped(text: &str) -> String {
 /// only turns that setting off, one before a space begins an explanation.
 pub fn default_config(host: &str, cores: usize, xcode: bool) -> String {
     let name = machine_name(host);
-    let slots = (cores / 2).max(1);
+    // With less, a build would be refused.
+    let slots = (cores / 2).max(4);
     let capabilities = match xcode {
         true => r#"["macos", "xcode"]"#,
         false => r#"["macos"]"#,
@@ -698,7 +733,8 @@ name = "{name}"
 
 # How much may run at once. A test takes 1 slot, a check or an end-to-end test 2 and
 # a build 4, unless a task says otherwise. A run that needs more slots than there are
-# never starts. This is half of the processor cores.
+# is refused, unless it has `--force`. A new file gets half of the processor cores, but
+# at least 4.
 slots = {slots}
 
 # What a task can ask for with `needs`. Any names you like.
@@ -862,8 +898,8 @@ mod tests {
         assert_eq!((c.name.as_str(), c.slots), ("studio-2", 5));
         assert!(c.capabilities.contains("macos") && c.capabilities.contains("xcode"));
         assert!(c.external.is_empty());
-        let c = parsed(&default_config("x", 1, false));
-        assert_eq!(c.slots, 1);
+        let c = parsed(&default_config("x", 2, false));
+        assert_eq!(c.slots, 4, "a build must fit");
         assert!(!c.capabilities.contains("xcode"));
     }
 
@@ -964,7 +1000,7 @@ mod tests {
             config: path("config"),
             state: path("state"),
             domain: "gui/1".into(),
-            default_config: default_config("box", 8, false),
+            default_config: &|| default_config("box", 8, false),
             online_within: Duration::from_secs(1),
             launchctl: &launchctl,
             tell: &|_| {},

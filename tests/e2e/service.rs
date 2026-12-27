@@ -33,6 +33,8 @@ struct Launchd<'a> {
     calls: RefCell<Vec<String>>,
     jobs: RefCell<BTreeMap<String, Job>>,
     told: RefCell<String>,
+    /// How many times a default configuration was made.
+    defaults: Cell<u32>,
     session: Cell<bool>,
     /// How many times `bootstrap` fails from now on.
     refuses: Cell<u32>,
@@ -47,6 +49,7 @@ impl<'a> Launchd<'a> {
             calls: RefCell::default(),
             jobs: RefCell::default(),
             told: RefCell::default(),
+            defaults: Cell::default(),
             session: Cell::new(true),
             refuses: Cell::new(0),
             instead: Cell::new(None),
@@ -121,7 +124,10 @@ impl<'a> Launchd<'a> {
             config: place.path("config"),
             state: place.path("state"),
             domain: "gui/1".into(),
-            default_config: default_config("New-Box.example", 12, false),
+            default_config: &|| {
+                self.defaults.set(self.defaults.get() + 1);
+                default_config("New-Box.example", 12, false)
+            },
             // The first start of a new binary may take seconds on a busy machine.
             online_within: Duration::from_secs(match self.instead.get() {
                 Some(_) => 6,
@@ -246,6 +252,8 @@ fn install_never_overwrites_an_existing_runner_toml() {
     launchd.install().unwrap();
     assert_eq!(std::fs::read(&config).unwrap(), before);
     assert_eq!(modified(), time);
+    // Looking for Xcode takes a while.
+    assert_eq!(launchd.defaults.get(), 0);
 }
 
 #[test]
@@ -340,6 +348,52 @@ fn nothing_is_changed_when_something_is_wrong_from_the_start() {
 
     place.start("coordinator");
     refused("not started by launchd");
+}
+
+#[test]
+fn a_program_of_somebody_else_is_neither_replaced_nor_removed() {
+    let place = Place::new();
+    let launchd = Launchd::new(&place);
+    let binary = place.path("home/.local/bin/diwork");
+    std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+    let untouched = |launchd: &Launchd, installed: bool| {
+        let error = launchd.install().unwrap_err();
+        assert!(error.contains(binary.to_str().unwrap()), "{error}");
+        assert_eq!(launchd.changes(), Vec::<String>::new());
+        launchd.uninstall().unwrap();
+        let told = launchd.told.borrow().clone();
+        assert!(
+            told.contains(&format!("{} stays", binary.display())),
+            "{told}"
+        );
+        assert_eq!(launchd.changes().is_empty(), !installed);
+        assert_eq!(std::fs::read(&binary).unwrap(), b"another program");
+    };
+    std::fs::write(&binary, "another program").unwrap();
+    untouched(&launchd, false);
+
+    // We never make a link, so it is not ours even beside our services.
+    std::fs::remove_file(&binary).unwrap();
+    launchd.install().unwrap();
+    std::fs::remove_file(&binary).unwrap();
+    std::fs::write(place.path("other"), "another program").unwrap();
+    std::os::unix::fs::symlink(place.path("other"), &binary).unwrap();
+    untouched(&launchd, true);
+    assert!(binary.is_symlink());
+}
+
+#[test]
+fn an_uninstall_that_failed_half_way_can_be_repeated() {
+    let place = Place::new();
+    let launchd = Launchd::new(&place);
+    launchd.install().unwrap();
+    let bin = place.path("home/.local/bin");
+    std::fs::set_permissions(&bin, PermissionsExt::from_mode(0o500)).unwrap();
+    assert!(launchd.uninstall().is_err());
+    assert_eq!(files(place.path("home")), INSTALLED);
+    std::fs::set_permissions(&bin, PermissionsExt::from_mode(0o700)).unwrap();
+    launchd.uninstall().unwrap();
+    assert_eq!(files(place.path("home")), Vec::<String>::new());
 }
 
 #[test]

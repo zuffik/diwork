@@ -11,7 +11,9 @@ Programs that you open yourself count too. You can say that your editor takes 3 
 and that no large build starts while it is open.
 
 You put `diwork <dir>` in front of a command. Its output, its exit code and Ctrl+C work as
-if you had started it directly, only later if there is no room now.
+if you had started it directly, only later if there is no room now. If diwork's own
+service is away for long, a command may outlive the `diwork` that started it, see
+[here](docs/configuration.md#when-the-coordinator-or-the-runner-is-away).
 
 ## Example
 
@@ -121,7 +123,24 @@ kind = "test"
 ## For other programs
 
 The coordinator listens on a unix socket with JSON messages, one on each line. A program
-can show what runs, follow events, read output, and start or cancel runs.
+can show what runs, follow events, read output, and start or cancel runs. This asks for
+the current state:
+
+```sh
+echo '{"api":1,"type":"status"}' | nc -U ~/.local/state/diwork/diwork.sock
+```
+
+The answer is one line, here broken into several:
+
+```json response
+{"type":"snapshot","api":1,"seq":5,
+ "runners":[{"name":"mac","online":true,"slots":8,"used":1,"blocked":null,
+   "capabilities":["arm64","macos"],"external":[]}],
+ "runs":[{"run":"r-e202977e","project":"web-shop","dir":"/work/web-shop","id":"tests",
+   "kind":"test","state":"running","runner":"mac","weight":1,
+   "submitted_at":"2026-01-01T17:35:48Z","started_at":"2026-01-01T17:35:48Z"}]}
+```
+
 [docs/api.md](docs/api.md) describes it, and [examples/watch.rs](examples/watch.rs) is a
 small client.
 
@@ -137,6 +156,21 @@ small client.
   own user (and root). There is no other check.
 - The output and history of old runs are not deleted yet. They are in
   `~/.local/state/diwork`.
+
+## Similar tools
+
+- [rr](https://github.com/rileyhilliard/rr) copies your working tree to other machines over
+  SSH, runs a command on one that is free, and streams the output back. It locks a machine
+  for each run, so that others wait or go elsewhere. It is the better choice if you have
+  other machines to run tests on, which diwork cannot use yet.
+- [jobd](https://github.com/musharna/jobd) has one queue for several machines and gives each
+  job to a worker with enough free graphics memory, memory and processors. It is the better
+  choice for GPU jobs on machines with Linux. Its README calls the worker tested on Linux
+  and degraded on macOS.
+- [Pueue](https://github.com/Nukesor/pueue) keeps a queue of shell commands on one machine,
+  and you decide how many run at once. You can pause and reorder them, make one depend on
+  another, and send them input. It is the better choice for a list of long tasks that you
+  manage by hand, and it also runs on Linux and Windows.
 
 ## Licence
 
