@@ -145,6 +145,9 @@ pub fn spawn(s: &Submit, settings: &Settings, output: Output, owned: Owned) -> i
     let started = Instant::now();
     let mut main = Main::new(child, own_group, settings.shared, owned)?;
     main.scope = scope.clone();
+    if let Some(scope) = &mut main.scope {
+        scope.begin();
+    }
     let (out, err) = pipes.unzip();
 
     let (kill, mut kill_requests) = mpsc::channel(1);
@@ -460,7 +463,17 @@ impl Main {
         }
         // What starts from now on may be cleaning up, so it gets no SIGTERM.
         if self.is_first_to_signal() {
-            self.signal(SIGTERM, &others.processes);
+            let mut processes = others.processes;
+            if !self.may_signal_group() {
+                // Again after the mark: a nested command that started since the last
+                // look may already rely on a signal from here. A signal to the group
+                // finds it anyway, and a look would only leave more time in which a
+                // command gets that signal twice.
+                processes.extend(self.others().await.processes);
+                processes.sort();
+                processes.dedup();
+            }
+            self.signal(SIGTERM, &processes);
         }
         let begin = Instant::now();
         let gone = async {
@@ -507,13 +520,15 @@ impl Main {
         true
     }
 
+    /// A shared program may be in the group, or get there just now. Then what starts
+    /// right after the look at the processes gets no signal, only later the SIGKILL.
+    fn may_signal_group(&self) -> bool {
+        self.own_group && self.shared.is_empty()
+    }
+
     /// Sends a signal to its own process group and to those outside it, once to each.
     fn signal(&self, signal: c_int, others: &[(i32, u64)]) {
-        // A shared program may be in the group, or get there just now. Then what
-        // starts right after the look at the processes gets no signal, only later the
-        // SIGKILL.
-        let may_signal_group = self.own_group && self.shared.is_empty();
-        let group_is_ours = may_signal_group && is_same(self.pid, self.start);
+        let group_is_ours = self.may_signal_group() && is_same(self.pid, self.start);
         if group_is_ours {
             unsafe { libc::kill(-self.pid, signal) };
         }

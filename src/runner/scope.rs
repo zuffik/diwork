@@ -24,7 +24,8 @@ const MARK: &str = "ends";
 #[derive(Debug, Clone)]
 pub struct Scope {
     dir: PathBuf,
-    /// Marks around it when it began. Their signals had been sent by then.
+    /// Marks around it when its command had started. The command may have missed their
+    /// signals.
     before: usize,
 }
 
@@ -44,10 +45,15 @@ impl Scope {
         let pid = std::process::id();
         let start = super::procs::start_time(pid as i32)?;
         let dir = outer.join(format!("{pid}-{start}"));
-        outer.is_absolute().then(|| Scope {
-            before: marks_around(&dir),
-            dir,
-        })
+        outer.is_absolute().then_some(Scope { dir, before: 0 })
+    }
+
+    /// To be called once the command has replaced the copy of this process that it
+    /// starts as. A signal to that copy is lost, so the marks made by now do not count.
+    /// If a signal comes after that but its mark was made before, the command gets it
+    /// here once more. That is a moment, and better than none before the SIGKILL.
+    pub fn begin(&mut self) {
+        self.before = marks_around(&self.dir);
     }
 
     pub fn variable(&self) -> &OsStr {
@@ -94,7 +100,11 @@ mod tests {
     fn only_marks_around_a_scope_made_since_it_began_count() {
         let all = tempfile::tempdir().unwrap();
         let run = Scope::of_run(all.path(), "r-1");
-        let inside = |s: &Scope| Scope::inside(s.variable().to_str()).unwrap();
+        let inside = |s: &Scope| {
+            let mut inside = Scope::inside(s.variable().to_str()).unwrap();
+            inside.begin();
+            inside
+        };
         let first = inside(&run);
         let second = inside(&first);
         assert!(std::fs::read_dir(all.path()).unwrap().next().is_none());
@@ -102,7 +112,7 @@ mod tests {
         first.mark().unwrap();
         assert!(second.is_ended_from_outside());
         assert!(!first.is_ended_from_outside() && !run.is_ended_from_outside());
-        // The signal has already been sent.
+        // The signal may have been sent before it was there.
         let late = inside(&first);
         assert!(!late.is_ended_from_outside());
         run.mark().unwrap();

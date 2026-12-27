@@ -133,6 +133,13 @@ pub async fn end_processes(
         let id = run.run.clone();
         tracker.resume_run(id, run.pid, run.start, &run.owned, &run.shared);
     }
+    // Before the look that finds who gets the signal, as in `exec`.
+    for run in &runs {
+        // Without it, some processes get the signal more than once.
+        if let Err(e) = Scope::of_run(scopes, &run.run).mark() {
+            eprintln!("diwork: cannot tell nested commands about their end: {e}");
+        }
+    }
     let begin = Instant::now();
     let mut termed = false;
     let mut looked = true;
@@ -163,12 +170,6 @@ pub async fn end_processes(
             // be found any more. What starts later may be cleaning up, so it gets
             // no SIGTERM.
             termed = true;
-            for run in &runs {
-                // Without it, some processes get the signal more than once.
-                if let Err(e) = Scope::of_run(scopes, &run.run).mark() {
-                    eprintln!("diwork: cannot tell nested commands about their end: {e}");
-                }
-            }
             signal(&runs, shared, SIGTERM);
         }
         sleep(look_again(begin)).await;
