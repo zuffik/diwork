@@ -59,7 +59,8 @@ pub(crate) const GRACE: Duration = Duration::from_secs(10);
 const STOP_WITHIN: Duration = Duration::from_secs(14);
 /// A state is sent at least this often.
 const STATE_EVERY: Duration = Duration::from_secs(10);
-/// The end of a run is not acknowledged, so it is repeated for this long.
+/// The end of a run is not acknowledged, so it is repeated for this long. Only the time
+/// with a connection counts: without one, nobody can have heard of it.
 const REPEAT_FINISHED: Duration = Duration::from_secs(10 * 60);
 /// Old logs are deleted when the runner starts and then once in this time.
 const CLEAN_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -184,6 +185,7 @@ struct Service {
     active: BTreeMap<RunId, ActiveRun>,
     finished: Vec<Finished>,
     link: Option<Link>,
+    connected: Connected,
     /// When to connect again.
     retry_at: Instant,
     /// The last report that was sent on this connection, and when.
@@ -213,7 +215,45 @@ struct ActiveRun {
 
 struct Finished {
     run: FinishedRun,
-    first_sent: Option<Instant>,
+    /// How long there had been a connection when it was first sent.
+    first_sent: Option<Duration>,
+}
+
+impl Finished {
+    fn new(run: FinishedRun) -> Finished {
+        Finished {
+            run,
+            first_sent: None,
+        }
+    }
+
+    fn sent(&mut self, connected: &Connected) {
+        self.first_sent.get_or_insert(connected.time());
+    }
+
+    /// Whether the coordinator had enough time to deal with it.
+    fn is_old(&self, connected: &Connected) -> bool {
+        let sent = self.first_sent;
+        sent.is_some_and(|at| connected.time() - at >= REPEAT_FINISHED)
+    }
+}
+
+/// How long there has been a connection to the coordinator, all in all.
+#[derive(Default)]
+struct Connected {
+    before: Duration,
+    since: Option<Instant>,
+}
+
+impl Connected {
+    fn set(&mut self, is_on: bool) {
+        self.before = self.time();
+        self.since = is_on.then(Instant::now);
+    }
+
+    fn time(&self) -> Duration {
+        self.before + self.since.map_or(Duration::ZERO, |since| since.elapsed())
+    }
 }
 
 impl Service {
@@ -237,6 +277,7 @@ impl Service {
             active: BTreeMap::new(),
             finished: Vec::new(),
             link: None,
+            connected: Connected::default(),
             retry_at: Instant::now(),
             last_state: None,
             link_trouble: Trouble::default(),
@@ -308,11 +349,12 @@ impl Service {
         match Link::open(&self.socket, hello, &mut self.limits).await {
             Ok(link) => {
                 self.link = Some(link);
+                self.connected.set(true);
                 if self.link_trouble.over() {
                     eprintln!("diwork: connected to the coordinator");
                 }
                 for finished in &mut self.finished {
-                    finished.first_sent.get_or_insert_with(Instant::now);
+                    finished.sent(&self.connected);
                 }
                 // Nothing is given to us before this.
                 self.machine.look().await;
@@ -327,6 +369,7 @@ impl Service {
 
     fn lose_link(&mut self, why: &str) {
         self.link = None;
+        self.connected.set(false);
         self.last_state = None;
         self.retry_at = Instant::now() + link::RETRY;
         self.link_trouble
@@ -569,16 +612,16 @@ impl Service {
             duration_s: run.duration_s,
             incomplete: run.incomplete,
         };
-        let first_sent = self.send(message).await.then(Instant::now);
-        self.finished.push(Finished { run, first_sent });
+        let mut finished = Finished::new(run);
+        if self.send(message).await {
+            finished.sent(&self.connected);
+        }
+        self.finished.push(finished);
         self.forget_old_ends();
     }
 
     fn forget_old_ends(&mut self) {
-        self.finished.retain(|f| {
-            let sent = f.first_sent.map(|at| at.elapsed());
-            sent.is_none_or(|ago| ago < REPEAT_FINISHED)
-        });
+        self.finished.retain(|f| !f.is_old(&self.connected));
     }
 
     async fn kill(&mut self, run: &str, reason: String) {

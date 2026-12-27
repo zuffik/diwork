@@ -5,12 +5,12 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use anyhow::bail;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use super::model::{Effect, Input, Timing};
+use super::model::{Effect, Input, Now, Timing};
 use super::state::State;
 use super::store::{Damaged, Store};
 use crate::proto::{
@@ -178,8 +178,9 @@ fn run_event(body: &EventBody) -> Option<&RunEvent> {
 impl Core {
     /// Goes on with what `store` has.
     pub fn new(mut store: Store, timing: Timing) -> anyhow::Result<Core> {
-        let now = SystemTime::now();
-        let saved = store.load(now.checked_sub(timing.keep_ended).unwrap_or(now), now)?;
+        let now = Now::read();
+        let ended_after = now.wall.checked_sub(timing.keep_ended);
+        let saved = store.load(ended_after.unwrap_or(now.wall), now.wall)?;
         // The runners went offline and no event said so. The skipped number
         // makes every subscriber from before start with a snapshot.
         let state = State::restore(
@@ -271,7 +272,7 @@ impl Core {
     }
 
     pub fn why(&self, submit: &Submit) -> Result<(Option<String>, String), Stopped> {
-        Ok(self.lock()?.state.why(submit, SystemTime::now()))
+        Ok(self.lock()?.state.why(submit, Now::read()))
     }
 
     /// The first part is up to date with the first message of the queue.
@@ -429,7 +430,7 @@ impl Inner {
     }
 
     fn apply(&mut self, input: Input) -> Result<(), Stopped> {
-        let effects = self.state.apply(input, SystemTime::now());
+        let effects = self.state.apply(input, Now::read());
         if effects.is_empty() {
             return Ok(());
         }

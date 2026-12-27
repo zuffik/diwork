@@ -19,7 +19,9 @@ A key that diwork does not know is an error that names the file and the key.
 - [`diwork.toml` and `config.toml`](#diworktoml-and-configtoml)
 - [Which task a command gets](#which-task-a-command-gets)
 - [Environment variables](#environment-variables)
+- [diwork inside of diwork](#diwork-inside-of-diwork)
 - [Exit codes](#exit-codes)
+- [Waiting](#waiting)
 - [In the background and with `nohup`](#in-the-background-and-with-nohup)
 - [When the coordinator or the runner is away](#when-the-coordinator-or-the-runner-is-away)
 - [Folders that macOS protects](#folders-that-macos-protects)
@@ -374,6 +376,17 @@ is ended by a signal.
 the output is complete, whatever the code of the run. The other commands end with 0 or
 125.
 
+## Waiting
+
+While a command waits, `diwork` prints the reason on stderr, and again when it changes. If
+only numbers in it change, it does so at most once a minute. `diwork status` always has the
+latest one.
+
+`--max-wait 30m` gives up when the command has not started by then: `diwork` ends with 125,
+and the command does not run. Time in which the machine sleeps does not count, and neither
+does a change of its clock. Only if the coordinator restarts while the command waits, the
+time before that is taken from the clock, with sleep.
+
 ## In the background and with `nohup`
 
 A command belongs to the `diwork` that started it. When that one ends, the coordinator has
@@ -400,7 +413,8 @@ and with `keep_children = true` in the task none are.
 ## When the coordinator or the runner is away
 
 - **There is no coordinator when you start `diwork`:** it asks launchd to start it. If that
-  does not help within 5 seconds, it ends with 125 and the command does not run.
+  does not help within 5 seconds, it ends with 125 and the command does not run. The
+  message has the last line of `coordinator.log`, or says that nothing is installed.
 - **The coordinator goes away later:** the command goes on, and `diwork` tries to connect
   again. After a restart nothing is lost, also not the output. After 10 minutes without a
   coordinator, `diwork` gives up and ends with 125. **The command may then still be

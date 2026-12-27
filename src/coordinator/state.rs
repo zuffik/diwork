@@ -2,9 +2,9 @@
 //! is an argument and everything to be done is returned as `Effect`s.
 
 use std::collections::BTreeMap;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant};
 
-pub use super::model::{Effect, Env, Input, RunRecord, RunnerRecord, Timing};
+pub use super::model::{Effect, Env, Input, Now, RunRecord, RunnerRecord, Timing};
 use super::model::{Run, Runner, queued, rfc3339, since};
 use crate::proto::{
     API, Event, EventBody, ExternalEvent, ExternalInfo, FinishedRun, RunEvent, RunId, RunInfo,
@@ -19,7 +19,7 @@ const MAX_RETRY_S: u64 = 30;
 pub struct State {
     timing: Timing,
     /// From here on, a run that no known runner can take is refused.
-    reject_from: SystemTime,
+    reject_from: Instant,
     seq: u64,
     next_order: u64,
     /// By `order`: a new run goes to the end and none ever moves.
@@ -29,9 +29,9 @@ pub struct State {
 }
 
 impl State {
-    pub fn new(timing: Timing, now: SystemTime) -> State {
+    pub fn new(timing: Timing, now: Now) -> State {
         State {
-            reject_from: now + timing.restart_grace,
+            reject_from: now.steady + timing.restart_grace,
             timing,
             seq: 0,
             next_order: 1,
@@ -44,7 +44,7 @@ impl State {
     /// The state after a restart. `runs` are ordered by their `order`.
     pub fn restore(
         timing: Timing,
-        now: SystemTime,
+        now: Now,
         seq: u64,
         next_order: u64,
         runs: Vec<(RunRecord, Option<Env>)>,
@@ -53,13 +53,12 @@ impl State {
         let mut state = State::new(timing, now);
         state.seq = seq;
         state.next_order = next_order;
-        let owner_due = now + state.timing.restart_grace;
+        let owner_due = now.steady + state.timing.restart_grace;
         for (record, env) in runs {
             let owned = !record.submit.detach && !record.state.is_over();
-            state.runs.push(Run {
-                owner_due: owned.then_some(owner_due),
-                ..Run::new(record, env)
-            });
+            let mut run = Run::new(record, env, now);
+            run.owner_due = owned.then_some(owner_due);
+            state.runs.push(run);
         }
         for record in runners {
             let mut runner = Runner::new(record);
@@ -69,7 +68,7 @@ impl State {
         state
     }
 
-    pub fn apply(&mut self, input: Input, now: SystemTime) -> Vec<Effect> {
+    pub fn apply(&mut self, input: Input, now: Now) -> Vec<Effect> {
         match input {
             Input::Submitted { run, submit } => self.submitted(run, *submit, now),
             Input::OwnerBack(run) => {
@@ -158,7 +157,7 @@ impl State {
     }
 
     /// Where the run would start now, or `None` and why it would not.
-    pub fn why(&self, submit: &Submit, now: SystemTime) -> (Option<String>, String) {
+    pub fn why(&self, submit: &Submit, now: Now) -> (Option<String>, String) {
         let mut queue = self.queue(now);
         queue.push(queued("this run", submit, Duration::ZERO));
         match decide(&queue, &self.views(), &self.active()).pop() {
@@ -174,7 +173,7 @@ impl State {
 
     // --- inputs ---
 
-    fn submitted(&mut self, run: RunId, mut submit: Submit, now: SystemTime) {
+    fn submitted(&mut self, run: RunId, mut submit: Submit, now: Now) {
         let env = std::mem::take(&mut submit.env);
         let record = RunRecord {
             order: self.next_order,
@@ -183,7 +182,7 @@ impl State {
             runner: None,
             weight: submit.task.weight,
             submit,
-            submitted: now,
+            submitted: now.wall,
             started_at: None,
             ended: None,
             exit_code: None,
@@ -193,11 +192,11 @@ impl State {
             cancel: None,
         };
         self.next_order += 1;
-        self.runs.push(Run::new(record, Some(env)));
+        self.runs.push(Run::new(record, Some(env), now));
         self.effects.push(Effect::Persist(run));
     }
 
-    fn cancel(&mut self, run: &str, reason: &str, now: SystemTime) {
+    fn cancel(&mut self, run: &str, reason: &str, now: Now) {
         let Some(i) = self.find(run) else { return };
         let run = &mut self.runs[i];
         run.owner_due = None;
@@ -215,7 +214,7 @@ impl State {
         }
     }
 
-    fn runner_up(&mut self, hello: RunnerHello, now: SystemTime) {
+    fn runner_up(&mut self, hello: RunnerHello, now: Now) {
         let name = hello.config.name.clone();
         let config = hello.config;
         match self.runners.get_mut(&name) {
@@ -261,7 +260,7 @@ impl State {
                     let record = &self.runs[i].record;
                     if record.state != RunState::Running {
                         let at = record.started_at.clone();
-                        self.running(i, at.unwrap_or_else(|| rfc3339(now)), now);
+                        self.running(i, at.unwrap_or_else(|| rfc3339(now.wall)), now);
                     }
                     self.kill(i);
                 }
@@ -280,7 +279,7 @@ impl State {
         }
     }
 
-    fn runner_down(&mut self, name: &str, now: SystemTime) {
+    fn runner_down(&mut self, name: &str, now: Now) {
         let Some(runner) = self.runners.get_mut(name).filter(|r| r.online) else {
             return;
         };
@@ -295,7 +294,7 @@ impl State {
         self.refresh_blocked(name, now);
     }
 
-    fn report(&mut self, name: &str, mut report: RunnerReport, now: SystemTime) {
+    fn report(&mut self, name: &str, mut report: RunnerReport, now: Now) {
         report.external = by_name(report.external);
         let Some(runner) = self.runners.get_mut(name).filter(|r| r.online) else {
             return;
@@ -325,7 +324,7 @@ impl State {
         self.refresh_blocked(name, now);
     }
 
-    fn started(&mut self, runner: &str, run: &str, at: String, now: SystemTime) {
+    fn started(&mut self, runner: &str, run: &str, at: String, now: Now) {
         let Some(i) = self.active_on(run, runner) else {
             return self.kill_stray(runner, run);
         };
@@ -334,7 +333,7 @@ impl State {
         }
     }
 
-    fn refused(&mut self, name: &str, run: &str, report: RunnerReport, now: SystemTime) {
+    fn refused(&mut self, name: &str, run: &str, report: RunnerReport, now: Now) {
         self.report(name, report, now);
         let Some(i) = self.active_on(run, name) else {
             return;
@@ -366,11 +365,11 @@ impl State {
             let run = &mut self.runs[i];
             let pause = MAX_RETRY_S.min(1 << run.refusals.min(10));
             run.refusals += 1;
-            run.retry_at = Some(now + Duration::from_secs(pause));
+            run.retry_at = Some(now.steady + Duration::from_secs(pause));
         }
     }
 
-    fn finished(&mut self, i: usize, ended: FinishedRun, now: SystemTime) {
+    fn finished(&mut self, i: usize, ended: FinishedRun, now: Now) {
         let record = &mut self.runs[i].record;
         record.exit_code = ended.exit_code;
         record.duration_s = Some(ended.duration_s);
@@ -378,7 +377,8 @@ impl State {
         if ended.exit_code.is_some() {
             if record.started_at.is_none() {
                 let duration = Duration::try_from_secs_f64(ended.duration_s).unwrap_or_default();
-                record.started_at = Some(rfc3339(now.checked_sub(duration).unwrap_or(now)));
+                record.started_at =
+                    Some(rfc3339(now.wall.checked_sub(duration).unwrap_or(now.wall)));
             }
             return self.end(i, RunState::Finished, ended.reason, now);
         }
@@ -391,13 +391,13 @@ impl State {
 
     // --- what follows from any input ---
 
-    fn settle(&mut self, now: SystemTime) {
+    fn settle(&mut self, now: Now) {
         let keep = self.timing.keep_ended;
         self.runs.retain(|r| match r.record.ended {
-            Some(ended) => since(ended, now) < keep || since(ended, now).is_zero(),
+            Some(ended) => since(ended, now.wall) < keep || since(ended, now.wall).is_zero(),
             None => true,
         });
-        let is_due = |r: &&Run| r.owner_due.is_some_and(|due| now >= due);
+        let is_due = |r: &&Run| r.owner_due.is_some_and(|due| now.steady >= due);
         let abandoned: Vec<RunId> = self
             .runs
             .iter()
@@ -409,10 +409,10 @@ impl State {
         }
         self.schedule(now);
         for i in 0..self.runs.len() {
-            let record = &self.runs[i].record;
-            if record.state == RunState::Queued
-                && let Some(limit) = record.submit.max_wait_s
-                && since(record.submitted, now) >= Duration::from_secs(limit)
+            let run = &self.runs[i];
+            if run.record.state == RunState::Queued
+                && let Some(limit) = run.record.submit.max_wait_s
+                && run.waited(now) >= Duration::from_secs(limit)
             {
                 let reason = format!("did not start within {limit} s");
                 self.end(i, RunState::Cancelled, Some(reason), now);
@@ -420,12 +420,12 @@ impl State {
         }
     }
 
-    fn schedule(&mut self, now: SystemTime) {
+    fn schedule(&mut self, now: Now) {
         for (run, outcome) in decide(&self.queue(now), &self.views(), &self.active()) {
             let Some(i) = self.find(&run) else { continue };
             match outcome {
                 Outcome::Assign { runner, weight } => self.assign(i, runner, weight, now),
-                Outcome::Reject { reason } if now >= self.reject_from => {
+                Outcome::Reject { reason } if now.steady >= self.reject_from => {
                     if self.runs[i].announced.is_none() {
                         self.announce(i, None, now);
                     }
@@ -453,7 +453,7 @@ impl State {
         }
     }
 
-    fn assign(&mut self, i: usize, runner: String, weight: u32, now: SystemTime) {
+    fn assign(&mut self, i: usize, runner: String, weight: u32, now: Now) {
         if self.runs[i].announced.is_none() {
             self.announce(i, None, now);
         }
@@ -483,21 +483,18 @@ impl State {
     }
 
     /// Announces a queued run, or a new reason why it waits.
-    fn announce(&mut self, i: usize, reason: Option<String>, now: SystemTime) {
+    fn announce(&mut self, i: usize, reason: Option<String>, now: Now) {
         let every = self.timing.announce_every;
         let run = &mut self.runs[i];
         let due = match run.announced {
             None => true,
-            // A clock set back must not silence it.
-            Some(at) => {
-                run.waiting_for != reason && now.duration_since(at).map_or(true, |d| d >= every)
-            }
+            Some(at) => run.waiting_for != reason && now.steady.duration_since(at) >= every,
         };
         if !due {
             return;
         }
         run.waiting_for = reason;
-        run.announced = Some(now);
+        run.announced = Some(now.steady);
         let event = RunEvent {
             runner: run.returned_by.take(),
             ..run.event()
@@ -505,7 +502,7 @@ impl State {
         self.emit(EventBody::RunQueued(event), now);
     }
 
-    fn running(&mut self, i: usize, at: String, now: SystemTime) {
+    fn running(&mut self, i: usize, at: String, now: Now) {
         let run = &mut self.runs[i];
         run.record.state = RunState::Running;
         run.record.started_at = Some(at);
@@ -515,13 +512,13 @@ impl State {
         self.emit(event, now);
     }
 
-    fn end(&mut self, i: usize, state: RunState, reason: Option<String>, now: SystemTime) {
+    fn end(&mut self, i: usize, state: RunState, reason: Option<String>, now: Now) {
         let run = &mut self.runs[i];
         // The weight it really took, as long as it still counts as active.
         run.record.weight = run.weight();
         run.record.state = state.clone();
         run.record.reason = reason;
-        run.record.ended = Some(now);
+        run.record.ended = Some(now.wall);
         run.env = None;
         run.owner_due = None;
         run.waiting_for = None;
@@ -558,7 +555,7 @@ impl State {
         self.effects.push(Effect::ToRunner(runner.into(), kill));
     }
 
-    fn refresh_blocked(&mut self, name: &str, now: SystemTime) {
+    fn refresh_blocked(&mut self, name: &str, now: Now) {
         let Some(runner) = self.runners.get_mut(name) else {
             return;
         };
@@ -575,11 +572,11 @@ impl State {
         self.emit(body, now);
     }
 
-    fn emit(&mut self, body: EventBody, now: SystemTime) {
+    fn emit(&mut self, body: EventBody, now: Now) {
         self.seq += 1;
         self.effects.push(Effect::Emit(Box::new(Event {
             seq: self.seq,
-            ts: rfc3339(now),
+            ts: rfc3339(now.wall),
             body,
         })));
     }
@@ -596,7 +593,7 @@ impl State {
     }
 
     /// The runs to decide about, from the oldest.
-    fn queue(&self, now: SystemTime) -> Vec<Queued> {
+    fn queue(&self, now: Now) -> Vec<Queued> {
         self.runs
             .iter()
             .filter(|r| r.record.state == RunState::Queued && !r.is_paused(now))

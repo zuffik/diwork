@@ -63,6 +63,30 @@ fn old_logs_are_deleted_at_the_start_and_then_once_a_day() {
     assert!(cleaning_due(Some(last), last - day));
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_end_is_repeated_for_ten_minutes_with_a_connection() {
+    let minutes = |m: u64| Duration::from_secs(60 * m);
+    let mut end = Finished::new(not_run("r-1".into(), "why".into()));
+    let mut connected = Connected::default();
+    let wait = async |connected: &mut Connected, is_on: bool, m| {
+        connected.set(is_on);
+        tokio::time::sleep(minutes(m)).await;
+    };
+    // Nobody has heard of it.
+    wait(&mut connected, true, 60).await;
+    assert!(!end.is_old(&connected));
+    end.sent(&connected);
+    wait(&mut connected, true, 6).await;
+    wait(&mut connected, false, 600).await;
+    assert!(!end.is_old(&connected));
+    // Sent once more after connecting again.
+    end.sent(&connected);
+    wait(&mut connected, true, 3).await;
+    assert!(!end.is_old(&connected));
+    wait(&mut connected, true, 1).await;
+    assert!(end.is_old(&connected));
+}
+
 // The runtime of these tests has one thread, which must never be blocked.
 
 #[tokio::test]

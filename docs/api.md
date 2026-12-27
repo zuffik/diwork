@@ -429,7 +429,7 @@ here, and the command does not wait for it.
 | `env` | the variables of the command, `PATH` too. The runner adds those from its own `runner.toml`, which win. Optional: without it, the command has only those and what bash sets by itself, nothing from the environment of the runner. In any case it gets `DIWORK_RUN`, the id of the run |
 | `detach` | true: the run does not depend on this connection. Default false |
 | `force` | true: start it without regard to slots, load and other programs. Default false |
-| `max_wait_s` | cancel it if it has not started after this many seconds. Default: wait forever |
+| `max_wait_s` | cancel it if it has not started after this many seconds. Time in which the machine of the coordinator sleeps does not count, except when the coordinator restarts meanwhile. Default: wait forever |
 | `task` | see below |
 
 The task:

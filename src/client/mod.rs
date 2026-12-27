@@ -13,7 +13,8 @@ use serde_json::Value;
 use serde_json::error::Category;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::io::{self, ErrorKind, Write};
+use std::fs::File;
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -86,9 +87,12 @@ impl Conn {
         if !is_service(std::env::var_os("DIWORK_STATE_DIR").as_deref()) {
             bail!(absent);
         }
+        let mut installed = true;
         let started = async {
             let kickstart = tokio::task::spawn_blocking(|| kickstart().status()).await;
             if !kickstart.is_ok_and(|status| status.is_ok_and(|s| s.success())) {
+                // launchd does not know it.
+                installed = false;
                 return None;
             }
             loop {
@@ -100,7 +104,8 @@ impl Conn {
         };
         let started = timeout(START_WITHIN, started).await.ok().flatten();
         started.with_context(|| {
-            format!("{absent} and could not be started. To install it: diwork runner install")
+            let log = socket.with_file_name("coordinator.log");
+            not_started(&absent, installed, &log)
         })
     }
 
@@ -180,6 +185,33 @@ fn refusal(answer: Response) -> String {
         Response::Error { message, .. } => message,
         _ => "the coordinator gave an unexpected answer".into(),
     }
+}
+
+/// Why there is no coordinator although launchd was asked for it. `installed`: launchd
+/// knows it.
+fn not_started(absent: &str, installed: bool, log: &Path) -> String {
+    if !installed {
+        return format!("{absent} and could not be started. To install it: diwork runner install");
+    }
+    let absent = format!("{absent} and did not start");
+    match last_line(log) {
+        Some(line) => format!("{absent}. The last line of {}: {line}", log.display()),
+        None => format!("{absent}, see {}", log.display()),
+    }
+}
+
+/// The last line with anything in it.
+fn last_line(log: &Path) -> Option<String> {
+    let mut file = File::open(log).ok()?;
+    let length = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(length.saturating_sub(4096)))
+        .ok()?;
+    let mut end = Vec::new();
+    file.take(4096).read_to_end(&mut end).ok()?;
+    let end = String::from_utf8_lossy(&end);
+    let line = end.lines().rfind(|line| !line.trim().is_empty())?;
+    // It must not do anything to the terminal.
+    Some(line.replace(char::is_control, "\u{fffd}"))
 }
 
 /// Whether the coordinator is the one that launchd takes care of. A state
@@ -315,6 +347,30 @@ mod tests {
     use std::os::unix::ffi::OsStringExt;
 
     use super::*;
+
+    #[test]
+    fn a_coordinator_that_cannot_start_says_where_its_log_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("coordinator.log");
+        let shown = log.display();
+        let message = || not_started("it is not running", true, &log);
+        assert_eq!(
+            message(),
+            format!("it is not running and did not start, see {shown}")
+        );
+        let lines = "old\ndiwork: cannot open the database: \x1b[1mdisk full\n\n  \n";
+        std::fs::write(&log, "x".repeat(100_000) + lines).unwrap();
+        let last = "diwork: cannot open the database: \u{fffd}[1mdisk full";
+        assert_eq!(
+            message(),
+            format!("it is not running and did not start. The last line of {shown}: {last}")
+        );
+        // Whatever an earlier installation has left there.
+        let message = not_started("it is not running", false, &log);
+        let expected = "it is not running and could not be started. \
+                        To install it: diwork runner install";
+        assert_eq!(message, expected);
+    }
 
     #[test]
     fn only_the_default_coordinator_is_started() {

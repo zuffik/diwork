@@ -1,7 +1,8 @@
 //! What `state` works with: its inputs and effects, a run and a runner.
 
 use std::collections::BTreeMap;
-use std::time::{Duration, SystemTime};
+use std::ops::AddAssign;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -10,6 +11,33 @@ use crate::proto::{
     RunnerInfo, RunnerPublic, RunnerReport, Submit, ToRunner,
 };
 use crate::scheduler::{Active, Queued, RunnerView, guard, used};
+
+/// The time on both clocks.
+#[derive(Debug, Clone, Copy)]
+pub struct Now {
+    /// For what people see and what is stored. It counts sleep, and somebody may set
+    /// it.
+    pub wall: SystemTime,
+    /// For how long something takes: it only goes forward, and stands still while the
+    /// machine sleeps. It means nothing to another process.
+    pub steady: Instant,
+}
+
+impl Now {
+    pub fn read() -> Now {
+        Now {
+            wall: SystemTime::now(),
+            steady: Instant::now(),
+        }
+    }
+}
+
+impl AddAssign<Duration> for Now {
+    fn add_assign(&mut self, time: Duration) {
+        self.wall += time;
+        self.steady += time;
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Timing {
@@ -153,19 +181,25 @@ pub struct Run {
     /// Slots the run was last seen to take.
     pub observed: u32,
     /// Cancelled at this time unless its owner comes back.
-    pub owner_due: Option<SystemTime>,
+    pub owner_due: Option<Instant>,
     /// Why it waits, as last announced. The snapshot shows the same, or a
     /// subscriber could be left with a reason that no event corrects.
     pub waiting_for: Option<String>,
-    pub announced: Option<SystemTime>,
+    pub announced: Option<Instant>,
     pub returned_by: Option<String>,
     pub refusals: u32,
-    pub retry_at: Option<SystemTime>,
+    pub retry_at: Option<Instant>,
+    /// When this process got to know it, and how long it had waited by then. Only the
+    /// wall clock says that after a restart.
+    known_since: Instant,
+    waited_before: Duration,
 }
 
 impl Run {
-    pub fn new(record: RunRecord, env: Option<Env>) -> Run {
+    pub fn new(record: RunRecord, env: Option<Env>, now: Now) -> Run {
         Run {
+            known_since: now.steady,
+            waited_before: since(record.submitted, now.wall),
             record,
             env,
             observed: 0,
@@ -217,13 +251,18 @@ impl Run {
         }
     }
 
-    pub fn is_paused(&self, now: SystemTime) -> bool {
-        self.retry_at.is_some_and(|at| now < at)
+    pub fn is_paused(&self, now: Now) -> bool {
+        self.retry_at.is_some_and(|at| now.steady < at)
     }
 
-    pub fn queued(&self, now: SystemTime) -> Queued {
+    /// How long ago it was submitted.
+    pub fn waited(&self, now: Now) -> Duration {
+        self.waited_before + now.steady.duration_since(self.known_since)
+    }
+
+    pub fn queued(&self, now: Now) -> Queued {
         let record = &self.record;
-        queued(&record.run, &record.submit, since(record.submitted, now))
+        queued(&record.run, &record.submit, self.waited(now))
     }
 }
 

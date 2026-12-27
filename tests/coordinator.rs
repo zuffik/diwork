@@ -3,13 +3,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use diwork::config::{Kind, TaskSpec};
 use diwork::coordinator::server::serve_until;
-use diwork::coordinator::state::{Effect, Input, State, Timing};
+use diwork::coordinator::state::{Effect, Input, Now, State, Timing};
 use diwork::proto::*;
 use diwork::runner::runlog::{LogWriter, read_from};
 use diwork::wire::{Lines, send};
@@ -356,13 +356,16 @@ fn run_event(event: &Event) -> Option<&RunEvent> {
 /// The state alone, with a clock the test moves.
 struct Sim {
     state: State,
-    now: SystemTime,
+    now: Now,
     count: u32,
 }
 
 impl Sim {
     fn new() -> Sim {
-        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let now = Now {
+            wall: SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000),
+            steady: Instant::now(),
+        };
         Sim {
             state: State::new(Timing::default(), now),
             now,
@@ -381,8 +384,31 @@ impl Sim {
         self.state.apply(input, self.now)
     }
 
+    /// The coordinator ends and another one goes on with what was stored.
+    fn restart(&mut self) {
+        let runs = (1..=self.count).map(|i| {
+            let run = format!("r-{i}");
+            let (record, env) = self.state.record(&run).unwrap();
+            (record.clone(), env.cloned())
+        });
+        let runs = runs.collect();
+        let runners = vec![self.state.runner_record("box").unwrap().clone()];
+        let (seq, next) = (self.state.seq(), u64::from(self.count) + 1);
+        self.state = State::restore(Timing::default(), self.now, seq, next, runs, runners);
+    }
+
     fn after(&mut self, seconds: u64) -> Vec<Effect> {
         self.now += Duration::from_secs(seconds);
+        self.apply(Input::Tick)
+    }
+
+    /// The Mac slept for so long, or somebody set the clock.
+    fn clock_moves(&mut self, seconds: i64) -> Vec<Effect> {
+        let by = Duration::from_secs(seconds.unsigned_abs());
+        match seconds > 0 {
+            true => self.now.wall += by,
+            false => self.now.wall -= by,
+        }
         self.apply(Input::Tick)
     }
 
@@ -664,6 +690,68 @@ fn max_wait_ends_the_queued_run_with_reason() {
         max_wait_s: Some(0),
         ..submit("app", 1)
     });
+    assert_eq!(sim.state_of(&run), RunState::Assigned);
+}
+
+const HOUR: i64 = 60 * 60;
+
+#[test]
+fn max_wait_counts_neither_sleep_nor_changes_of_the_clock() {
+    for moves in [HOUR, -HOUR] {
+        let mut sim = Sim::with_box();
+        sim.submit(submit("first", 8));
+        let run = sim.submit(Submit {
+            max_wait_s: Some(30),
+            ..submit("app", 1)
+        });
+        sim.after(10);
+        sim.clock_moves(moves);
+        sim.after(19);
+        assert_eq!(sim.state_of(&run), RunState::Queued, "{moves}");
+        sim.after(1);
+        assert_eq!(sim.state_of(&run), RunState::Cancelled, "{moves}");
+    }
+}
+
+#[test]
+fn the_wait_before_a_restart_counts_and_owners_have_a_minute_awake() {
+    let mut sim = Sim::with_box();
+    let running = sim.submit(submit("first", 8));
+    let patient = sim.submit(Submit {
+        detach: false,
+        ..submit("app", 1)
+    });
+    let run = sim.submit(Submit {
+        max_wait_s: Some(100),
+        ..submit("other", 1)
+    });
+    sim.after(50);
+    sim.restart();
+    sim.clock_moves(HOUR);
+    sim.after(49);
+    for waits in [&patient, &run] {
+        assert_eq!(sim.state_of(waits), RunState::Queued);
+    }
+    sim.after(1);
+    let reason = |sim: &Sim, run| sim.info(run).reason.unwrap();
+    assert!(reason(&sim, &run).contains("100 s"));
+    sim.after(9);
+    assert_eq!(sim.state_of(&patient), RunState::Queued);
+    sim.after(1);
+    assert_eq!(reason(&sim, &patient), "the client did not come back");
+    // It counts as active until its runner says that it ended.
+    assert_eq!(sim.state_of(&running), RunState::Assigned);
+}
+
+#[test]
+fn a_pause_after_a_refusal_does_not_follow_the_clock() {
+    let mut sim = Sim::with_box();
+    let run = sim.submit(submit("app", 1));
+    sim.refuse(&run, calm());
+    sim.clock_moves(HOUR);
+    assert_eq!(sim.state_of(&run), RunState::Queued);
+    sim.clock_moves(-2 * HOUR);
+    sim.after(1);
     assert_eq!(sim.state_of(&run), RunState::Assigned);
 }
 

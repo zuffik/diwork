@@ -345,6 +345,9 @@ pub(super) async fn attach(
     Ok(code)
 }
 
+/// How often to print a reason for waiting in which only the numbers are new.
+const NUMBERS_EVERY: Duration = Duration::from_secs(60);
+
 struct Follower {
     run: RunId,
     socket: PathBuf,
@@ -355,8 +358,8 @@ struct Follower {
     next: u64,
     /// Where output was missing, and was asked for again.
     gap_at: Option<u64>,
-    /// Why the run waits, as last printed.
-    waiting: Option<String>,
+    /// Why the run waits, as last printed, and when.
+    waiting: Option<(String, Instant)>,
     /// The runner of the run is not connected.
     away: Option<Away>,
     /// How the run ended, while its output is still to come.
@@ -568,12 +571,21 @@ impl Follower {
         }
     }
 
+    /// Whether to print why the run waits. While others come and go, the numbers in it
+    /// change all the time.
+    fn is_news(&self, reason: &str) -> bool {
+        let Some((last, at)) = &self.waiting else {
+            return true;
+        };
+        last != reason && (!differ_in_numbers(last, reason) || at.elapsed() >= NUMBERS_EVERY)
+    }
+
     fn going(&mut self, info: RunInfo) {
-        if let Some(reason) = &info.waiting_for
-            && info.waiting_for != self.waiting
+        if let Some(reason) = info.waiting_for
+            && self.is_news(&reason)
         {
             self.messages.say(format!("waiting: {reason}"));
-            self.waiting = info.waiting_for;
+            self.waiting = Some((reason, Instant::now()));
         }
         if !info.runner_offline {
             self.runner_is_back();
@@ -585,6 +597,15 @@ impl Follower {
             });
         }
     }
+}
+
+/// Whether the texts differ in nothing but numbers. A number inside of a name, as in the
+/// id of a run, is a part of the name.
+fn differ_in_numbers(a: &str, b: &str) -> bool {
+    let is_number = |word: &str| word.bytes().all(|b| b.is_ascii_digit());
+    let same = |(a, b): (&str, &str)| a == b || (is_number(a) && is_number(b));
+    let (a, b) = (a.split(' '), b.split(' '));
+    a.clone().count() == b.clone().count() && a.zip(b).all(same)
 }
 
 /// The signals that ask the client to end.
@@ -975,5 +996,37 @@ mod tests {
         let (end, ()) = tokio::join!(played.follower.follow(played.conn), coordinator);
         assert!(matches!(end, End::Over(_)), "{end:?}");
         assert_eq!(all(played.messages).await, ["waiting: box: not connected"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reason_with_other_numbers_is_printed_once_a_minute() {
+        let mut played = play();
+        let mut hear = |reason: &str| {
+            played.follower.going(RunInfo {
+                runner: None,
+                waiting_for: Some(reason.into()),
+                ..info(RunState::Queued, None, None)
+            });
+        };
+        // For 90 seconds, every 5 seconds.
+        for i in 0..18 {
+            hear(&format!("mac2: {} of 12 slots free", i % 4));
+            sleep(Duration::from_secs(5)).await;
+        }
+        // These are other reasons, also if only a number is different in them.
+        hear("mac3: 1 of 12 slots free");
+        hear("directory in use by r-00000001 on mac3");
+        hear("directory in use by r-00000002 on mac3");
+        hear("directory in use by r-00000002 on mac3");
+        drop(played.follower);
+        let expected = [
+            "waiting: mac2: 0 of 12 slots free",
+            // After 12 times 5 seconds the number is the first one again.
+            "waiting: mac2: 1 of 12 slots free",
+            "waiting: mac3: 1 of 12 slots free",
+            "waiting: directory in use by r-00000001 on mac3",
+            "waiting: directory in use by r-00000002 on mac3",
+        ];
+        assert_eq!(all(played.messages).await, expected);
     }
 }
