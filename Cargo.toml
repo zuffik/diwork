@@ -1,0 +1,16 @@
+[package]
+name = "diwork"
+version = "0.1.0"
+edition = "2024"
+description = "Queue builds and other commands on your own machines, in slots"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+globset = "0.4.22"
+serde = { version = "1.0.230", features = ["derive"] }
+toml = { version = "1.2.3", features = ["preserve_order"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
