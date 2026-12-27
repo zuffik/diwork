@@ -20,7 +20,7 @@ use diwork::service::Service::{Coordinator, Runner};
 use diwork::service::{
     Cancelled, Interrupt, Mac, Reply, Service, Terminal, Ui, default_config, listen,
 };
-use libc::{SIGINT, SIGTERM};
+use libc::{SIGINT, SIGKILL, SIGTERM};
 use serde_json::{Value, json};
 
 use super::WAIT_FOR_GO;
@@ -32,6 +32,7 @@ const LINGERS: Duration = Duration::from_millis(300);
 struct Job {
     child: Child,
     program: String,
+    started: std::time::SystemTime,
     leaving: Option<Instant>,
 }
 
@@ -57,6 +58,8 @@ struct Launchd<'a> {
     refuses: Cell<u32>,
     /// `bootout` fails and ends nothing.
     keeps: Cell<bool>,
+    /// `bootout` has to kill what no longer answers, as launchd does in the end.
+    kills: Cell<bool>,
     /// The service that somebody has disabled.
     disabled: Cell<Option<Service>>,
     /// Runs this instead of the runner.
@@ -120,6 +123,7 @@ impl<'a> Launchd<'a> {
             session: Cell::new(true),
             refuses: Cell::new(0),
             keeps: Cell::new(false),
+            kills: Cell::new(false),
             disabled: Cell::new(None),
             instead: Cell::new(None),
             version: Cell::new(None),
@@ -200,7 +204,8 @@ impl<'a> Launchd<'a> {
                 let job = job.expect("it is not loaded");
                 // Otherwise its number may belong to somebody else.
                 if job.child.try_wait().unwrap().is_none() {
-                    send_signal(&job.child, SIGTERM);
+                    let kills = self.kills.get();
+                    send_signal(&job.child, if kills { SIGKILL } else { SIGTERM });
                 }
                 job.leaving = Some(Instant::now());
                 reply(0, "")
@@ -247,6 +252,7 @@ impl<'a> Launchd<'a> {
                 let job = Job {
                     child,
                     program: program.into(),
+                    started: std::time::SystemTime::now(),
                     leaving: None,
                 };
                 jobs.insert(label, job);
@@ -329,6 +335,20 @@ impl<'a> Launchd<'a> {
 
     fn install_runner(&self, coordinator: Option<&str>, force: bool) -> Result<(), String> {
         said(self.act(async |mac| mac.install_runner(coordinator, force).await))
+    }
+
+    /// An installation that is killed when it says this for the first time.
+    fn install_killed_at(&self, service: Service, moment: &'static str) {
+        self.hook
+            .replace(Some((moment, Box::new(|| panic!("killed on purpose")))));
+        let install = std::panic::AssertUnwindSafe(|| self.install(service));
+        assert!(std::panic::catch_unwind(install).is_err(), "{moment}");
+    }
+
+    /// What is written down in the state directory.
+    fn record(&self) -> Value {
+        let text = std::fs::read(self.place.path("state/install.json")).unwrap();
+        serde_json::from_slice(&text).unwrap()
     }
 
     fn uninstall(&self, service: Service) -> Result<(), String> {
@@ -534,6 +554,7 @@ fn the_steps_of_an_installation_have_this_order() {
         "done found 1 coordinator",
         "choose Which coordinator does this runner belong to? \
          [(\"new-box, this machine\", \"unix\")]",
+        "launchctl print gui/1/dev.diwork.coordinator",
         "launchctl print gui/1/dev.diwork.runner",
         "done the files are in place",
         "step stopping the runner",
@@ -559,7 +580,10 @@ fn the_steps_of_an_installation_have_this_order() {
         "launchctl print gui/1/dev.diwork.runner",
         "step looking for coordinators",
         "done the coordinator on this machine answers",
+        "launchctl print gui/1/dev.diwork.coordinator",
         "launchctl print-disabled gui/1",
+        "launchctl print gui/1/dev.diwork.coordinator",
+        "launchctl print gui/1/dev.diwork.runner",
         "done the files are in place",
         "step stopping the runner",
         "launchctl print gui/1/dev.diwork.runner",
@@ -721,8 +745,9 @@ fn cancelling_before_the_first_change_leaves_everything_as_it_was() {
 /// Waits until nothing runs any more.
 fn is_over(place: &Place) {
     eventually("the end of the runs", || {
-        let is_active = |run: &Value| run["state"] == "running" || run["state"] == "queued";
-        (!place.runs().iter().any(is_active)).then_some(())
+        // A short command may be over before the coordinator hears that it runs.
+        let is_over = |run: &Value| run["state"] == "finished";
+        place.runs().iter().all(is_over).then_some(())
     });
 }
 
@@ -771,22 +796,167 @@ fn a_run_that_waits_does_not_start_during_an_installation() {
 }
 
 #[test]
-fn what_a_killed_installation_has_drained_is_resumed_by_the_next() {
+fn what_the_user_drains_is_left_to_the_user() {
     let place = Place::new();
     let launchd = Launchd::installed(&place);
-    let record = place.path("state/install.json");
-    let mut value: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
-    assert_eq!(value["drained"], json!([]));
-    value["drained"] = json!(["box"]);
-    value["behind"] = json!([Coordinator.label()]);
-    std::fs::write(&record, value.to_string()).unwrap();
+    // A note of an earlier version about something that is long over.
+    let mut record = launchd.record();
+    record["drained"] = json!(["box"]);
+    std::fs::write(place.path("state/install.json"), record.to_string()).unwrap();
     launchd.drain(true);
+    for service in [Runner, Coordinator] {
+        launchd.install(service).unwrap();
+        assert!(launchd.is_draining());
+    }
+    launchd.uninstall(Runner).unwrap();
+    assert!(launchd.is_draining());
+}
+
+/// The program is the one that `another_program` has made.
+fn both_run_the_new_program(launchd: &Launchd) {
+    let copy = launchd.copy();
+    let new = std::fs::read(&*launchd.exe.borrow()).unwrap();
+    assert!(std::fs::read(&copy).unwrap() == new);
+    let since = std::fs::metadata(&copy).unwrap().modified().unwrap();
+    for service in [Coordinator, Runner] {
+        assert_eq!(launchd.program(service), copy);
+        let started = launchd.jobs.borrow()[service.label()].started;
+        assert!(started >= since, "{service:?} still runs the old one");
+    }
+    assert_eq!(launchd.record()["behind"], json!([]));
+    let ended = launchd.place.run("echo works").end();
+    assert_eq!((ended.code, ended.out()), (Some(0), "works\n"));
+}
+
+#[test]
+fn any_installation_completes_one_that_was_killed() {
+    for killed in [Coordinator, Runner] {
+        for moment in [
+            "stopping the runner",
+            "stopping the coordinator",
+            "starting the coordinator",
+            "starting the runner",
+        ] {
+            for next in [Coordinator, Runner] {
+                let place = Place::new();
+                let launchd = Launchd::installed(&place);
+                another_program(&launchd);
+                launchd.install_killed_at(killed, moment);
+                eprintln!("{killed:?} killed at {moment}, then {next:?}");
+                launchd.install(next).unwrap();
+                both_run_the_new_program(&launchd);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_service_that_was_stopped_is_started_by_the_installation_of_the_other() {
+    let place = Place::new();
+    let launchd = Launchd::installed(&place);
+    let stop = |service: Service| {
+        let target = format!("gui/1/{}", service.label());
+        launchd.launchctl(&["bootout", &target]).unwrap();
+        eventually("the end of a service", || {
+            let gone = launchd.launchctl(&["print", &target]).unwrap().code == 113;
+            gone.then_some(())
+        });
+    };
+    stop(Coordinator);
     launchd.install(Runner).unwrap();
-    assert!(!launchd.is_draining());
-    // It had replaced the program, but not restarted the other service yet.
+    assert!(launchd.told().contains("starting the coordinator"));
+    stop(Runner);
+    launchd.install(Coordinator).unwrap();
+    assert_eq!(
+        launchd.changes(),
+        [OUT_COORDINATOR, UP_COORDINATOR, UP_RUNNER]
+    );
+    stop(Coordinator);
+    launchd.disabled.set(Some(Coordinator));
+    let error = launchd.install(Runner).unwrap_err();
+    assert!(error.contains("launchctl enable"), "{error}");
+}
+
+#[test]
+fn a_coordinator_that_hangs_is_replaced_and_the_runner_left_for_later() {
+    let place = Place::new();
+    let launchd = Launchd::installed(&place);
+    let mut client = place.run(&format!("{WAIT_FOR_GO}; exit 7"));
+    place.until_state("running");
+    another_program(&launchd);
+    let hang = || {
+        send_signal(
+            &launchd.jobs.borrow()[Coordinator.label()].child,
+            libc::SIGSTOP,
+        )
+    };
+    launchd.kills.set(true);
+    hang();
+    launchd.install(Coordinator).unwrap();
+    assert_eq!(launchd.changes(), [OUT_COORDINATOR, UP_COORDINATOR]);
+    assert!(launchd.told().contains("the runner was not updated yet"));
+    assert!(client.is_running());
+    place.go();
+    assert_eq!(client.end().code, Some(7));
+
+    for act in [
+        &|| launchd.install(Runner) as Result<(), String>,
+        &|| launchd.uninstall(Runner),
+        &|| launchd.uninstall(Coordinator),
+    ] as [&dyn Fn() -> Result<(), String>; 3]
+    {
+        hang();
+        let error = act().unwrap_err();
+        assert!(
+            error.contains("--force") || error.contains("diwork coordinator install"),
+            "{error}"
+        );
+        send_signal(
+            &launchd.jobs.borrow()[Coordinator.label()].child,
+            libc::SIGCONT,
+        );
+    }
+    hang();
+    launchd.install_with(Coordinator, true).unwrap();
     assert_eq!(launchd.changes(), RESTART);
-    launchd.install(Runner).unwrap();
-    assert_eq!(launchd.changes(), [OUT_RUNNER, UP_RUNNER]);
+}
+
+#[test]
+fn the_copy_is_known_by_its_content() {
+    let place = Place::new();
+    let launchd = Launchd::installed(&place);
+    let copy = launchd.copy();
+    // As after a restore: another inode and time, and perhaps another device.
+    let restore = |from: &Path| {
+        let new = copy.with_extension("restored");
+        std::fs::copy(from, &new).unwrap();
+        std::fs::rename(&new, &copy).unwrap();
+    };
+    let old = launchd.record()["copies"].clone();
+    let before = place.path("before");
+    std::fs::copy(&copy, &before).unwrap();
+    restore(&before);
+    launchd.install(Coordinator).unwrap();
+    another_program(&launchd);
+    launchd.install(Coordinator).unwrap();
+
+    // Killed after the new one was announced, before or after it was put in place.
+    let mut record = launchd.record();
+    let copies = record["copies"].as_array_mut().unwrap();
+    copies.extend(old.as_array().unwrap().iter().cloned());
+    assert_eq!(copies.len(), 2);
+    let after = place.path("after");
+    std::fs::copy(&copy, &after).unwrap();
+    for program in [&before, &after] {
+        restore(program);
+        std::fs::write(place.path("state/install.json"), record.to_string()).unwrap();
+        launchd.install(Coordinator).unwrap();
+        launchd.install(Runner).unwrap();
+    }
+    restore(&after);
+    launchd.uninstall(Runner).unwrap();
+    launchd.uninstall(Coordinator).unwrap();
+    assert_eq!(files(place.path("home")), NOTHING);
 }
 
 #[test]
@@ -1344,7 +1514,7 @@ fn on_a_terminal_enter_is_enough_and_everything_else_cancels() {
         let (screen, code) = on_a_terminal(keys, signal, &[]);
         assert_eq!(code, Some(expected), "{screen}");
         assert!(
-            screen.contains("cancelled, nothing was changed"),
+            screen.contains("cancelled, nothing was installed or removed"),
             "{screen}"
         );
         assert!(!screen.contains("Operation"), "{screen}");

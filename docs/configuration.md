@@ -64,12 +64,16 @@ updates. Only a program from a build directory of cargo is copied, to
 service on this machine with an older version, or replaces the copy that it uses, it restarts
 that one too and says so. If that would end runs, `diwork coordinator install` leaves the
 runner as it is and says that `diwork runner install` is still to be done; with `--force` it
-does not wait. When a service has another version than the `diwork` that you call, that is
+does not wait. The same holds if a coordinator hangs, so that nobody knows what runs. When a service has another version than the `diwork` that you call, that is
 said on stderr, together with the command that solves it.
 
 While a runner is installed or removed, nothing new starts there. What waits starts afterwards.
+`diwork runner drain` is a separate thing and stays as you have set it.
+
 Ctrl+C or Esc cancels an installation until the first change. After that it is completed,
-as stopping half way would leave no service running.
+as stopping half way would leave no service running. If it is killed nevertheless, install
+either service again: that restarts whatever still has to. It also starts the other service
+if that is installed but stopped.
 
 ## `runner.toml`
 

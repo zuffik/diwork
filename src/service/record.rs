@@ -7,19 +7,18 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
-use super::program::FileId;
+use super::Service;
 use super::staged::{Staged, sweep};
 
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Record {
-    /// The program that was copied. Two while one replaces the other. Nothing else
-    /// shows that a file is ours to replace or remove.
-    pub copies: Vec<FileId>,
-    /// The labels of services that still run what was there before.
+    /// The content of the program that was copied. Two while one replaces the other.
+    /// Nothing else shows that a file is ours to replace or remove.
+    pub copies: Vec<String>,
+    /// The labels of services that have to restart, and do not run with the new files
+    /// yet, or not at all.
     pub behind: Vec<String>,
-    /// Runners that start nothing new because of the installer, not of the user.
-    pub drained: Vec<String>,
     #[serde(skip)]
     path: PathBuf,
 }
@@ -31,6 +30,16 @@ impl Record {
         // One that cannot be read proves nothing, so nothing is taken for ours.
         let record: Record = serde_json::from_slice(&text).unwrap_or_default();
         Record { path, ..record }
+    }
+
+    pub fn is_behind(&self, service: Service) -> bool {
+        self.behind.iter().any(|label| label == service.label())
+    }
+
+    /// The service runs as it should, or is gone.
+    pub fn runs(&mut self, service: Service) -> anyhow::Result<()> {
+        self.behind.retain(|label| label != service.label());
+        self.save()
     }
 
     /// Without anything to remember, there is no file.
@@ -64,15 +73,14 @@ mod tests {
         let mut record = Record::load(dir.path());
         record.save().unwrap();
         assert!(!file.exists());
-        record.drained.push("mac".into());
-        record.copies.extend(FileId::of(dir.path()).unwrap());
+        record.behind.push(Service::Runner.label().into());
+        record.copies.push("abc".into());
         record.save().unwrap();
         assert_eq!(Record::load(dir.path()), record);
         std::fs::write(&file, "{").unwrap();
-        assert_eq!(Record::load(dir.path()).copies, []);
-        let mut empty = Record::load(dir.path());
-        empty.drained.clear();
-        empty.save().unwrap();
+        assert!(Record::load(dir.path()).copies.is_empty());
+        record.copies.clear();
+        record.runs(Service::Runner).unwrap();
         assert!(!file.exists());
     }
 }

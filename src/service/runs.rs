@@ -7,11 +7,12 @@ use anyhow::{Context, bail, ensure};
 use tokio::time::{sleep, timeout};
 
 use super::log::{Tail, log_of};
-use super::record::Record;
+use super::settings::load;
 use super::{LOOK_AGAIN, Mac, Service};
 use crate::client::Conn;
 use crate::proto::{Request, Response, Snapshot};
 use crate::runner;
+use crate::scheduler::HELD;
 use crate::version::version;
 
 const ANSWER_WITHIN: Duration = Duration::from_secs(5);
@@ -25,6 +26,9 @@ pub(super) enum Runs {
     Around(String),
     Unknown(anyhow::Error),
 }
+
+/// Nothing new starts on the runner as long as this is there, if there is a coordinator.
+pub(super) struct Hold(#[allow(dead_code)] Option<Conn>);
 
 impl Mac<'_> {
     pub(super) fn what_runs_around(&self) -> Option<String> {
@@ -48,11 +52,30 @@ impl Mac<'_> {
         }
     }
 
+    /// Whether there is a runner on this machine that a restart would end.
+    pub(super) fn has_runner(&self) -> anyhow::Result<bool> {
+        Ok(self.is_loaded(Service::Runner)? || self.is_running(Service::Runner)?)
+    }
+
+    /// Every active run, wherever it is.
     pub(super) async fn what_runs(&self) -> anyhow::Result<Runs> {
+        self.what_runs_if(true).await
+    }
+
+    /// The runs that end with the runner. Without one, the coordinator may still wait to
+    /// hear how some have ended, which needs a runner.
+    async fn what_would_end(&self) -> anyhow::Result<Runs> {
+        self.what_runs_if(self.has_runner()?).await
+    }
+
+    async fn what_runs_if(&self, ask: bool) -> anyhow::Result<Runs> {
         if let Some(run) = self.what_runs_around() {
             return Ok(Runs::Around(run));
         }
-        let snapshot = self.snapshot().await;
+        let snapshot = match ask {
+            true => self.snapshot().await,
+            false => Ok(None),
+        };
         // Whatever it says then.
         self.interrupt.check()?;
         let runs = match snapshot {
@@ -72,7 +95,7 @@ impl Mac<'_> {
 
     /// The runs that end when the runner does. Refuses if that is not wanted.
     pub(super) async fn may_end_runs(&self, force: bool) -> anyhow::Result<Option<String>> {
-        match self.what_runs().await? {
+        match self.what_would_end().await? {
             Runs::Nothing => Ok(None),
             Runs::Some(runs) => {
                 ensure!(
@@ -108,6 +131,14 @@ impl Mac<'_> {
     }
 
     async fn ask(&self, request: Request) -> anyhow::Result<Option<Response>> {
+        Ok(self
+            .connect_and_ask(request)
+            .await?
+            .map(|(_, answer)| answer))
+    }
+
+    /// Also the connection, which some answers belong to.
+    async fn connect_and_ask(&self, request: Request) -> anyhow::Result<Option<(Conn, Response)>> {
         let ask = async {
             let socket = self.state.join("diwork.sock");
             let absent = [ErrorKind::NotFound, ErrorKind::ConnectionRefused];
@@ -118,83 +149,84 @@ impl Mac<'_> {
                     return Err(e).with_context(|| format!("cannot use {}", socket.display()));
                 }
             };
-            Ok(Some(conn.ask(request).await?))
+            let answer = conn.ask(request).await?;
+            Ok(Some((conn, answer)))
         };
         let answer = timeout(ANSWER_WITHIN, ask).await;
-        answer.context("the coordinator does not answer")?
+        answer.ok().context("the coordinator does not answer")?
     }
 
-    /// Keeps runs that wait from starting, until `resume`. `name` is the runner in
-    /// `runner.toml`; the one that is connected may still have another.
-    pub(super) async fn drain(
-        &self,
-        name: Option<&str>,
-        record: &mut Record,
-        force: bool,
-    ) -> anyhow::Result<()> {
-        let snapshot = match self.snapshot().await {
-            Ok(Some(snapshot)) => snapshot,
-            // Without a coordinator nothing starts.
-            Ok(None) => return Ok(()),
+    /// Keeps runs that wait from starting on the runner of this machine, until the
+    /// result is dropped or this process ends.
+    pub(super) async fn hold(&self) -> anyhow::Result<Hold> {
+        self.interrupt.or(self.ask_to_hold()).await?
+    }
+
+    async fn ask_to_hold(&self) -> anyhow::Result<Hold> {
+        // Without a coordinator nothing starts.
+        let Some(snapshot) = self.ask_snapshot().await? else {
+            return Ok(Hold(None));
+        };
+        // Only the runner of this machine can be connected yet. It may still have
+        // another name than the settings.
+        let online = snapshot.runners.into_iter().filter(|r| r.online);
+        let named = load(&self.runner_toml()).ok();
+        let runners = online.map(|r| r.name).chain(named).collect();
+        match self.connect_and_ask(Request::Hold { runners }).await? {
+            Some((conn, Response::Ok)) => Ok(Hold(Some(conn))),
+            Some((_, Response::Error { message, .. })) => {
+                bail!("the coordinator cannot keep runs from starting: {message}")
+            }
+            Some(_) => bail!("the coordinator gave an unexpected answer"),
+            None => Ok(Hold(None)),
+        }
+    }
+
+    /// Decides whether the runner may end now, and holds it. Refuses if not. After
+    /// this, nothing can start there any more. The runs that end are named.
+    pub(super) async fn hold_and_end_runs(&self, force: bool) -> anyhow::Result<Hold> {
+        let hold = match self.hold().await {
+            Ok(hold) => hold,
             Err(e) => {
                 self.interrupt.check()?;
-                // Whoever uses force hears of it when asked what runs.
-                return if force { Ok(()) } else { Err(e) };
+                ensure!(
+                    force,
+                    "it is not certain that nothing starts meanwhile, --force goes on and ends \
+                     what runs then: {e:#}"
+                );
+                Hold(None)
             }
         };
-        // Only the runner of this machine can be connected yet.
-        let ours = snapshot
-            .runners
-            .iter()
-            .filter(|r| r.online || Some(r.name.as_str()) == name);
-        // One that the user drains stays like that. If it was an installation that was
-        // killed, it is noted already.
-        let names: Vec<_> = ours
-            .filter(|r| !r.draining)
-            .map(|r| r.name.clone())
-            .collect();
-        for name in names {
-            if !record.drained.contains(&name) {
-                record.drained.push(name.clone());
-            }
-            // Before it is true, so that it can never be forgotten.
-            record.save()?;
-            let on = Request::Drain {
-                runner: name,
-                on: true,
-            };
-            match self.ask(on).await {
-                Ok(Some(Response::Ok) | None) => {}
-                Err(_) if force => {}
-                Err(e) => return Err(e),
-                Ok(Some(_)) => bail!("the coordinator did not stop starting runs"),
-            }
+        if let Some(runs) = self.may_end_runs(force).await? {
+            self.ui.tell(&format!("ending {runs}"));
         }
-        Ok(())
+        Ok(hold)
     }
 
-    /// Ends what `drain` has begun, now or in an installation before this one.
-    pub(super) async fn resume(&self, record: &mut Record) {
-        for name in std::mem::take(&mut record.drained) {
-            let off = Request::Drain {
-                runner: name.clone(),
-                on: false,
-            };
-            let done = match self.ask(off).await {
-                Ok(Some(Response::Ok)) => true,
-                Ok(Some(Response::Error { code, .. })) => code == "unknown_runner",
-                _ => false,
-            };
-            if !done {
-                self.ui.tell(&format!(
-                    "{name} starts nothing new yet, as the coordinator does not answer. The next \
-                     installation solves that, or once it answers: diwork runner resume {name}"
-                ));
-                record.drained.push(name);
-            }
+    /// The same for the runner beside a new coordinator, which can do without it: says
+    /// why the runner has to stay as it is for now.
+    pub(super) async fn hold_or_leave(&self, force: bool) -> anyhow::Result<Result<Hold, String>> {
+        if let Err(e) = load(&self.runner_toml()) {
+            return Ok(Err(format!("as it could not start: {e:#}")));
         }
-        if let Err(e) = record.save() {
-            self.ui.tell(&format!("{e:#}"));
+        if force {
+            return Ok(Ok(self.hold_and_end_runs(true).await?));
+        }
+        if !self.has_runner()? {
+            // Nothing can start there, so a coordinator that hangs does not matter.
+            return Ok(Ok(Hold(None)));
+        }
+        let hold = self.hold().await;
+        self.interrupt.check()?;
+        let unknown = |e| Ok(Err(format!("as it is not known what runs: {e:#}")));
+        let hold = match hold {
+            Ok(hold) => hold,
+            Err(e) => return unknown(e),
+        };
+        match self.what_would_end().await? {
+            Runs::Nothing => Ok(Ok(hold)),
+            Runs::Some(runs) | Runs::Around(runs) => Ok(Err(format!("because of {runs}"))),
+            Runs::Unknown(e) => unknown(e),
         }
     }
 
@@ -225,8 +257,12 @@ impl Mac<'_> {
                     let ours = snapshot.runners.into_iter().find(|r| r.name == name);
                     match ours {
                         Some(r) if r.online => return Ok(r.slots),
-                        // As when it speaks another version. That it drains is our doing.
-                        Some(r) if r.blocked.as_ref().is_some_and(|b| b != "draining") => {
+                        // As when it speaks another version. The others go on.
+                        Some(r)
+                            if r.blocked
+                                .as_ref()
+                                .is_some_and(|b| b != "draining" && b != HELD) =>
+                        {
                             (format!("{name}: {}", r.blocked.unwrap_or_default()), runner)
                         }
                         _ => (format!("the runner {name} has not connected"), runner),

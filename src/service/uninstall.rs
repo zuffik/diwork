@@ -4,10 +4,9 @@ use std::path::Path;
 
 use anyhow::{Context, bail, ensure};
 
-use super::program::FileId;
+use super::program::copied;
 use super::record::Record;
 use super::runs::Runs;
-use super::settings::load;
 use super::staged::sweep;
 use super::{Mac, Service};
 
@@ -20,12 +19,9 @@ impl Mac<'_> {
         let _lock = self.lock()?;
         let mut record = Record::load(&self.state);
         let is_installed = self.is_installed(service)?;
-        let stopped = match is_installed {
-            true => self.take_down(service, force, &mut record).await,
-            false => Ok(()),
-        };
-        self.resume_if_known(service, &mut record).await;
-        stopped?;
+        if is_installed {
+            self.take_down(service, force).await?;
+        }
         self.interrupt.close()?;
 
         let program = self.program_of(service)?;
@@ -39,16 +35,14 @@ impl Mac<'_> {
         // The list last, so that a removal that has failed can be repeated.
         if is_last {
             sweep(&copy);
-            match FileId::of(&copy)? {
-                Some(id) if copy.is_file() && record.copies.contains(&id) => {
-                    self.remove(&copy)?;
-                    removed = true;
-                }
-                Some(_) => self.ui.tell(&format!(
+            if copied(&copy).is_some_and(|it| record.copies.contains(&it)) {
+                self.remove(&copy)?;
+                removed = true;
+            } else if copy.symlink_metadata().is_ok() {
+                self.ui.tell(&format!(
                     "{} stays, it was not installed by diwork",
                     copy.display()
-                )),
-                None => {}
+                ));
             }
             record.copies.clear();
         }
@@ -56,9 +50,8 @@ impl Mac<'_> {
         if list.symlink_metadata().is_ok() {
             self.remove(&list)?;
         }
-        record.behind.retain(|label| label != service.label());
         if self.state.is_dir() {
-            record.save()?;
+            record.runs(service)?;
         }
         if let Some(program) = program.filter(|p| is_last && *p != copy) {
             self.ui.tell(&format!(
@@ -97,21 +90,13 @@ impl Mac<'_> {
     }
 
     /// Stops a service for good, if nothing speaks against it.
-    async fn take_down(
-        &self,
-        service: Service,
-        force: bool,
-        record: &mut Record,
-    ) -> anyhow::Result<()> {
+    async fn take_down(&self, service: Service, force: bool) -> anyhow::Result<()> {
+        let mut _hold = None;
         match service {
             Service::Runner => {
                 self.may_end_runs(force).await?;
-                let name = load(&self.runner_toml()).ok();
-                // Once more, as nothing can start any more now.
-                self.drain(name.as_deref(), record, force).await?;
-                if let Some(runs) = self.may_end_runs(force).await? {
-                    self.ui.tell(&format!("ending {runs}"));
-                }
+                // Looks once more, as something may have started meanwhile.
+                _hold = Some(self.hold_and_end_runs(force).await?);
             }
             Service::Coordinator => match self.what_runs().await? {
                 Runs::Nothing => {}
@@ -139,12 +124,5 @@ impl Mac<'_> {
         self.stop(service).await?;
         self.ui.done(&format!("the {} is stopped", service.name()));
         Ok(())
-    }
-
-    /// Without a coordinator it has to wait for the next installation.
-    async fn resume_if_known(&self, service: Service, record: &mut Record) {
-        if service == Service::Runner && !record.drained.is_empty() {
-            self.resume(record).await;
-        }
     }
 }

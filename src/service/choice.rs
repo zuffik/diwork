@@ -101,6 +101,22 @@ impl Mac<'_> {
         })
     }
 
+    /// Starts a coordinator that is installed, but was stopped, perhaps by an
+    /// installation that did not get to its end. Says whether there is one.
+    async fn wake(&self) -> anyhow::Result<bool> {
+        let service = Service::Coordinator;
+        let program = self.program_of(service)?;
+        if !self.list_of(service).exists() || !program.is_some_and(|p| p.exists()) {
+            return Ok(false);
+        }
+        self.not_by_hand(service)?;
+        self.not_disabled(service)?;
+        self.ui
+            .step("starting the coordinator, which is installed but was stopped");
+        self.start(service).await?;
+        Ok(true)
+    }
+
     async fn local(&self) -> anyhow::Result<Option<Candidate>> {
         let begin = Instant::now();
         let snapshot = loop {
@@ -108,7 +124,7 @@ impl Mac<'_> {
                 break snapshot;
             }
             // Otherwise launchd is about to start it, or cannot.
-            if !self.is_loaded(Service::Coordinator)? {
+            if !self.is_loaded(Service::Coordinator)? && !self.wake().await? {
                 return Ok(None);
             }
             ensure!(

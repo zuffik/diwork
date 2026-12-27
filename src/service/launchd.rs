@@ -163,7 +163,7 @@ impl Mac<'_> {
     }
 
     /// Whether there is a process, whoever has started it.
-    fn is_running(&self, service: Service) -> anyhow::Result<bool> {
+    pub(super) fn is_running(&self, service: Service) -> anyhow::Result<bool> {
         let lock = self.state.join(format!("{}.lock", service.name()));
         Ok(lock.exists() && paths::lock(&lock)?.is_none())
     }

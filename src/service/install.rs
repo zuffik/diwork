@@ -12,9 +12,9 @@ use anyhow::{Context, ensure};
 
 use super::launchd::plist;
 use super::log::{log_of, private_file};
-use super::program::{FileId, Program, same_content};
+use super::program::{Program, content, copied};
 use super::record::Record;
-use super::runs::{Runs, active_runs};
+use super::runs::active_runs;
 use super::settings::{Settings, load};
 use super::staged::{Made, Staged, sweep};
 use super::{BINARY, LOOK_AGAIN, Mac, Service, path_hint};
@@ -171,14 +171,16 @@ impl Mac<'_> {
         if !program.is_copy {
             return Ok((program, false));
         }
-        let there = FileId::of(&copy)?;
-        let is_ours = |id: &FileId| copy.is_file() && record.copies.contains(id);
+        let there = copied(&copy);
+        let is_ours = |it: &String| record.copies.contains(it);
         ensure!(
-            there.as_ref().is_none_or(is_ours),
+            copy.symlink_metadata().is_err() || there.as_ref().is_some_and(is_ours),
             "{} is there already and was not installed by diwork: move it away first",
             copy.display()
         );
-        let same = there.is_some() && same_content(&self.exe, &copy).unwrap_or(false);
+        let exe = self.exe.display();
+        let wanted = content(&self.exe).with_context(|| format!("cannot read {exe}"))?;
+        let same = there == Some(wanted);
         Ok((program, !same))
     }
 
@@ -196,23 +198,32 @@ impl Mac<'_> {
             return Ok(None);
         }
         let name = other.name();
-        if let Some(theirs) = runs.filter(|theirs| *theirs != version()) {
-            // It may have stored what this one cannot read.
-            ensure!(
-                !is_older(version(), theirs),
-                "the {name} is diwork {theirs}, which is newer than this {}: use the newer \
-                 program. To go back to this one, remove the {name} first: diwork {name} uninstall",
-                version()
-            );
-            self.not_disabled(other)?;
-            return Ok(Some(format!("it was diwork {theirs}")));
-        }
+        let is_older_there = match runs.filter(|theirs| *theirs != version()) {
+            Some(theirs) => {
+                // It may have stored what this one cannot read.
+                ensure!(
+                    !is_older(version(), theirs),
+                    "the {name} is diwork {theirs}, which is newer than this {}: use the newer \
+                     program. To go back to this one, remove the {name} first: \
+                     diwork {name} uninstall",
+                    version()
+                );
+                Some(format!("it was diwork {theirs}"))
+            }
+            None => None,
+        };
+        let is_stopped = !self.is_loaded(other)? && !self.is_running(other)?;
         let shares = copies && self.program_of(other)?.as_ref() == Some(&program.path);
-        if shares || record.behind.iter().any(|label| label == other.label()) {
-            self.not_disabled(other)?;
-            return Ok(Some("its program was replaced".into()));
-        }
-        Ok(None)
+        let why = match is_older_there {
+            Some(why) => why,
+            None if shares => "its program was replaced".into(),
+            None if record.is_behind(other) => "an installation before this one had to".into(),
+            None if is_stopped => "it did not run".into(),
+            None => return Ok(None),
+        };
+        self.not_disabled(other)?;
+        self.not_by_hand(other)?;
+        Ok(Some(why))
     }
 
     async fn carry_out(
@@ -235,9 +246,7 @@ impl Mac<'_> {
             None => self.lock()?.context("the state directory is gone")?,
         };
         let done = self.change(plan, &mut record, &mut made).await;
-        self.resume(&mut record).await;
-        let closing = done?;
-        self.ui.finish(&closing);
+        self.ui.finish(&done?);
         Ok(())
     }
 
@@ -291,27 +300,19 @@ impl Mac<'_> {
         }
 
         // Something may have started meanwhile, and nothing may start from here on.
+        let mut hold = None;
         let mut left = None;
-        if service == Service::Runner || plan.other.is_some() {
-            let name = load(&self.runner_toml()).ok();
-            self.drain(name.as_deref(), record, plan.force).await?;
-            if service == Service::Runner || plan.force {
-                if let Some(runs) = self.may_end_runs(plan.force).await? {
-                    self.ui.tell(&format!("ending {runs}"));
+        if service == Service::Runner {
+            hold = Some(self.hold_and_end_runs(plan.force).await?);
+        } else if plan.other.is_some() {
+            match self.hold_or_leave(plan.force).await? {
+                Ok(held) => hold = Some(held),
+                Err(why) => {
+                    left = Some(why);
+                    plan.other = None;
+                    other_list = None;
                 }
-            } else {
-                left = match self.what_runs().await? {
-                    Runs::Nothing => None,
-                    Runs::Some(runs) => Some(format!("because of {runs}")),
-                    Runs::Around(run) => Some(format!("because of {run}")),
-                    Runs::Unknown(e) => Some(format!("as it is not known what runs: {e:#}")),
-                };
             }
-        }
-        if left.is_some() {
-            plan.other = None;
-            other_list = None;
-            self.resume(record).await;
         }
         self.interrupt.close()?;
 
@@ -319,13 +320,16 @@ impl Mac<'_> {
         made.keep();
         let services = plan.services();
         let restarts = |service: Service| services.contains(&service);
-        record.behind = match plan.other.is_some() || left.is_some() {
-            true => vec![service.other().label().into()],
-            false => Vec::new(),
+        // Each one is taken off the list only when it runs, so that any installation
+        // after this one can complete it.
+        let behind = services.iter().copied();
+        let behind = behind.chain(left.as_ref().map(|_| service.other()));
+        record.behind = behind.map(|s| s.label().into()).collect();
+        let new_copy = match &copy {
+            Some(copy) => Some(content(&copy.temporary)?),
+            None => None,
         };
-        if let Some(copy) = &copy {
-            record.copies.extend(FileId::of(&copy.temporary)?);
-        }
+        record.copies.extend(new_copy.clone());
         let replace = || {
             // Before the copy, or it would not count as ours if this ends half way.
             record.save()?;
@@ -335,12 +339,10 @@ impl Mac<'_> {
                     false => settings.replace()?,
                 }
             }
-            let copied = copy.is_some();
             let lists = [Some(list), other_list, copy];
             lists.into_iter().flatten().try_for_each(Staged::replace)?;
-            if copied {
-                let now = FileId::of(&self.copy())?;
-                record.copies.retain(|id| Some(id) == now.as_ref());
+            if let Some(new) = new_copy {
+                record.copies = vec![new];
                 record.save()?;
             }
             anyhow::Ok(())
@@ -359,24 +361,26 @@ impl Mac<'_> {
                 self.ui.step(&format!("stopping the {}", service.name()));
                 self.stop(service).await?;
             }
+            // Nothing is there that could start anything.
+            drop(hold);
             let logs = [coordinator, runner].map(|service| self.tail(service));
             if restarts(coordinator) {
                 self.ui.step("starting the coordinator");
                 self.start(coordinator).await?;
                 self.answers(&logs[0]).await?;
+                record.runs(coordinator)?;
                 self.ui.done("the coordinator is running");
             }
-            let mut online = None;
             if restarts(runner) {
                 self.ui.step("starting the runner");
                 self.start(runner).await?;
                 let name = load(&self.runner_toml())?;
                 let slots = self.online(&name, [&logs[0], &logs[1]]).await?;
+                record.runs(runner)?;
                 self.ui
                     .done(&format!("the runner {name} is online with {slots} slots"));
-                online = Some(name);
             }
-            anyhow::Ok(online)
+            anyhow::Ok(())
         };
         started.await.with_context(|| {
             let logs = services.iter().map(|s| log_of(*s, &self.state));
@@ -388,10 +392,6 @@ impl Mac<'_> {
                 logs.join(" and ")
             )
         })?;
-        if left.is_none() {
-            record.behind.clear();
-        }
-
         let other = service.other().name();
         if let Some(why) = &plan.other {
             self.ui

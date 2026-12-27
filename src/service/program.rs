@@ -3,12 +3,11 @@
 //! the next build would replace it, and `cargo clean` would remove it.
 
 use std::fs::File;
-use std::io::{self, ErrorKind, Read};
-use std::os::unix::fs::MetadataExt;
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, bail, ensure};
-use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 #[derive(Debug, PartialEq)]
 pub(super) struct Program {
@@ -82,37 +81,19 @@ fn plain(exe: &Path) -> anyhow::Result<PathBuf> {
     }
 }
 
-/// Tells a file from any other, also from one that has replaced it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(super) struct FileId {
-    dev: u64,
-    ino: u64,
-    size: u64,
-    modified: (i64, i64),
+/// Tells a program from any other. Its place on the disk does not: macOS numbers the
+/// devices anew after a restart, and a restored file has another inode.
+pub(super) fn content(file: &Path) -> io::Result<String> {
+    let mut hash = Sha256::new();
+    io::copy(&mut File::open(file)?, &mut hash)?;
+    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-impl FileId {
-    /// None when there is nothing. A link has an identity of its own.
-    pub fn of(path: &Path) -> anyhow::Result<Option<FileId>> {
-        match path.symlink_metadata() {
-            Ok(file) => Ok(Some(FileId {
-                dev: file.dev(),
-                ino: file.ino(),
-                size: file.size(),
-                modified: (file.mtime(), file.mtime_nsec()),
-            })),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e).with_context(|| path.display().to_string()),
-        }
-    }
-}
-
-/// Whether two files have the same content.
-pub(super) fn same_content(a: &Path, b: &Path) -> io::Result<bool> {
-    if a.metadata()?.len() != b.metadata()?.len() {
-        return Ok(false);
-    }
-    Ok(std::fs::read(a)? == std::fs::read(b)?)
+/// The content of what is there, if it can be a copy that we have made. We never make a
+/// link.
+pub(super) fn copied(copy: &Path) -> Option<String> {
+    let is_file = copy.symlink_metadata().is_ok_and(|file| file.is_file());
+    is_file.then(|| content(copy).ok()).flatten()
 }
 
 #[cfg(test)]
@@ -187,13 +168,15 @@ mod tests {
     }
 
     #[test]
-    fn a_file_is_the_same_only_until_it_is_replaced_or_changed() {
+    fn a_copy_is_told_by_its_content_and_is_never_a_link() {
         let (_root, dir) = tree(&["a", "b"]);
-        let id = |name: &str| FileId::of(&dir.join(name)).unwrap();
-        let a = id("a");
-        std::fs::rename(dir.join("a"), dir.join("b")).unwrap();
-        assert_eq!((id("a"), id("b")), (None, a.clone()));
-        std::fs::write(dir.join("b"), "more").unwrap();
-        assert_ne!(id("b"), a);
+        std::fs::write(dir.join("a"), "abc").unwrap();
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(copied(&dir.join("a")).as_deref(), Some(abc));
+        assert_ne!(copied(&dir.join("b")).as_deref(), Some(abc));
+        symlink(dir.join("a"), dir.join("link")).unwrap();
+        for other in ["link", "missing", ""] {
+            assert_eq!(copied(&dir.join(other)), None);
+        }
     }
 }
