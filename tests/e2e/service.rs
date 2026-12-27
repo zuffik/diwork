@@ -376,6 +376,15 @@ impl<'a> Launchd<'a> {
         self.jobs.borrow()[service.label()].child.id()
     }
 
+    fn stop_coordinator(&self) {
+        let target = format!("gui/1/{}", Coordinator.label());
+        self.launchctl(&["bootout", &target]).unwrap();
+        eventually("the end of the coordinator", || {
+            let gone = self.launchctl(&["print", &target]).unwrap().code == 113;
+            gone.then_some(())
+        });
+    }
+
     /// Starts a service again, which then claims to be of this version.
     fn relaunch(&self, service: Service, version: &'static str) {
         let target = format!("gui/1/{}", service.label());
@@ -741,16 +750,8 @@ fn status_says_why_nothing_starts_during_an_installation() {
 fn a_runner_that_was_out_of_sight_is_compared_when_it_is_back() {
     let place = Place::new();
     let launchd = Launchd::installed(&place);
-    let stop_coordinator = || {
-        let target = format!("gui/1/{}", Coordinator.label());
-        launchd.launchctl(&["bootout", &target]).unwrap();
-        eventually("the end of the coordinator", || {
-            let gone = launchd.launchctl(&["print", &target]).unwrap().code == 113;
-            gone.then_some(())
-        });
-    };
     launchd.relaunch(Runner, "0.0.9");
-    stop_coordinator();
+    launchd.stop_coordinator();
     launchd.install(Coordinator).unwrap();
     assert_eq!(launchd.changes(), [UP_COORDINATOR, OUT_RUNNER, UP_RUNNER]);
     let why = "the runner was restarted too, because it was diwork 0.0.9";
@@ -758,7 +759,7 @@ fn a_runner_that_was_out_of_sight_is_compared_when_it_is_back() {
     assert_eq!(place.client(["status"]).end().err(), "");
 
     launchd.relaunch(Runner, "99.0.0");
-    stop_coordinator();
+    launchd.stop_coordinator();
     launchd.install(Coordinator).unwrap();
     assert_eq!(launchd.changes(), [UP_COORDINATOR]);
     assert!(
@@ -770,13 +771,78 @@ fn a_runner_that_was_out_of_sight_is_compared_when_it_is_back() {
     launchd.relaunch(Runner, "0.0.9");
     let client = place.run(&format!("{WAIT_FOR_GO}; exit 7"));
     place.until_state("running");
-    stop_coordinator();
+    launchd.stop_coordinator();
     launchd.install(Coordinator).unwrap();
     assert_eq!(launchd.changes(), [UP_COORDINATOR]);
     assert!(launchd.told().contains("the runner was not updated yet"));
     assert_eq!(launchd.record()["behind"], json!([Runner.label()]));
     place.go();
     assert_eq!(client.end().code, Some(7));
+}
+
+/// Makes this process look like a part of a run. The next runner would end it, and so
+/// would the end of the test, so the file must never stay.
+struct InsideARun(PathBuf);
+
+impl InsideARun {
+    fn new(place: &Place) -> InsideARun {
+        let pid = std::process::id() as i32;
+        let start = diwork::runner::procs::start_time(pid).unwrap();
+        let runs = json!([{"run": "r-around", "pid": pid, "start": start, "owned": []}]);
+        let file = place.path("state/runs.json");
+        std::fs::write(&file, runs.to_string()).unwrap();
+        InsideARun(file)
+    }
+}
+
+impl Drop for InsideARun {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[test]
+fn an_old_runner_that_cannot_be_restarted_goes_on() {
+    let place = Place::new();
+    let launchd = Launchd::installed(&place);
+    let is_left = |why: &str| {
+        assert_eq!(launchd.changes(), [UP_COORDINATOR]);
+        let told = launchd.told();
+        for part in ["was not updated yet", why, "diwork runner install"] {
+            assert!(told.contains(part), "{part}: {told}");
+        }
+        assert_eq!(launchd.record()["behind"], json!([Runner.label()]));
+        assert_eq!(place.run("echo works").end().out(), "works\n");
+    };
+    launchd.relaunch(Runner, "0.0.9");
+    launchd.stop_coordinator();
+    // launchd would not start it again.
+    launchd.disabled.set(Some(Runner));
+    launchd.install(Coordinator).unwrap();
+    is_left("launchctl enable gui/1/dev.diwork.runner");
+    launchd.disabled.set(None);
+    launchd.install(Runner).unwrap();
+    both_run_this_version(&launchd);
+
+    launchd.relaunch(Runner, "0.0.9");
+    launchd.stop_coordinator();
+    let inside = InsideARun::new(&place);
+    let file = inside.0.clone();
+    let never = Box::new(move || std::fs::remove_file(&file).unwrap());
+    launchd.hook.replace(Some(("stopping the runner", never)));
+    let done = launchd.install_with(Coordinator, true);
+    drop(inside);
+    done.unwrap();
+    assert!(launchd.hook.take().is_some());
+    is_left("inside r-around");
+
+    launchd.install(Runner).unwrap();
+    both_run_this_version(&launchd);
+}
+
+fn both_run_this_version(launchd: &Launchd) {
+    assert_eq!(launchd.record()["behind"], json!([]));
+    assert_eq!(launchd.place.client(["status"]).end().err(), "");
 }
 
 #[test]
@@ -1337,6 +1403,7 @@ fn a_program_of_somebody_else_is_neither_replaced_nor_removed() {
     let untouched = |installed: bool| {
         let error = launchd.install(Coordinator).unwrap_err();
         assert!(error.contains(copy.to_str().unwrap()), "{error}");
+        assert!(error.contains("or was changed since"), "{error}");
         assert_eq!(launchd.changes(), NOTHING);
         launchd.uninstall(Coordinator).unwrap();
         let told = launchd.told();

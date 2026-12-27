@@ -40,7 +40,7 @@ impl Mac<'_> {
                 removed = true;
             } else if copy.symlink_metadata().is_ok() {
                 self.ui.tell(&format!(
-                    "{} stays, it was not installed by diwork",
+                    "{} stays, it was not installed by diwork, or was changed since",
                     copy.display()
                 ));
             }

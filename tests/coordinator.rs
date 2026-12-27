@@ -1936,6 +1936,26 @@ async fn a_hold_ends_with_its_connection_and_leaves_the_drain_alone() {
     until(dir.path(), drained).await;
 }
 
+#[tokio::test]
+async fn a_runner_that_connects_while_it_is_held_is_online_before_it_is_blocked() {
+    let dir = state_dir();
+    let _coordinator = Coordinator::start(dir.path()).await;
+    let mut holder = Peer::connect(dir.path()).await;
+    let hold = Request::Hold {
+        runners: vec!["box".into()],
+    };
+    assert_eq!(holder.request(hold).await, Response::Ok);
+    let (mut events, _) = subscribe(dir.path()).await;
+    let _runner = box_with_8(dir.path()).await;
+    let mut kinds = Vec::new();
+    for _ in 0..2 {
+        kinds.push(kind(&events.event().await));
+    }
+    assert_eq!(kinds, ["runner.online", "runner.blocked"]);
+    drop(holder);
+    assert_eq!(kind(&events.event().await), "runner.free");
+}
+
 // --- who may connect -----------------------------------------------------
 
 #[tokio::test]

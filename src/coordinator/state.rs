@@ -280,8 +280,6 @@ impl State {
             }
         }
         self.effects.push(Effect::PersistRunner(name.clone()));
-        // It may be new.
-        self.refresh_holds(now);
         let active = self.active();
         if let Some(runner) = self.runners.get_mut(&name) {
             runner.online = true;
@@ -301,6 +299,8 @@ impl State {
             };
             self.emit(EventBody::RunnerOnline(event), now);
         }
+        // It may be new.
+        self.refresh_holds(now);
         self.refresh_blocked(&name, now);
 
         for ended in hello.finished {

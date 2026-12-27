@@ -32,8 +32,10 @@ struct Plan {
     /// Why the other service has to restart as well.
     other: Option<String>,
     settings: Option<NewSettings>,
-    /// The version of the other service could not be found out, as it was out of reach.
+    /// The version of the runner beside a new coordinator could not be found out.
     is_unknown: bool,
+    /// Why that runner must not be restarted, if it turns out to be old.
+    has_to_stay: Option<String>,
     force: bool,
 }
 
@@ -82,13 +84,24 @@ impl Mac<'_> {
         if other.is_some() && force {
             self.not_inside_a_run()?;
         }
+        let is_unknown = runner.is_none() && other.is_none();
+        let mut has_to_stay = None;
+        if is_unknown && self.is_installed(Service::Runner)? {
+            // Checked now, as it is too late once something is changed.
+            let mut may_restart = self.not_disabled(Service::Runner);
+            if force {
+                may_restart = may_restart.and_then(|()| self.not_inside_a_run());
+            }
+            has_to_stay = may_restart.err().map(|e| format!("{e:#}"));
+        }
         let plan = Plan {
             service,
             program,
             copies,
             other,
             settings: None,
-            is_unknown: runner.is_none(),
+            is_unknown,
+            has_to_stay,
             force,
         };
         self.carry_out(plan, record, lock).await
@@ -130,6 +143,7 @@ impl Mac<'_> {
             other,
             settings: Some(NewSettings { old, text }),
             is_unknown: false,
+            has_to_stay: None,
             force,
         };
         self.carry_out(plan, record, lock).await
@@ -179,7 +193,8 @@ impl Mac<'_> {
         let is_ours = |it: &String| record.copies.contains(it);
         ensure!(
             copy.symlink_metadata().is_err() || there.as_ref().is_some_and(is_ours),
-            "{} is there already and was not installed by diwork: move it away first",
+            "{} is there already and was not installed by diwork, or was changed since: move \
+             it away first",
             copy.display()
         );
         let exe = self.exe.display();
@@ -382,7 +397,7 @@ impl Mac<'_> {
             }
             if services == [coordinator] && left.is_none() && plan.is_unknown {
                 // It has been out of reach until now.
-                match self.catch_up(plan.force).await? {
+                match self.catch_up(plan.has_to_stay.take(), plan.force).await? {
                     Some(Ok((hold, why))) => {
                         services.push(runner);
                         record.behind.push(runner.label().into());
@@ -469,6 +484,7 @@ impl Mac<'_> {
     /// why it cannot. None if it can stay as it is.
     async fn catch_up(
         &self,
+        has_to_stay: Option<String>,
         force: bool,
     ) -> anyhow::Result<Option<Result<(Hold, String), String>>> {
         let runner = Service::Runner;
@@ -493,7 +509,12 @@ impl Mac<'_> {
             ));
             return Ok(None);
         }
-        let held = self.hold_or_leave(force).await?;
+        if let Some(why) = has_to_stay {
+            return Ok(Some(Err(why)));
+        }
+        // The coordinator is installed, so whatever is wrong here is about the runner.
+        let held = self.hold_or_leave(force).await;
+        let held = held.unwrap_or_else(|e| Err(format!("as it cannot be restarted: {e:#}")));
         Ok(Some(
             held.map(|hold| (hold, format!("it was diwork {theirs}"))),
         ))
