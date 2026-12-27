@@ -142,7 +142,7 @@ pub async fn serve_until(
     let mut file = RunsFile::new(state_dir.join("runs.json"));
     tokio::select! {
         // The coordinator will miss them in the hello and call them lost.
-        _ = end_leftovers(&mut file, GRACE) => {}
+        _ = end_leftovers(&mut file, &cfg.shared, GRACE) => {}
         // The file stays, so the next one goes on with it.
         _ = &mut stop => return Ok(()),
     }

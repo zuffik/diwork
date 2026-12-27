@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, sleep};
 
 use crate::proto::RunId;
-use crate::runner::exec::{KILL_PATIENCE, is_same, look_again, may_signal};
+use crate::runner::exec::{KILL_PATIENCE, is_same, is_shared, look_again, may_signal};
 use crate::runner::external::Tracker;
 use crate::runner::procs;
 use crate::runner::trouble::Trouble;
@@ -25,6 +25,10 @@ pub struct SavedRun {
     pub start: u64,
     /// Pid and start time of every process known to belong to it.
     pub owned: Vec<(i32, u64)>,
+    /// Those in its process group that belong to a shared program, or did when its
+    /// parent was still there to show it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared: Vec<(i32, u64)>,
 }
 
 /// The file `runs.json`.
@@ -94,12 +98,13 @@ fn write(path: &Path, runs: &[SavedRun]) -> std::io::Result<()> {
     std::fs::rename(&temporary, path)
 }
 
-/// Ends what is left of the runs in the file, whose runner crashed.
-pub async fn end_leftovers(file: &mut RunsFile, grace: Duration) {
+/// Ends what is left of the runs in the file, whose runner crashed. `shared` are the
+/// executables that never belong to a run.
+pub async fn end_leftovers(file: &mut RunsFile, shared: &[String], grace: Duration) {
     let runs = file.load();
     // Kept up to date meanwhile: once a process has ended, its children could no
     // longer be told from others, should this be interrupted.
-    end_processes(runs, grace, |runs| file.save(runs)).await;
+    end_processes(runs, shared, grace, |runs| file.save(runs)).await;
 }
 
 /// Ends the known processes of `runs` and all that they started. Processes that
@@ -107,15 +112,17 @@ pub async fn end_leftovers(file: &mut RunsFile, grace: Duration) {
 /// belongs to them before each signal.
 pub async fn end_processes(
     mut runs: Vec<SavedRun>,
+    shared: &[String],
     grace: Duration,
     mut found: impl FnMut(Vec<SavedRun>),
 ) {
-    let mut tracker = Tracker::new(Vec::new());
+    let mut tracker = Tracker::new(Vec::new()).with_shared(shared);
     for run in &mut runs {
         run.owned.push((run.pid, run.start));
         // The children of this process or of the first one are not all ours.
         run.owned.retain(|(pid, _)| may_signal(*pid));
-        tracker.resume_run(run.run.clone(), run.pid, run.start, &run.owned);
+        let id = run.run.clone();
+        tracker.resume_run(id, run.pid, run.start, &run.owned, &run.shared);
     }
     let begin = Instant::now();
     let mut termed = false;
@@ -130,6 +137,7 @@ pub async fn end_processes(
         for run in &mut runs {
             run.owned = tracker.owned(&run.run);
             run.owned.retain(|&(pid, start)| is_same(pid, start));
+            run.shared = tracker.shared(&run.run);
         }
         let left = runs.iter().any(|run| !run.owned.is_empty());
         if procs.is_some() && !left {
@@ -140,13 +148,13 @@ pub async fn end_processes(
         }
         found(runs.clone());
         if begin.elapsed() >= grace {
-            signal(&runs, SIGKILL);
+            signal(&runs, shared, SIGKILL);
         } else if procs.is_some() && !termed {
             // Only now that all are known: those that lose their parent could not
             // be found any more. What starts later may be cleaning up, so it gets
             // no SIGTERM.
             termed = true;
-            signal(&runs, SIGTERM);
+            signal(&runs, shared, SIGTERM);
         }
         sleep(look_again(begin)).await;
     }
@@ -166,10 +174,10 @@ fn not_ended(run: &SavedRun, looked: bool) -> Option<String> {
     }
 }
 
-fn signal(runs: &[SavedRun], signal: c_int) {
+fn signal(runs: &[SavedRun], shared: &[String], signal: c_int) {
     for &(pid, start) in runs.iter().flat_map(|run| &run.owned) {
         // The last look is right before the signal.
-        if may_signal(pid) && is_same(pid, start) {
+        if may_signal(pid) && !is_shared(pid, shared) && is_same(pid, start) {
             unsafe { libc::kill(pid, signal) };
         }
     }
@@ -187,6 +195,7 @@ mod tests {
             pid: 100,
             start: 7,
             owned: vec![(100, 7), (101, 8)],
+            shared: vec![(102, 9)],
         }]
     }
 

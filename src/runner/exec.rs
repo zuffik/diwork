@@ -17,6 +17,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep, timeout};
 
 use crate::proto::{Stream, Submit};
+use crate::runner::external::shared_among;
 use crate::runner::procs;
 use crate::runner::runlog::{LogWriter, MAX_RECORD};
 
@@ -38,9 +39,31 @@ pub(super) fn look_again(since: Instant) -> Duration {
 /// it after this long.
 pub(super) const KILL_PATIENCE: Duration = Duration::from_secs(5);
 
-/// Gives the living processes known to belong to a run: pid and start time.
-/// Every call looks again. It may block.
-pub type Owned = Arc<dyn Fn() -> Vec<(i32, u64)> + Send + Sync>;
+/// Gives the living processes known to belong to a run. Every call looks again. It
+/// may block.
+pub type Owned = Arc<dyn Fn() -> Known + Send + Sync>;
+
+/// Living processes: pid and start time.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Known {
+    /// They belong to the run.
+    pub owned: Vec<(i32, u64)>,
+    /// They are in its process group, but do not belong to it.
+    pub shared: Vec<(i32, u64)>,
+}
+
+/// What the machine says about how commands run.
+pub struct Settings<'a> {
+    /// Shell code that runs before the command.
+    pub setup: Option<&'a str>,
+    /// Added to the variables of the command, and wins over them.
+    pub env: &'a BTreeMap<String, String>,
+    pub nice: i32,
+    /// Executables that never belong to a run.
+    pub shared: &'a [String],
+    /// What processes get between SIGTERM and SIGKILL.
+    pub grace: Duration,
+}
 
 /// How a run ended.
 #[derive(Debug, Clone, PartialEq)]
@@ -76,29 +99,21 @@ pub enum Output {
     Inherited,
 }
 
-/// Runs the command of `s` in its directory. `env` is added to the variables of
-/// `s` and wins over them; nothing else is inherited. Processes get `grace`
-/// between SIGTERM and SIGKILL.
+/// Runs the command of `s` in its directory. It gets the variables of `s` and those
+/// of the settings, and inherits no others.
 ///
 /// Blocks until the command runs, which takes long if its directory does not
 /// respond. Must be called within a tokio runtime.
-pub fn spawn(
-    s: &Submit,
-    setup: Option<&str>,
-    env: &BTreeMap<String, String>,
-    nice: i32,
-    output: Output,
-    owned: Owned,
-    grace: Duration,
-) -> io::Result<Running> {
+pub fn spawn(s: &Submit, settings: &Settings, output: Output, owned: Owned) -> io::Result<Running> {
+    let &Settings { nice, grace, .. } = settings;
     let mut command = Command::new("bash");
-    command.arg("-c").arg(match setup {
+    command.arg("-c").arg(match settings.setup {
         // Not a `;`, which breaks after a comment or a newline.
         Some(setup) => format!("{setup}\n{}", s.command),
         None => s.command.clone(),
     });
     command.current_dir(&s.dir);
-    command.env_clear().envs(&s.env).envs(env);
+    command.env_clear().envs(&s.env).envs(settings.env);
     let runner = std::process::id() as pid_t;
     let own_group = matches!(output, Output::Log(..));
     unsafe { command.pre_exec(move || prepare(runner, nice, own_group)) };
@@ -117,7 +132,7 @@ pub fn spawn(
         io::Error::new(e.kind(), message)
     })?;
     let started = Instant::now();
-    let mut main = Main::new(child, own_group, owned)?;
+    let mut main = Main::new(child, own_group, settings.shared, owned)?;
     let (out, err) = pipes.unzip();
 
     let (kill, mut kill_requests) = mpsc::channel(1);
@@ -169,10 +184,15 @@ pub fn spawn(
         // Nobody may be interested any more.
         let _ = exited.send(exit);
 
-        if keep_children && !all_read {
-            // Writing to a closed pipe would kill the children that were kept.
-            copy(&mut out, &mut err, &mut log).await;
-        }
+        let may_write = keep_children || !main.shared.is_empty();
+        let rest = async {
+            if may_write && !all_read {
+                // Writing to a closed pipe would kill the children that were kept,
+                // and shared programs.
+                copy(&mut out, &mut err, &mut log).await;
+            }
+        };
+        tokio::join!(rest, main.reaped(&mut child_ended));
     });
     Ok(running)
 }
@@ -282,9 +302,14 @@ async fn end_run(
     let left = (count > 0).then(|| format!("{count} of its processes could not be ended"));
     let left = join(left, unsure);
     // Only now, because until then nobody else can get its number.
-    let (code, unknown) = match main.child.wait() {
-        Ok(status) => (Some(exit_code(status)), None),
-        Err(e) => (None, Some(format!("its exit code is not known: {e}"))),
+    let ended = main.has_ended().then(|| main.child.wait());
+    let (code, unknown) = match ended {
+        Some(Ok(status)) => (Some(exit_code(status)), None),
+        Some(Err(e)) => (None, Some(format!("its exit code is not known: {e}"))),
+        None => {
+            let why = "its main process is a shared program and goes on";
+            (None, Some(why.to_string()))
+        }
     };
     Exit {
         code: code.filter(|_| killed.is_none()),
@@ -329,11 +354,13 @@ struct Main {
     start: u64,
     /// Whether all processes of its group are of the run.
     own_group: bool,
+    /// Executables that never belong to a run.
+    shared: Arc<[String]>,
     owned: Owned,
 }
 
 impl Main {
-    fn new(mut child: Child, own_group: bool, owned: Owned) -> io::Result<Main> {
+    fn new(mut child: Child, own_group: bool, shared: &[String], owned: Owned) -> io::Result<Main> {
         let pid = child.id() as i32;
         let Some(start) = procs::start_time(pid) else {
             let error = io::Error::other("the system does not say when the command started");
@@ -347,6 +374,7 @@ impl Main {
             pid,
             start,
             own_group,
+            shared: shared.into(),
             owned,
         })
     }
@@ -367,17 +395,37 @@ impl Main {
         }
     }
 
+    /// Nothing more to wait for: a main process that has become a shared program is
+    /// left alone, so it does not have to end.
+    fn is_over(&self) -> bool {
+        self.has_ended() || is_shared(self.pid, &self.shared)
+    }
+
+    /// Reaps a main process that was left alone. Until then it would be a zombie.
+    async fn reaped(&mut self, child_ended: &mut Signal) {
+        if let Ok(None) = self.child.try_wait() {
+            self.ended(child_ended).await;
+            let _ = self.child.wait();
+        }
+    }
+
     async fn others(&self) -> Left {
-        let (main, own_group, owned) = (self.pid, self.own_group, self.owned.clone());
+        let (main, start, own_group) = (self.pid, self.start, self.own_group);
+        let (shared, owned) = (self.shared.clone(), self.owned.clone());
         let look = move || {
-            let group = match own_group {
-                true => procs::group(main),
-                false => Some(Vec::new()),
-            };
             let known = catch_unwind(AssertUnwindSafe(|| owned()));
-            let is_all = group.is_some() && known.is_ok();
-            let mut processes = group.unwrap_or_default();
-            processes.extend(known.unwrap_or_default());
+            let procs = procs::all();
+            let is_all = procs.is_some() && known.is_ok();
+            let (procs, known) = (procs.unwrap_or_default(), known.unwrap_or_default());
+            let mut processes = known.owned;
+            if own_group {
+                let group = procs.iter().filter(|p| p.pgid == main);
+                processes.extend(group.map(|p| (p.pid, p.start)));
+            }
+            if !shared.is_empty() {
+                let apart = shared_among(&procs, &shared, &known.shared, (main, start));
+                processes.retain(|(pid, _)| !apart.contains(pid));
+            }
             processes.sort();
             processes.dedup();
             processes.retain(|&(pid, start)| pid != main && may_signal(pid) && is_same(pid, start));
@@ -390,7 +438,7 @@ impl Main {
     /// Ends all processes of the run, `others` among them. Returns what is still
     /// there.
     async fn end_all(&self, others: Left, grace: Duration) -> Left {
-        if self.has_ended() && others.is_nothing() {
+        if self.is_over() && others.is_nothing() {
             return others;
         }
         // What starts from now on may be cleaning up, so it gets no SIGTERM.
@@ -399,7 +447,7 @@ impl Main {
         let gone = async {
             loop {
                 sleep(look_again(begin)).await;
-                if self.has_ended() {
+                if self.is_over() {
                     let others = self.others().await;
                     if others.is_nothing() {
                         return others;
@@ -416,7 +464,7 @@ impl Main {
             // Again each time, for those that started in between.
             let others = self.others().await;
             // Without its main process ended, a run is not over.
-            if self.has_ended() && (others.is_nothing() || begin.elapsed() > KILL_PATIENCE) {
+            if self.is_over() && (others.is_nothing() || begin.elapsed() > KILL_PATIENCE) {
                 return others;
             }
             self.signal(SIGKILL, &others.processes);
@@ -426,14 +474,22 @@ impl Main {
 
     /// Sends a signal to its own process group and to those outside it, once to each.
     fn signal(&self, signal: c_int, others: &[(i32, u64)]) {
-        let group_is_ours = self.own_group && is_same(self.pid, self.start);
+        // A shared program may be in the group, or get there just now. Then what
+        // starts right after the look at the processes gets no signal, only later the
+        // SIGKILL.
+        let may_signal_group = self.own_group && self.shared.is_empty();
+        let group_is_ours = may_signal_group && is_same(self.pid, self.start);
         if group_is_ours {
             unsafe { libc::kill(-self.pid, signal) };
         }
         for &(pid, start) in others.iter().chain([&(self.pid, self.start)]) {
             let in_group = || group_is_ours && unsafe { libc::getpgid(pid) } == self.pid;
             // The last look is right before the signal.
-            if may_signal(pid) && !in_group() && is_same(pid, start) {
+            if may_signal(pid)
+                && !in_group()
+                && !is_shared(pid, &self.shared)
+                && is_same(pid, start)
+            {
                 unsafe { libc::kill(pid, signal) };
             }
         }
@@ -448,6 +504,12 @@ pub(super) fn may_signal(pid: i32) -> bool {
 /// Whether the pid still belongs to the process that started at that time.
 pub(super) fn is_same(pid: i32, start: u64) -> bool {
     procs::start_time(pid) == Some(start)
+}
+
+/// Whether the process is one of the programs that never belong to a run. Asked right
+/// before a signal: a process may have become one since the last look.
+pub(super) fn is_shared(pid: i32, names: &[String]) -> bool {
+    !names.is_empty() && procs::exe(pid).is_some_and(|exe| names.contains(&exe))
 }
 
 struct Pipe {
@@ -539,11 +601,15 @@ mod tests {
         }))
         .unwrap();
         let (grew, seen) = watch::channel(0);
-        let owned: Owned = Arc::new(Vec::new);
-        let grace = Duration::from_secs(1);
-        let env = BTreeMap::new();
-        let output = Output::Log(log, grew);
-        let running = spawn(&submit, None, &env, 0, output, owned, grace);
+        let owned: Owned = Arc::new(Known::default);
+        let settings = Settings {
+            setup: None,
+            env: &BTreeMap::new(),
+            nice: 0,
+            shared: &[],
+            grace: Duration::from_secs(1),
+        };
+        let running = spawn(&submit, &settings, Output::Log(log, grew), owned);
         let exit = running.unwrap().done.await.unwrap();
         assert_eq!((exit.code, exit.incomplete), (Some(7), true));
         let reason = exit.reason.unwrap();

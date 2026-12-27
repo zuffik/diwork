@@ -60,6 +60,7 @@ block_from = 4
 | `setup` | string | none | Shell code for `bash`, run before every command in the same shell. If it fails, the command runs all the same |
 | `env` | table of strings | empty | Variables for every command. They win over those of whoever starts it |
 | `external` | list of tables | empty | [Programs outside of diwork](#programs-outside-of-diwork) |
+| `shared` | list of strings | `[]` | Programs that never belong to a run, see [below](#programs-that-others-use-too) |
 | `coordinator` | string | `"unix"` | Where the coordinator is. Nothing but `"unix"`, this machine, works yet |
 | `priority` | whole number | `0` | Planned for several machines: the highest is chosen first. No effect with one machine |
 | `ssh` | string | none | Planned for several machines: where files are copied to. No effect yet |
@@ -71,8 +72,8 @@ yourself.
 ## Programs outside of diwork
 
 An `[[external]]` rule describes a program that takes slots although diwork did not start
-it. diwork looks at the processes of your user every 2 seconds and before each start. It
-never ends or pauses such a program.
+it. diwork looks at the processes of your user every 2 seconds and before each start. A rule
+never makes it end or pause a program.
 
 ```toml external
 # An editor. While it is open, nothing with 4 or more slots starts.
@@ -115,6 +116,38 @@ per_instance = true
 - Processes that belong to a run do not count as outside programs. But if a run contains
   processes that match rules, it takes at least the slots of those rules: a build that was
   submitted as a `test` counts with its real size.
+
+### Programs that others use too
+
+Some commands start a helper that goes on in the background and serves others as well, for
+example a cache server for builds. If it was not running yet, the run started it, so diwork
+ends it with the run, although an open editor may be using it by then. Name such programs
+in `shared`, above the first `[table]` of the file:
+
+```toml external
+shared = ["example-cache-server"]
+```
+
+- The names are file names of executables, compared exactly, as in `process` of a rule.
+- Processes with these names, and all that they start, never belong to a run. diwork sends
+  them no signal: not at the end of a command, after `diwork cancel` or the time limit,
+  when the runner stops, or when it cleans up after a crash.
+- They take slots only if a rule matches them, like any program outside of diwork.
+- Nobody but you ends them. A program that should end with its command must not be here.
+- If the command itself is or becomes such a program, `diwork cancel` and the time limit
+  end the run, but not the program.
+- A new process has the name of the one that started it for a moment. If the run is ended
+  just then, the program may not start.
+- Let such a program write to a file of its own. What it writes to the output of the command
+  is thrown away after the end, and it may end by itself when the runner stops, because
+  nobody reads its output any more.
+- `bash` is refused, because every command runs in it.
+
+Without `shared` it depends on how the program detaches. diwork finds the processes of a
+run by their process group and by who started them. A program that leaves the group and its
+parent between two looks is not seen as a part of the run. It goes on after the end of the
+run, and counts as a program outside of diwork. Neither is certain: name a program in
+`shared` if it has to survive.
 
 ### Finding the name of a process
 
@@ -357,8 +390,10 @@ waits, it is taken out of the queue. This needs a coordinator, see
 The command never has a terminal or an input to read from, also in the foreground. A
 program that asks a question gets the end of the input as the answer.
 
-Processes that the command leaves in the background are ended when it ends, unless its
-task has `keep_children = true`.
+Processes that the command leaves in the background are ended when it ends, as far as
+diwork can tell that they belong to it. A program that detaches quickly may not be seen and
+goes on. Those that are named in [`shared`](#programs-that-others-use-too) are never ended,
+and with `keep_children = true` in the task none are.
 
 ## When the coordinator or the runner is away
 

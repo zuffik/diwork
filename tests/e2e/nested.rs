@@ -224,3 +224,30 @@ fn the_end_of_the_outer_run_ends_nested_commands() {
     assert_eq!(client.end().code, Some(130));
     ends(command);
 }
+
+#[test]
+fn a_shared_program_survives_the_nested_command_that_started_it() {
+    let place = Place::new();
+    let config = "name = \"box\"\nslots = 8\nshared = [\"server\"]\n";
+    std::fs::write(place.path("config/runner.toml"), config).unwrap();
+    place.start("coordinator");
+    place.start("runner");
+    let script = "cp /bin/bash server; \
+                  \"$diwork\" . './server -c \"echo \\$\\$ >server.pid; sleep 100 & \
+                  echo \\$! >worker.pid; wait\" >/dev/null 2>&1 & \
+                  sleep 100 & echo $! >other; until [ -e worker.pid ]; do sleep 0.05; done; \
+                  sleep 3'";
+    let client = outer(&place, &[], script);
+    let server = [place.process("server.pid"), place.process("worker.pid")];
+    let other = place.process("other");
+    let ended = client.end();
+    assert_eq!(ended.code, Some(0), "{ended:?}");
+    ends(other);
+    std::thread::sleep(MOMENT);
+    let left = server.map(alive);
+    // Nobody else ends them.
+    for (pid, _) in server.into_iter().filter(|p| alive(*p)) {
+        unsafe { libc::kill(pid, SIGKILL) };
+    }
+    assert_eq!(left, [true; 2]);
+}

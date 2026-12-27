@@ -15,7 +15,7 @@ use super::{Conn, say};
 use crate::cli::FAILED;
 use crate::config::RunnerConfig;
 use crate::proto::{RunInfo, Submit};
-use crate::runner::exec::{Exit, Output, Owned, spawn};
+use crate::runner::exec::{Exit, Known, Output, Owned, Settings, spawn};
 use crate::runner::external::Tracker;
 use crate::runner::{GRACE, RUN_VARIABLE, procs};
 
@@ -60,14 +60,22 @@ pub async fn run(submit: Submit, outer: &RunInfo, machine: &RunnerConfig) -> any
     say(&note(&submit, outer));
     let mut env = machine.env.clone();
     env.insert(RUN_VARIABLE.into(), outer.run.clone());
-    let tracker = Arc::new(Mutex::new(Tracker::new(Vec::new())));
+    let tracker = Arc::new(Mutex::new(
+        Tracker::new(Vec::new()).with_shared(&machine.shared),
+    ));
     let owned = owned(tracker.clone());
     let mut running = {
         // Whoever asks for its processes has to wait until they are tracked.
         let mut tracked = lock(&tracker);
-        // The outer run is already nice.
-        let (setup, output) = (machine.setup.as_deref(), Output::Inherited);
-        let running = spawn(&submit, setup, &env, 0, output, owned.clone(), GRACE);
+        let settings = Settings {
+            setup: machine.setup.as_deref(),
+            env: &env,
+            // The outer run is already nice.
+            nice: 0,
+            shared: &machine.shared,
+            grace: GRACE,
+        };
+        let running = spawn(&submit, &settings, Output::Inherited, owned.clone());
         let running = running.context("the command could not be started")?;
         tracked.add_run(RUN.into(), running.pid, running.start);
         running
@@ -107,7 +115,10 @@ fn owned(tracker: Arc<Mutex<Tracker>>) -> Owned {
         if let Some(procs) = procs::all() {
             tracker.update(&procs, Instant::now());
         }
-        tracker.owned(RUN)
+        Known {
+            owned: tracker.owned(RUN),
+            shared: tracker.shared(RUN),
+        }
     })
 }
 

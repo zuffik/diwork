@@ -452,6 +452,7 @@ fn config() -> RunnerConfig {
         start_on_memory_warning: false,
         max_load_per_core: 1.5,
         external: vec![rule("editor", "Editor", Some(4))],
+        shared: Vec::new(),
         ssh: None,
     }
 }
@@ -813,6 +814,109 @@ async fn told_to_end_it_ends_its_runs_and_reports_them() {
     for process in processes {
         gone(process).await;
     }
+}
+
+/// Starts a shared program in the process group of the command, one in a session of
+/// its own, and a `sleep` below the first one, whose parent then ends. Their pids
+/// get into files, and that of an ordinary process into `other`.
+const SERVERS: &str = r#"cp /bin/bash server; cp /bin/bash passer
+    ./server -c 'echo $$ > near; sleep 60 & echo $! > worker; wait' > /dev/null 2>&1 &
+    ./passer -c './server -c "sleep 60 & echo \$! > orphan; sleep 3"; echo > ready; sleep 60' &
+    perl -MPOSIX -e 'POSIX::setsid(); exec "./server", "-c",
+        "echo \$\$ > away; sleep 60 & wait"' > /dev/null 2>&1 &
+    sleep 60 & echo $! > other; until [ -e ready ]; do sleep 0.05; done; echo > started; "#;
+
+/// Has a run with these processes, ends it with `end`, and looks who is left.
+async fn survive(then: &str, end: impl AsyncFnOnce(&Place, Service, &str)) {
+    let place = Place::new().await;
+    let _coordinator = place.coordinator().await;
+    let mut cfg = config();
+    cfg.shared = vec!["server".into()];
+    let runner = place.runner(cfg, system());
+    let submit = place.submit("app", &format!("{SERVERS}{then}"));
+    let run = place.submitted(submit).await;
+    let mut shared = Vec::new();
+    for file in ["near", "worker", "orphan", "away"] {
+        shared.push(place.process(file).await);
+    }
+    let other = place.process("other").await;
+    eventually(|| place.file("started").exists().then_some(())).await;
+    // Until the runner has noted them.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    end(&place, runner, &run).await;
+    gone(other).await;
+    tokio::time::sleep(MOMENT).await;
+    let left: Vec<bool> = shared.into_iter().map(alive).collect();
+    assert_eq!(left, [true; 4]);
+}
+
+fn with_server() -> RunnerConfig {
+    RunnerConfig {
+        shared: vec!["server".into()],
+        ..config()
+    }
+}
+
+#[tokio::test]
+async fn shared_programs_survive_the_normal_end_of_a_run() {
+    let end = async |place: &Place, _runner: Service, run: &str| {
+        place.touch("go");
+        let ended = place.until_state(run, RunState::Finished).await;
+        assert_eq!((ended.exit_code, ended.reason), (Some(0), None));
+    };
+    survive(WAIT_FOR_GO, end).await;
+}
+
+#[tokio::test]
+async fn shared_programs_survive_a_cancel() {
+    let end = async |place: &Place, _runner: Service, run: &str| {
+        place.ask(Request::Cancel { run: run.into() }).await;
+        place.until_state(run, RunState::Cancelled).await;
+    };
+    survive("wait", end).await;
+}
+
+#[tokio::test]
+async fn shared_programs_survive_the_stop_of_the_runner() {
+    let end = async |_: &Place, runner: Service, _: &str| runner.stop().await;
+    survive("wait", end).await;
+}
+
+#[tokio::test]
+async fn shared_programs_survive_a_crash_of_the_runner() {
+    let end = async |place: &Place, runner: Service, run: &str| {
+        let saved = std::fs::read(place.state().join("runs.json")).unwrap();
+        let saved: Value = serde_json::from_slice(&saved).unwrap();
+        let main = saved[0]["pid"].as_i64().unwrap() as i32;
+        runner.crash().await;
+        std::thread::spawn(move || unsafe { libc::waitpid(main, std::ptr::null_mut(), 0) });
+        let _runner = place.again(|| place.runner(with_server(), system())).await;
+        place.until_state(run, RunState::Lost).await;
+    };
+    survive("wait", end).await;
+}
+
+#[tokio::test]
+async fn a_shared_program_takes_slots_only_by_a_rule_and_never_as_a_part_of_a_run() {
+    let place = Place::new().await;
+    let _coordinator = place.coordinator().await;
+    let mut cfg = with_server();
+    // The names are of this test only: the processes of others count as well.
+    let program = format!("server-{}", std::process::id());
+    cfg.shared = vec![program.clone(), "unnoticed".into()];
+    cfg.external = vec![rule("server", &program, None)];
+    let _runner = place.runner(cfg, system());
+    let command = format!(
+        "cp /bin/sleep {program}; cp /bin/sleep unnoticed; \
+         ./unnoticed 60 & echo $! > first; ./{program} 60 & echo $! > second; {WAIT_FOR_GO}"
+    );
+    let run = place.submitted(place.submit("app", &command)).await;
+    place.process("first").await;
+    place.process("second").await;
+    let now = place.until(|now| !now.runners[0].external.is_empty()).await;
+    assert_eq!((now.runners[0].used, now.runs[0].weight), (4, 1));
+    place.touch("go");
+    place.until_state(&run, RunState::Finished).await;
 }
 
 #[cfg(target_os = "macos")]

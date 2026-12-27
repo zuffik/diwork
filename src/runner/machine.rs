@@ -14,7 +14,7 @@ use tokio::sync::{Mutex, watch};
 use crate::config::RunnerConfig;
 use crate::proto::{Pressure, RunId, RunnerReport, Submit};
 use crate::runner::RUN_VARIABLE;
-use crate::runner::exec::{Output, Owned, Running, spawn};
+use crate::runner::exec::{Known, Output, Owned, Running, Settings, spawn};
 use crate::runner::external::Tracker;
 use crate::runner::health::Health;
 use crate::runner::leftovers::{RunsFile, SavedRun, end_processes};
@@ -56,7 +56,7 @@ impl Machine {
         let eyes = Eyes {
             procs,
             health,
-            tracker: Tracker::new(cfg.external.clone()),
+            tracker: Tracker::new(cfg.external.clone()).with_shared(&cfg.shared),
             runs: BTreeMap::new(),
             starting: false,
             file,
@@ -181,15 +181,14 @@ impl Machine {
         let owned = self.owned(run.clone(), tracked.clone());
         let mut env = cfg.env.clone();
         env.insert(RUN_VARIABLE.into(), run.clone());
-        let running = spawn(
-            submit,
-            cfg.setup.as_deref(),
-            &env,
-            cfg.nice,
-            Output::Log(log, grew),
-            owned,
+        let settings = Settings {
+            setup: cfg.setup.as_deref(),
+            env: &env,
+            nice: cfg.nice,
+            shared: &cfg.shared,
             grace,
-        )?;
+        };
+        let running = spawn(submit, &settings, Output::Log(log, grew), owned)?;
         let (pid, start) = (running.pid, running.start);
         let mut eyes = self.eyes.blocking_lock();
         eyes.tracker.add_run(run.clone(), pid, start);
@@ -208,7 +207,10 @@ impl Machine {
             tracked.wait();
             let mut eyes = machine.eyes.blocking_lock();
             machine.look_with(&mut eyes);
-            eyes.tracker.owned(&run)
+            Known {
+                owned: eyes.tracker.owned(&run),
+                shared: eyes.tracker.shared(&run),
+            }
         })
     }
 
@@ -218,7 +220,7 @@ impl Machine {
         self.look().await;
         let saved = self.eyes.lock().await.saved();
         let mine = saved.into_iter().filter(|saved| saved.run == run).collect();
-        end_processes(mine, grace, |_| {}).await;
+        end_processes(mine, &self.cfg.shared, grace, |_| {}).await;
     }
 }
 
@@ -247,6 +249,7 @@ impl Eyes {
             pid,
             start,
             owned: self.tracker.owned(run),
+            shared: self.tracker.shared(run),
         };
         self.runs.iter().map(saved).collect()
     }

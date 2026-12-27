@@ -23,6 +23,9 @@ pub struct RunnerConfig {
     pub start_on_memory_warning: bool,
     pub max_load_per_core: f64,
     pub external: Vec<ExternalRule>,
+    /// Executable file names of programs that never belong to a run, even if one
+    /// started them. Compared exactly.
+    pub shared: Vec<String>,
     /// Where a client on another machine copies files to.
     pub ssh: Option<String>,
 }
@@ -42,6 +45,7 @@ impl std::fmt::Debug for RunnerConfig {
             .field("start_on_memory_warning", &self.start_on_memory_warning)
             .field("max_load_per_core", &self.max_load_per_core)
             .field("external", &self.external)
+            .field("shared", &self.shared)
             .field("ssh", &self.ssh)
             .finish()
     }
@@ -93,6 +97,8 @@ struct RunnerFile {
     max_load_per_core: f64,
     #[serde(default)]
     external: Vec<ExternalFile>,
+    #[serde(default)]
+    shared: Vec<String>,
     ssh: Option<String>,
 }
 
@@ -142,6 +148,16 @@ fn validate(file: RunnerFile) -> anyhow::Result<RunnerConfig> {
         file.max_load_per_core > 0.0,
         "`max_load_per_core` must be above 0"
     );
+    for name in &file.shared {
+        ensure!(
+            !name.is_empty() && !name.contains('/'),
+            "`shared` needs names of executable files without a directory, not `{name}`"
+        );
+        ensure!(
+            name != "bash",
+            "`shared` must not contain `bash`, which runs every command: no run could be ended"
+        );
+    }
     let external = file
         .external
         .into_iter()
@@ -164,6 +180,7 @@ fn validate(file: RunnerFile) -> anyhow::Result<RunnerConfig> {
         start_on_memory_warning: file.start_on_memory_warning,
         max_load_per_core: file.max_load_per_core,
         external,
+        shared: file.shared,
         ssh: file.ssh,
     })
 }
@@ -210,7 +227,7 @@ mod tests {
         assert!(!c.start_on_memory_warning);
         assert_eq!(c.max_load_per_core, 1.5);
         assert_eq!((c.setup, c.ssh), (None, None));
-        assert!(c.env.is_empty());
+        assert!(c.env.is_empty() && c.shared.is_empty());
         assert_eq!(c.external[0].when, When::Running);
         assert!(!c.external[0].per_instance);
         assert_eq!(c.external[0].block_from, None);
@@ -241,6 +258,7 @@ mod tests {
             start_on_memory_warning = true
             max_load_per_core = 2.0
             ssh = "user@host.example"
+            shared = ["cache-server"]
 
             [env]
             A = "1"
@@ -264,6 +282,7 @@ mod tests {
         assert_eq!(c.max_load_per_core, 2.0);
         assert_eq!(c.ssh.as_deref(), Some("user@host.example"));
         assert_eq!(c.env["A"], "1");
+        assert_eq!(c.shared, ["cache-server"]);
         assert_eq!(
             c.external,
             vec![ExternalRule {
@@ -299,6 +318,16 @@ mod tests {
     fn a_rule_without_processes_is_rejected() {
         let toml = format!("{MINIMAL}[[external]]\nname = \"e\"\nprocess = []\nslots = 1\n");
         assert!(load(&toml).is_err());
+    }
+
+    #[test]
+    fn shared_names_that_cannot_work_are_rejected() {
+        for name in ["", "/usr/bin/server", "bash"] {
+            let toml = format!("{MINIMAL}shared = [\"server\", \"{name}\"]\n");
+            let message = format!("{:#}", load(&toml).unwrap_err());
+            assert!(message.contains("`shared`"), "{message}");
+            assert!(message.contains("runner.toml"), "{message}");
+        }
     }
 
     #[test]

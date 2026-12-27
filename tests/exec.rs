@@ -9,7 +9,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use diwork::config::{Kind, TaskSpec};
 use diwork::proto::{Stream, Submit};
-use diwork::runner::exec::{Exit, Output, Owned, Running, spawn};
+use diwork::runner::exec::{Exit, Known, Output, Owned, Running, Settings, spawn};
 use diwork::runner::procs::{group, start_time};
 use diwork::runner::runlog::{LogWriter, read_from};
 use tokio::sync::watch;
@@ -28,6 +28,7 @@ struct Run {
     runner_env: BTreeMap<String, String>,
     nice: i32,
     grace: Duration,
+    shared: Vec<String>,
     /// What the runner knows about the run besides its process group.
     owned: Pids,
     /// The runner fails to say what it knows.
@@ -70,6 +71,7 @@ impl Run {
             runner_env: BTreeMap::new(),
             nice: 0,
             grace: GRACE,
+            shared: Vec::new(),
             owned: Pids::default(),
             owned_fails: false,
             started: Vec::new(),
@@ -92,17 +94,19 @@ impl Run {
         let known = self.owned.clone();
         let owned: Owned = match self.owned_fails {
             true => Arc::new(|| panic!("for the test")),
-            false => Arc::new(move || known.lock().unwrap().clone()),
+            false => Arc::new(move || Known {
+                owned: known.lock().unwrap().clone(),
+                shared: Vec::new(),
+            }),
         };
-        let running = spawn(
-            &self.submit,
-            self.setup.as_deref(),
-            &self.runner_env,
-            self.nice,
-            Output::Log(log, grew),
-            owned,
-            self.grace,
-        )?;
+        let settings = Settings {
+            setup: self.setup.as_deref(),
+            env: &self.runner_env,
+            nice: self.nice,
+            shared: &self.shared,
+            grace: self.grace,
+        };
+        let running = spawn(&self.submit, &settings, Output::Log(log, grew), owned)?;
         self.started.push((running.pid, running.start));
         Ok(running)
     }
@@ -552,4 +556,119 @@ async fn submit_env_is_used_and_runner_env_overrides_it() {
         .collect();
     given.sort();
     assert_eq!(given, ["BOTH=runner", "RUNNER=2", "SUBMIT=1"]);
+}
+
+// --- programs that others use too ----------------------------------------
+
+/// A shell script that starts `server` in the background, which starts a `sleep`.
+/// Their pids get into `server.pid` and `worker.pid`. The server says something
+/// whenever `talk` appears.
+const SERVER: &str = r#"cp /bin/bash server; ./server -c '
+    echo $$ > server.pid; /bin/sleep 60 & echo $! > worker.pid
+    until [ -e talk ]; do /bin/sleep 0.05; done; echo hello; echo > talked; wait' &
+    until [ -e worker.pid ]; do sleep 0.05; done; "#;
+
+impl Run {
+    fn with_server(then: &str) -> Run {
+        let mut run = Run::new(&format!("{SERVER}{then}"));
+        run.shared = vec!["server".into()];
+        run
+    }
+
+    /// The server and what it started live, and may still write.
+    async fn server_lives(&self, processes: [(i32, u64); 2]) {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(processes.into_iter().all(alive), "{processes:?}");
+        std::fs::write(self.dir.path().join("talk"), "").unwrap();
+        let talked = self.dir.path().join("talked");
+        eventually(|| talked.exists().then_some(())).await;
+        assert!(processes.into_iter().all(alive), "{processes:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_shared_program_survives_the_normal_end_and_others_do_not() {
+    let mut run =
+        Run::with_server("sleep 60 & echo $! > pid; until [ -e go ]; do sleep 0.05; done; exit 7");
+    run.grace = Duration::from_secs(20);
+    let running = run.start().await;
+    let server = [run.child("server.pid").await, run.child("worker.pid").await];
+    let other = run.child("pid").await;
+    std::fs::write(run.dir.path().join("go"), "").unwrap();
+    let begin = Instant::now();
+    let exit = end(running).await;
+    assert_eq!((exit.code, exit.reason), (Some(7), None));
+    assert!(begin.elapsed() < run.grace / 2, "{:?}", begin.elapsed());
+    gone(other).await;
+    run.server_lives(server).await;
+}
+
+#[tokio::test]
+async fn a_shared_program_survives_a_cancel_with_sigkill() {
+    let mut run = Run::with_server("trap '' TERM; echo > ready; while :; do sleep 0.05; done");
+    run.grace = Duration::from_secs(1);
+    let running = run.start().await;
+    let server = [run.child("server.pid").await, run.child("worker.pid").await];
+    let ready = run.dir.path().join("ready");
+    eventually(|| ready.exists().then_some(())).await;
+    running.kill.send("cancelled".into()).await.unwrap();
+    let main = (running.pid, running.start);
+    let exit = end(running).await;
+    assert_eq!((exit.code, exit.reason), (None, Some("cancelled".into())));
+    assert!(!alive(main));
+    run.server_lives(server).await;
+}
+
+#[tokio::test]
+async fn a_shared_program_survives_a_timeout() {
+    let mut run = Run::with_server("sleep 60");
+    run.submit.task.timeout = Duration::from_secs(2);
+    let running = run.start().await;
+    let server = [run.child("server.pid").await, run.child("worker.pid").await];
+    let exit = end(running).await;
+    assert_eq!((exit.code, exit.reason), (None, Some("timeout".into())));
+    run.server_lives(server).await;
+}
+
+#[tokio::test]
+async fn a_shared_program_survives_when_nobody_knows_the_processes() {
+    let mut run = Run::with_server("until [ -e go ]; do sleep 0.05; done; exit 7");
+    run.owned_fails = true;
+    let running = run.start().await;
+    let server = [run.child("server.pid").await, run.child("worker.pid").await];
+    std::fs::write(run.dir.path().join("go"), "").unwrap();
+    assert_eq!(end(running).await.code, Some(7));
+    run.server_lives(server).await;
+}
+
+#[tokio::test]
+async fn a_command_that_became_a_shared_program_is_left_alone_too() {
+    let command = "cp /bin/bash server; sleep 60 & echo $! > pid; \
+                   exec ./server -c 'echo $$ > server.pid; until [ -e end ]; do sleep 0.05; done'";
+    let mut run = Run::new(command);
+    run.shared = vec!["server".into()];
+    run.grace = Duration::from_secs(20);
+    let running = run.start().await;
+    let (server, other) = (run.child("server.pid").await, run.child("pid").await);
+    assert_eq!(server.0, running.pid);
+    // The other one was there before the server was, but is its child.
+    running.kill.send("cancelled".into()).await.unwrap();
+    let begin = Instant::now();
+    let exit = end(running).await;
+    let reason = "cancelled; its main process is a shared program and goes on";
+    assert_eq!((exit.code, exit.reason.as_deref()), (None, Some(reason)));
+    assert!(begin.elapsed() < run.grace / 2);
+    assert!(alive(server) && alive(other));
+    std::fs::write(run.dir.path().join("end"), "").unwrap();
+    // It is still our child, which somebody has to reap.
+    gone(server).await;
+}
+
+#[tokio::test]
+async fn a_command_that_became_a_shared_program_may_end_by_itself() {
+    let mut run = Run::new("cp /bin/bash server; exec ./server -c 'echo x; exit 7'");
+    run.shared = vec!["server".into()];
+    let exit = run.finish().await;
+    assert_eq!((exit.code, exit.reason), (Some(7), None));
+    assert_eq!(run.stdout(), "x\n");
 }

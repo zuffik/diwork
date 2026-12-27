@@ -563,6 +563,7 @@ mod tests {
             start_on_memory_warning: false,
             max_load_per_core: 1.5,
             external: Vec::new(),
+            shared: Vec::new(),
             ssh: None,
         }
     }

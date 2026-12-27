@@ -100,6 +100,11 @@ pub fn start_time(pid: i32) -> Option<u64> {
     os::start_time(pid)
 }
 
+/// `Proc::exe` of one process.
+pub fn exe(pid: i32) -> Option<String> {
+    os::exe(pid)
+}
+
 /// What `SystemProcs` sees, without arguments and CPU use. None when the system
 /// does not say.
 pub fn all() -> Option<Vec<Proc>> {
@@ -214,7 +219,7 @@ mod macos {
                     ppid: bsd.pbi_ppid as i32,
                     pgid: bsd.pbi_pgid as i32,
                     start: start(bsd),
-                    exe: exe(pid).unwrap_or_else(|| kernel_name(bsd)),
+                    exe: path_name(pid).unwrap_or_else(|| kernel_name(bsd)),
                     cpu_ns: to_ns(info.ptinfo.pti_total_user + info.ptinfo.pti_total_system),
                 })
             })
@@ -273,7 +278,14 @@ mod macos {
         }
     }
 
-    fn exe(pid: i32) -> Option<String> {
+    pub fn exe(pid: i32) -> Option<String> {
+        path_name(pid).or_else(|| {
+            let info = unsafe { pid_info(pid, libc::PROC_PIDTBSDINFO, 0) }?;
+            Some(kernel_name(&info))
+        })
+    }
+
+    fn path_name(pid: i32) -> Option<String> {
         let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
         let length =
             unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
@@ -428,6 +440,10 @@ mod os {
     pub fn start_time(pid: i32) -> Option<u64> {
         linux::start_time(Path::new(PROC), pid)
     }
+
+    pub fn exe(pid: i32) -> Option<String> {
+        linux::exe(Path::new(PROC), pid)
+    }
 }
 
 /// Reads `/proc`. Also built for tests elsewhere, which give it another directory.
@@ -472,7 +488,7 @@ mod linux {
                     ppid: stat.ppid,
                     pgid: stat.pgid,
                     start: stat.start,
-                    exe: exe(root, pid).unwrap_or(stat.name),
+                    exe: path_name(root, pid).unwrap_or(stat.name),
                     cpu_ns: stat.cpu_ticks * tick_ns,
                 })
             })
@@ -503,7 +519,12 @@ mod linux {
         })
     }
 
-    fn exe(root: &Path, pid: i32) -> Option<String> {
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub fn exe(root: &Path, pid: i32) -> Option<String> {
+        path_name(root, pid).or_else(|| Some(stat(root, pid)?.name))
+    }
+
+    fn path_name(root: &Path, pid: i32) -> Option<String> {
         let path = std::fs::read_link(root.join(pid.to_string()).join("exe")).ok()?;
         let name = path.file_name()?.as_bytes();
         // Added when the file was replaced or removed since.
@@ -556,6 +577,7 @@ mod tests {
     fn real_snapshot_contains_this_test_process_with_args() {
         let me = myself(&mut SystemProcs::new(&[rule_with_args(&own_exe())]));
         assert_eq!(me.exe, own_exe());
+        assert_eq!(exe(me.pid), Some(own_exe()));
         assert_eq!(me.args, std::env::args().collect::<Vec<_>>().join(" "));
         assert_eq!(me.ppid, std::os::unix::process::parent_id() as i32);
         assert_eq!(me.pgid, unsafe { libc::getpgrp() });

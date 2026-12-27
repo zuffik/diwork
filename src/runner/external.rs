@@ -33,6 +33,12 @@ pub struct Tracker {
     runs: BTreeMap<RunId, Run>,
     /// Living processes of runs by pid, with their start time.
     owned: BTreeMap<i32, (u64, RunId)>,
+    /// Executables of programs that never belong to a run.
+    shared: Vec<String>,
+    /// Living processes of these programs and what they started, by pid, with their
+    /// start time and process group. Remembered, because the parent that shows it
+    /// may end.
+    apart: BTreeMap<i32, (u64, i32)>,
 }
 
 #[derive(Clone, Default)]
@@ -55,6 +61,7 @@ struct Run {
 }
 
 type ByPid<'a> = HashMap<i32, &'a Proc>;
+type Children<'a> = HashMap<i32, Vec<&'a Proc>>;
 
 impl Tracker {
     pub fn new(rules: Vec<ExternalRule>) -> Self {
@@ -63,7 +70,15 @@ impl Tracker {
             rules,
             runs: BTreeMap::new(),
             owned: BTreeMap::new(),
+            shared: Vec::new(),
+            apart: BTreeMap::new(),
         }
+    }
+
+    /// Processes with these executables, and what they start, never belong to a run.
+    pub fn with_shared(mut self, names: &[String]) -> Self {
+        self.shared = names.to_vec();
+        self
     }
 
     /// Starts tracking a run by its main process and the process group with the
@@ -84,9 +99,18 @@ impl Tracker {
     }
 
     /// Goes on tracking a run that was tracked before a pause of any length, with
-    /// the processes known then. Those that got a pid of theirs since do not
-    /// count.
-    pub fn resume_run(&mut self, run: RunId, pid: i32, start: u64, owned: &[(i32, u64)]) {
+    /// the processes known then: its own and the shared ones in its group. Those that
+    /// got a pid of theirs since do not count.
+    pub fn resume_run(
+        &mut self,
+        run: RunId,
+        pid: i32,
+        start: u64,
+        owned: &[(i32, u64)],
+        shared: &[(i32, u64)],
+    ) {
+        let in_group = |&(shared, start): &(i32, u64)| (shared, (start, pid));
+        self.apart.extend(shared.iter().map(in_group));
         self.add_run(run.clone(), pid, start);
         for &(pid, start) in owned {
             self.owned.insert(pid, (start, run.clone()));
@@ -107,6 +131,19 @@ impl Tracker {
         self.owned
             .iter()
             .filter(|(_, (_, owner))| owner == run)
+            .map(|(pid, (start, _))| (*pid, *start))
+            .collect()
+    }
+
+    /// The living shared processes in the process group of a run as of the last
+    /// update: pid and start time. Others never look like processes of the run.
+    pub fn shared(&self, run: &str) -> Vec<(i32, u64)> {
+        let Some(run) = self.runs.get(run) else {
+            return Vec::new();
+        };
+        self.apart
+            .iter()
+            .filter(|(_, (_, group))| *group == run.pid)
             .map(|(pid, (start, _))| (*pid, *start))
             .collect()
     }
@@ -157,6 +194,18 @@ impl Tracker {
     fn update_owned(&mut self, procs: &[Proc], by_pid: &ByPid) {
         let alive = |pid: i32, start: u64| by_pid.get(&pid).is_some_and(|p| p.start == start);
         self.owned.retain(|pid, (start, _)| alive(*pid, *start));
+        self.apart.retain(|pid, (start, _)| alive(*pid, *start));
+        let children = children(procs, by_pid);
+        if !self.shared.is_empty() || !self.apart.is_empty() {
+            // Also when a shared program started this runner.
+            let is_main = |p: &Proc| {
+                let mut runs = self.runs.values();
+                runs.any(|run| (run.pid, run.start) == (p.pid, p.start))
+            };
+            add_shared(procs, &children, &self.shared, &mut self.apart, is_main);
+            // One may have become shared since the last look.
+            self.owned.retain(|pid, _| !self.apart.contains_key(pid));
+        }
 
         for (id, run) in &mut self.runs {
             if std::mem::take(&mut run.after_a_pause) {
@@ -165,7 +214,9 @@ impl Tracker {
             }
             if alive(run.pid, run.start) {
                 // Again, in case the last snapshot was older than the run.
-                self.owned.insert(run.pid, (run.start, id.clone()));
+                if !self.apart.contains_key(&run.pid) {
+                    self.owned.insert(run.pid, (run.start, id.clone()));
+                }
                 run.holds_group = run.pid > 1;
             } else {
                 // A pid is not given out while a process group has its number. So
@@ -186,7 +237,7 @@ impl Tracker {
             .filter(|(_, run)| run.holds_group)
             .map(|(id, run)| (run.pid, id))
             .collect();
-        for p in procs {
+        for p in procs.iter().filter(|p| !self.apart.contains_key(&p.pid)) {
             if let Some(id) = groups.get(&p.pgid) {
                 self.owned
                     .entry(p.pid)
@@ -194,16 +245,13 @@ impl Tracker {
             }
         }
 
-        let mut children: HashMap<i32, Vec<&Proc>> = HashMap::new();
-        for p in procs {
-            if let Some(parent) = parent(p, by_pid) {
-                children.entry(parent.pid).or_default().push(p);
-            }
-        }
         let mut to_visit: Vec<i32> = self.owned.keys().copied().collect();
         while let Some(pid) = to_visit.pop() {
             let id = self.owned[&pid].1.clone();
             for child in children.get(&pid).into_iter().flatten() {
+                if self.apart.contains_key(&child.pid) {
+                    continue;
+                }
                 if let Entry::Vacant(entry) = self.owned.entry(child.pid) {
                     entry.insert((child.start, id.clone()));
                     to_visit.push(child.pid);
@@ -275,6 +323,66 @@ fn matches(rule: &ExternalRule, p: &Proc) -> bool {
             .args_contain
             .as_ref()
             .is_none_or(|text| p.args.contains(text))
+}
+
+/// Which of `procs` are shared programs or were started by one, seen from a run with
+/// this main process. `known` are those found earlier.
+pub(super) fn shared_among(
+    procs: &[Proc],
+    names: &[String],
+    known: &[(i32, u64)],
+    main: (i32, u64),
+) -> HashSet<i32> {
+    let by_pid: ByPid = procs.iter().map(|p| (p.pid, p)).collect();
+    let mut apart = BTreeMap::new();
+    for (pid, start) in known {
+        if by_pid.get(pid).is_some_and(|p| p.start == *start) {
+            apart.insert(*pid, (*start, 0));
+        }
+    }
+    let children = children(procs, &by_pid);
+    let is_main = |p: &Proc| (p.pid, p.start) == main;
+    add_shared(procs, &children, names, &mut apart, is_main);
+    apart.into_keys().collect()
+}
+
+/// Adds the processes with one of `names`, and all that those in `apart` started. The
+/// main process of a run belongs to its run whoever started the runner, unless it is
+/// a shared program itself.
+fn add_shared(
+    procs: &[Proc],
+    children: &Children,
+    names: &[String],
+    apart: &mut BTreeMap<i32, (u64, i32)>,
+    is_main: impl Fn(&Proc) -> bool,
+) {
+    for p in procs {
+        if names.contains(&p.exe) || apart.contains_key(&p.pid) {
+            // A process may change its group.
+            apart.insert(p.pid, (p.start, p.pgid));
+        }
+    }
+    let mut to_visit: Vec<i32> = apart.keys().copied().collect();
+    while let Some(pid) = to_visit.pop() {
+        for child in children.get(&pid).into_iter().flatten() {
+            if !is_main(child)
+                && let Entry::Vacant(entry) = apart.entry(child.pid)
+            {
+                entry.insert((child.start, child.pgid));
+                to_visit.push(child.pid);
+            }
+        }
+    }
+}
+
+fn children<'a>(procs: &'a [Proc], by_pid: &ByPid) -> Children<'a> {
+    let mut children = Children::new();
+    for p in procs {
+        if let Some(parent) = parent(p, by_pid) {
+            children.entry(parent.pid).or_default().push(p);
+        }
+    }
+    children
 }
 
 /// The parent of a process. A "parent" that started later only got the pid of
@@ -509,7 +617,7 @@ mod tests {
     /// A run whose main process was 100, resumed with these known processes.
     fn resumed(owned: &[(i32, u64)]) -> Tracker {
         let mut tracker = Tracker::new(vec![]);
-        tracker.resume_run("r".into(), 100, 100_000, owned);
+        tracker.resume_run("r".into(), 100, 100_000, owned, &[]);
         tracker
     }
 
@@ -650,5 +758,102 @@ mod tests {
         for at in [0, 10, 20] {
             assert_eq!(slots(&tracker.update(&procs, now + secs(at))), []);
         }
+    }
+
+    /// Like `with_run`, but `server` is shared.
+    fn with_server(rules: Vec<ExternalRule>) -> Tracker {
+        with_run(rules).with_shared(&["server".into()])
+    }
+
+    /// In the process group of the run.
+    fn member(pid: i32, ppid: i32, exe: &str) -> Proc {
+        Proc {
+            pgid: 100,
+            ..proc(pid, ppid, exe)
+        }
+    }
+
+    #[test]
+    fn a_shared_program_and_what_it_started_never_belong_to_a_run() {
+        let mut tracker = with_server(vec![rule("worker", "worker", 2)]);
+        let now = Instant::now();
+        let all = [
+            member(100, 1, "bash"),
+            member(101, 100, "server"),
+            member(102, 101, "worker"),
+            member(103, 102, "sh"),
+            member(104, 100, "Server"),
+            proc(105, 100, "server"),
+            proc(106, 105, "sh"),
+        ];
+        let seen = tracker.update(&all, now);
+        assert_eq!(owned_pids(&tracker), [100, 104]);
+        assert_eq!(slots(&seen), [("worker", 2)]);
+        assert_eq!(seen.runs["r"], 0);
+        assert_eq!(
+            tracker.shared("r"),
+            [(101, 101_000), (102, 102_000), (103, 103_000)]
+        );
+        // Nothing shows it any more, except that it was seen before.
+        let left = [all[0].clone(), member(102, 1, "worker"), all[4].clone()];
+        tracker.update(&left, now);
+        assert_eq!(owned_pids(&tracker), [100, 104]);
+        assert_eq!(tracker.shared("r"), [(102, 102_000)]);
+        // Another process with the number of the old one.
+        let mut other = member(102, 100, "sh");
+        other.start += 1;
+        tracker.update(&[all[0].clone(), other], now);
+        assert_eq!(owned_pids(&tracker), [100, 102]);
+    }
+
+    #[test]
+    fn a_process_that_becomes_a_shared_program_leaves_the_run() {
+        let mut tracker = with_server(Vec::new());
+        let now = Instant::now();
+        let before = [
+            member(100, 1, "bash"),
+            member(101, 100, "bash"),
+            member(102, 101, "sh"),
+        ];
+        tracker.update(&before, now);
+        assert_eq!(owned_pids(&tracker), [100, 101, 102]);
+        let after = [
+            before[0].clone(),
+            member(101, 100, "server"),
+            before[2].clone(),
+        ];
+        tracker.update(&after, now);
+        assert_eq!(owned_pids(&tracker), [100]);
+        // Even the first one.
+        tracker.update(&[member(100, 1, "server"), before[1].clone()], now);
+        assert!(owned_pids(&tracker).is_empty());
+    }
+
+    #[test]
+    fn a_run_is_a_run_also_when_a_shared_program_started_the_runner() {
+        let mut tracker = with_server(Vec::new());
+        let all = [
+            proc(10, 1, "server"),
+            proc(11, 10, "diwork"),
+            member(100, 11, "bash"),
+            member(101, 100, "sh"),
+        ];
+        tracker.update(&all, Instant::now());
+        assert_eq!(owned_pids(&tracker), [100, 101]);
+    }
+
+    #[test]
+    fn what_was_shared_before_a_crash_still_is() {
+        let mut tracker = Tracker::new(Vec::new()).with_shared(&["server".into()]);
+        let owned = [(100, 100_000)];
+        tracker.resume_run("r".into(), 100, 100_000, &owned, &[(102, 102_000)]);
+        let left = [
+            member(100, 1, "bash"),
+            member(102, 1, "worker"),
+            member(103, 1, "sh"),
+        ];
+        tracker.update(&left, Instant::now());
+        assert_eq!(owned_pids(&tracker), [100, 103]);
+        assert_eq!(tracker.shared("r"), [(102, 102_000)]);
     }
 }
