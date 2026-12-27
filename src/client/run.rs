@@ -41,7 +41,7 @@ pub async fn run(prepared: Prepared) -> anyhow::Result<i32> {
         machine,
     } = prepared;
     // A signal still ends the client by itself: there is nothing to clean up.
-    let mut conn = Conn::open_or_start(&socket).await?;
+    let mut conn = Conn::open_and_compare(&socket).await?;
     if let Request::Submit(submit) | Request::Why(submit) = &request
         && let Some(outer) = nested::outer(&mut conn, submit, &machine).await?
     {

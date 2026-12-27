@@ -1261,6 +1261,7 @@ impl App {
             "runner.offline" => {
                 runner.insert("online".into(), json!(false));
                 runner.insert("blocked".into(), Value::Null);
+                runner.remove("version");
             }
             "runner.blocked" => {
                 runner.insert("blocked".into(), event["reason"].clone());

@@ -8,12 +8,19 @@ There are three files, all in [TOML](https://toml.io) and all with their own pur
 | `diwork.toml` in a project | [the commands of the project](#diworktoml-and-configtoml) | with the next command |
 | `~/.config/diwork/config.toml` | commands in any project, with the same keys | with the next command |
 
-Only `runner.toml` is required. `diwork runner install` creates it and never changes one
-that exists. Running it again checks the file and restarts the services. It refuses while
-something runs, unless you add `--force`, which ends those runs.
+Only `runner.toml` is required, on every machine with a runner. `diwork runner install`
+creates it. In one that exists, it sets only `coordinator`, and only if you choose another
+one. Running it again checks the file and restarts the runner. It refuses while something
+runs, unless you add `--force`, which ends those runs.
+
+**diwork does not set up machines.** Compilers, SDKs, Node, Docker, logins and environment
+variables must be in place on every machine that runs commands. `capabilities` is what the
+owner of the machine claims about it. diwork adds the system and the processor, and checks
+nothing else.
 
 A key that diwork does not know is an error that names the file and the key.
 
+- [Installing and updating the services](#installing-and-updating-the-services)
 - [`runner.toml`](#runnertoml)
 - [Programs outside of diwork](#programs-outside-of-diwork)
 - [`diwork.toml` and `config.toml`](#diworktoml-and-configtoml)
@@ -26,6 +33,43 @@ A key that diwork does not know is an error that names the file and the key.
 - [When the coordinator or the runner is away](#when-the-coordinator-or-the-runner-is-away)
 - [Folders that macOS protects](#folders-that-macos-protects)
 - [Logs](#logs)
+
+## Installing and updating the services
+
+The coordinator and the runner are installed on their own, each as a LaunchAgent of your
+user:
+
+| Command | What it does |
+|---|---|
+| `diwork coordinator install` | installs or updates the coordinator and restarts it. Runs go on, and each `diwork` that waits for one connects again |
+| `diwork runner install` | installs or updates the runner and restarts it |
+| `diwork coordinator uninstall` | removes the coordinator. Refuses while something runs, as nobody would hear how it ends |
+| `diwork runner uninstall` | removes the runner. Refuses while something runs, as that would be ended |
+
+`--force` goes on although something runs. Uninstalling leaves the configuration, the state
+and the logs.
+
+**Which coordinator.** A runner is installed only if its coordinator answers. The first
+time, `diwork runner install` lists those that it finds and asks. Later it keeps
+`coordinator` from `runner.toml`. `--coordinator local` chooses the one on this machine without
+asking. It is needed in a script the first time, as nobody can be asked there. Coordinators
+on other machines are not supported yet.
+
+**Which program.** The services run the program where it is, for example
+`~/.cargo/bin/diwork`. With Homebrew they use the link in `bin`, which stays the same over
+updates. Only a program from a build directory of cargo is copied, to
+`~/.local/bin/diwork`. A file there that diwork has not made is never replaced or removed.
+
+**Updating.** Both services should have the same version. If an installation finds the other
+service on this machine with an older version, or replaces the copy that it uses, it restarts
+that one too and says so. If that would end runs, `diwork coordinator install` leaves the
+runner as it is and says that `diwork runner install` is still to be done; with `--force` it
+does not wait. When a service has another version than the `diwork` that you call, that is
+said on stderr, together with the command that solves it.
+
+While a runner is installed or removed, nothing new starts there. What waits starts afterwards.
+Ctrl+C or Esc cancels an installation until the first change. After that it is completed,
+as stopping half way would leave no service running.
 
 ## `runner.toml`
 
@@ -65,7 +109,7 @@ block_from = 4
 | `external` | list of tables | empty | [Programs outside of diwork](#programs-outside-of-diwork) |
 | `shared` | list of strings | `[]` | Programs that never belong to a run, see [below](#programs-that-others-use-too) |
 | `max_log` | string: a number and `KB`, `MB`, `GB` or `TB`, at least `1MB` | `"1GB"` | The most that the log of one run may have, see [Logs](#logs) |
-| `coordinator` | string | `"unix"` | Where the coordinator is. Nothing but `"unix"`, this machine, works yet |
+| `coordinator` | string | `"unix"` | Where the coordinator is, as chosen by `diwork runner install`. Nothing but `"unix"`, this machine, works yet |
 | `priority` | whole number | `0` | Planned for several machines: the highest is chosen first. No effect with one machine |
 | `ssh` | string | none | Planned for several machines: where files are copied to. No effect yet |
 
@@ -317,7 +361,7 @@ These change what diwork itself does. An empty one counts as not set:
 
 They are for a second, separate diwork that you start yourself with
 `diwork daemon coordinator` and `diwork daemon runner`. The installed services always use
-the default directories, so `diwork runner install` refuses to work while one of the two
+the default directories, so installing and uninstalling them is refused while one of the two
 is set.
 
 A command gets the variables of the terminal in which you called `diwork`, also `PATH`,

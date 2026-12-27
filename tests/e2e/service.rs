@@ -5,18 +5,23 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::net::Shutdown;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use diwork::config::load_runner;
-use diwork::service::{COORDINATOR, Mac, RUNNER, Reply, default_config};
-use libc::SIGTERM;
-use serde_json::Value;
+use diwork::service::Service::{Coordinator, Runner};
+use diwork::service::{
+    Cancelled, Interrupt, Mac, Reply, Service, Terminal, Ui, default_config, listen,
+};
+use libc::{SIGINT, SIGTERM};
+use serde_json::{Value, json};
 
 use super::WAIT_FOR_GO;
 use super::harness::{Client, Place, binary, eventually, send_signal, wait};
@@ -26,42 +31,127 @@ const LINGERS: Duration = Duration::from_millis(300);
 
 struct Job {
     child: Child,
+    program: String,
     leaving: Option<Instant>,
 }
 
-/// Stands in for launchd.
+/// What happens when the installer says this for the first time.
+type Hook<'a> = (&'static str, Box<dyn Fn() + 'a>);
+
+/// Stands in for launchd and for the user.
 struct Launchd<'a> {
     place: &'a Place,
-    calls: RefCell<Vec<String>>,
+    /// The program that is started to install something.
+    exe: RefCell<PathBuf>,
+    /// Calls of launchctl and what the user sees, in their order.
+    trace: RefCell<Vec<String>>,
     jobs: RefCell<BTreeMap<String, Job>>,
-    told: RefCell<String>,
     /// How many times a default configuration was made.
     defaults: Cell<u32>,
-    /// Puts something in the way of a file when it is too late to check.
-    blocks_runner_list: Cell<bool>,
+    /// What the user chooses, if there is a terminal.
+    answer: Cell<Option<Option<usize>>>,
+    hook: RefCell<Option<Hook<'a>>>,
+    interrupt: Cell<&'static Interrupt>,
     session: Cell<bool>,
     /// How many times `bootstrap` fails from now on.
     refuses: Cell<u32>,
+    /// `bootout` fails and ends nothing.
+    keeps: Cell<bool>,
     /// The service that somebody has disabled.
-    disabled: Cell<Option<&'static str>>,
+    disabled: Cell<Option<Service>>,
     /// Runs this instead of the runner.
     instead: Cell<Option<&'static str>>,
+    /// Services that start from now on claim to be of this version.
+    version: Cell<Option<&'static str>>,
+}
+
+impl Ui for Launchd<'_> {
+    fn begin(&self, title: &str) {
+        self.note(format!("begin {title}"));
+    }
+
+    fn step(&self, doing: &str) {
+        self.note(format!("step {doing}"));
+        self.run_hook(doing);
+    }
+
+    fn done(&self, what: &str) {
+        self.note(format!("done {what}"));
+    }
+
+    fn tell(&self, text: &str) {
+        self.note(format!("tell {text}"));
+        self.run_hook(text);
+    }
+
+    fn can_ask(&self) -> bool {
+        self.answer.get().is_some()
+    }
+
+    fn choose(
+        &self,
+        question: &str,
+        options: &[(String, String)],
+    ) -> anyhow::Result<Option<usize>> {
+        self.note(format!("choose {question} {options:?}"));
+        Ok(self.answer.get().unwrap())
+    }
+
+    fn finish(&self, text: &str) {
+        self.note(format!("finish {text}"));
+    }
+
+    fn fail(&self, _: &str) {
+        panic!("this is up to whoever has called");
+    }
 }
 
 impl<'a> Launchd<'a> {
     fn new(place: &'a Place) -> Launchd<'a> {
         Launchd {
             place,
-            calls: RefCell::default(),
+            exe: RefCell::new(binary().into()),
+            trace: RefCell::default(),
             jobs: RefCell::default(),
-            told: RefCell::default(),
             defaults: Cell::default(),
-            blocks_runner_list: Cell::default(),
+            answer: Cell::new(None),
+            hook: RefCell::default(),
+            interrupt: Cell::new(uninterrupted()),
             session: Cell::new(true),
             refuses: Cell::new(0),
+            keeps: Cell::new(false),
             disabled: Cell::new(None),
             instead: Cell::new(None),
+            version: Cell::new(None),
         }
+    }
+
+    /// With both services installed.
+    fn installed(place: &'a Place) -> Launchd<'a> {
+        let launchd = Launchd::new(place);
+        launchd.install(Coordinator).unwrap();
+        launchd.install(Runner).unwrap();
+        launchd
+    }
+
+    /// Waiting asks the same again and again, so that is noted once.
+    fn note(&self, what: String) {
+        let mut trace = self.trace.borrow_mut();
+        if trace.last() != Some(&what) {
+            trace.push(what);
+        }
+    }
+
+    fn run_hook(&self, text: &str) {
+        let is_it = |hook: &mut Hook| text.starts_with(hook.0);
+        let hook = self.hook.borrow_mut().take_if(is_it);
+        if let Some((_, hook)) = hook {
+            hook();
+        }
+    }
+
+    fn told(&self) -> String {
+        self.trace.borrow().join("\n")
     }
 
     fn launchctl(&self, args: &[&str]) -> io::Result<Reply> {
@@ -71,7 +161,11 @@ impl<'a> Launchd<'a> {
                 text: text.into(),
             })
         };
-        self.calls.borrow_mut().push(args.join(" "));
+        let list_dir = format!("{}/", self.agents().display());
+        self.note(format!(
+            "launchctl {}",
+            args.join(" ").replace(&list_dir, "")
+        ));
         let mut jobs = self.jobs.borrow_mut();
         jobs.retain(|_, job| {
             let lingers = job.leaving.is_none_or(|since| since.elapsed() < LINGERS);
@@ -80,21 +174,26 @@ impl<'a> Launchd<'a> {
         match args {
             ["print", "gui/1"] if self.session.get() => reply(0, ""),
             ["print", "gui/1"] => reply(112, "Could not find domain"),
-            ["print", target] => match jobs.contains_key(target.strip_prefix("gui/1/").unwrap()) {
-                true => reply(0, ""),
-                false => reply(113, "Could not find service"),
+            ["print", target] => match jobs.get(target.strip_prefix("gui/1/").unwrap()) {
+                Some(job) => reply(0, &format!("x = {{\n\tprogram = {}\n}}", job.program)),
+                None => reply(113, "Could not find service"),
             },
             ["print-disabled", "gui/1"] => {
-                let disabled = |label| match self.disabled.get() == Some(label) {
-                    true => "disabled",
-                    false => "enabled",
+                let line = |service: Service| {
+                    let is_disabled = self.disabled.get() == Some(service);
+                    let state = if is_disabled { "disabled" } else { "enabled" };
+                    format!("\t\t\"{}\" => {state}\n", service.label())
                 };
-                let (a, b) = (disabled(COORDINATOR), disabled(RUNNER));
                 let list = format!(
-                    "\tdisabled services = {{\n\t\t\"x.dev.diwork.runner\" => disabled\n\
-                     \t\t\"{COORDINATOR}\" => {a}\n\t\t\"{RUNNER}\" => {b}\n\t}}"
+                    "\tdisabled services = {{\n\t\t\"x.dev.diwork.runner\" => disabled\n{}{}\t}}",
+                    line(Coordinator),
+                    line(Runner)
                 );
                 reply(0, &list)
+            }
+            ["bootout", _] if self.keeps.get() => {
+                // As when the call itself does not work, which ends sooner than waiting.
+                Err(io::Error::other("no luck"))
             }
             ["bootout", target] => {
                 let job = jobs.get_mut(target.strip_prefix("gui/1/").unwrap());
@@ -113,12 +212,15 @@ impl<'a> Launchd<'a> {
             ["bootstrap", "gui/1", path] => {
                 let list = property_list(Path::new(path));
                 let text = |key: &str| list[key].as_str().unwrap().to_string();
-                assert!(!jobs.contains_key(&text("Label")), "it is still there");
+                let label = text("Label");
+                assert!(!jobs.contains_key(&label), "it is still there");
                 let args = list["ProgramArguments"].as_array().unwrap();
                 let mut args = args.iter().map(|a| a.as_str().unwrap());
-                let mut command = self.place.command(args.next().unwrap());
+                let program = args.next().unwrap();
+                let mut command = self.place.command(program);
                 command.args(args);
-                if let Some(script) = self.instead.get().filter(|_| text("Label") == RUNNER) {
+                let instead = self.instead.get().filter(|_| label == Runner.label());
+                if let Some(script) = instead {
                     command = self.place.command("sh");
                     command.args(["-c", script]);
                 }
@@ -127,12 +229,15 @@ impl<'a> Launchd<'a> {
                     .env("DIWORK_TEST_PROCS", self.place.path("procs.json"))
                     .stdout(open(text("StandardOutPath")))
                     .stderr(open(text("StandardErrorPath")));
+                if let Some(version) = self.version.get() {
+                    command.env("DIWORK_TEST_VERSION", version);
+                }
                 let mut child = command.spawn().unwrap();
                 if self.instead.get().is_some() {
                     // A test of a failure does not depend on how long this takes.
-                    match text("Label") == RUNNER {
-                        true => drop(wait(&mut child)),
-                        false => eventually("a coordinator", || {
+                    match instead {
+                        Some(_) => drop(wait(&mut child)),
+                        None => eventually("a coordinator", || {
                             UnixStream::connect(self.place.path("state/diwork.sock")).ok()
                         })
                         .shutdown(Shutdown::Both)
@@ -141,32 +246,58 @@ impl<'a> Launchd<'a> {
                 }
                 let job = Job {
                     child,
+                    program: program.into(),
                     leaving: None,
                 };
-                jobs.insert(text("Label"), job);
+                jobs.insert(label, job);
                 reply(0, "")
             }
             _ => panic!("launchctl {args:?}"),
         }
     }
 
-    fn act(&self, install: bool, force: bool) -> Result<(), String> {
+    fn agents(&self) -> PathBuf {
+        self.place.path("home/Library/LaunchAgents")
+    }
+
+    /// Where a copy of the program goes.
+    fn copy(&self) -> PathBuf {
+        self.place.path("home/.local/bin/diwork")
+    }
+
+    fn list(&self, service: Service) -> PathBuf {
+        self.agents().join(format!("{}.plist", service.label()))
+    }
+
+    /// The program in a property list.
+    fn program(&self, service: Service) -> PathBuf {
+        let list = property_list(&self.list(service));
+        list["ProgramArguments"][0].as_str().unwrap().into()
+    }
+
+    fn act(&self, act: impl AsyncFnOnce(&Mac<'_>) -> anyhow::Result<()>) -> anyhow::Result<()> {
+        self.act_with(self, self.interrupt.get(), act)
+    }
+
+    fn act_with(
+        &self,
+        ui: &dyn Ui,
+        interrupt: &Interrupt,
+        act: impl AsyncFnOnce(&Mac<'_>) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
         let place = self.place;
         let mac = Mac {
-            exe: binary().into(),
+            exe: self.exe.borrow().clone(),
             bin: place.path("home/.local/bin"),
-            agents: place.path("home/Library/LaunchAgents"),
+            agents: self.agents(),
             config: place.path("config"),
             state: place.path("state"),
             domain: "gui/1".into(),
-            default_config: &|| {
-                // At this moment everything else is written, but not in place yet.
-                if self.blocks_runner_list.get() {
-                    let list = place.path("home/Library/LaunchAgents/dev.diwork.runner.plist");
-                    std::fs::create_dir(list).unwrap();
-                }
+            host: "new-box".into(),
+            path: "/bin".into(),
+            default_config: &|coordinator| {
                 self.defaults.set(self.defaults.get() + 1);
-                default_config("New-Box.example", 12, false)
+                default_config(coordinator, "New-Box.example", 12, false)
             },
             online_within: match self.instead.get() {
                 // It has already ended.
@@ -174,41 +305,100 @@ impl<'a> Launchd<'a> {
                 None => Duration::from_secs(30),
             },
             launchctl: &|args| self.launchctl(args),
-            tell: &|text| *self.told.borrow_mut() += &format!("{text}\n"),
+            ui,
+            interrupt,
         };
-        self.calls.borrow_mut().clear();
-        self.told.borrow_mut().clear();
+        self.trace.borrow_mut().clear();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let done = runtime.block_on(async {
-            match install {
-                true => mac.install(force).await,
-                false => mac.uninstall(force).await,
-            }
-        });
-        done.map_err(|e| format!("{e:#}"))
+        runtime.block_on(act(&mac))
     }
 
-    fn install(&self) -> Result<(), String> {
-        self.act(true, false)
+    fn install(&self, service: Service) -> Result<(), String> {
+        self.install_with(service, false)
     }
 
-    fn uninstall(&self) -> Result<(), String> {
-        self.act(false, false)
+    fn install_with(&self, service: Service, force: bool) -> Result<(), String> {
+        match service {
+            Coordinator => said(self.act(async |mac| mac.install_coordinator(force).await)),
+            Runner => self.install_runner(Some("local"), force),
+        }
+    }
+
+    fn install_runner(&self, coordinator: Option<&str>, force: bool) -> Result<(), String> {
+        said(self.act(async |mac| mac.install_runner(coordinator, force).await))
+    }
+
+    fn uninstall(&self, service: Service) -> Result<(), String> {
+        self.uninstall_with(service, false)
+    }
+
+    fn uninstall_with(&self, service: Service, force: bool) -> Result<(), String> {
+        said(self.act(async |mac| mac.uninstall(service, force).await))
     }
 
     /// The calls that change something.
     fn changes(&self) -> Vec<String> {
-        let calls = self.calls.borrow();
-        let changes = calls.iter().filter(|c| !c.starts_with("print"));
-        let first_two = |c: &String| {
+        let trace = self.trace.borrow();
+        let calls = trace.iter().filter_map(|c| c.strip_prefix("launchctl "));
+        let changes = calls.filter(|c| !c.starts_with("print"));
+        let first_two = |c: &str| {
             let words: Vec<_> = c.split(['/', ' ']).collect();
             format!("{} {}", words[0], words.last().unwrap())
         };
         changes.map(first_two).collect()
     }
+
+    /// Whether it is the same process as before.
+    fn pid(&self, service: Service) -> u32 {
+        self.jobs.borrow()[service.label()].child.id()
+    }
+
+    /// Starts a service again, which then claims to be of this version.
+    fn relaunch(&self, service: Service, version: &'static str) {
+        let target = format!("gui/1/{}", service.label());
+        self.launchctl(&["bootout", &target]).unwrap();
+        eventually("the end of a service", || {
+            let gone = self.launchctl(&["print", &target]).unwrap().code == 113;
+            gone.then_some(())
+        });
+        self.version.set(Some(version));
+        let list = self.list(service);
+        self.launchctl(&["bootstrap", "gui/1", list.to_str().unwrap()])
+            .unwrap();
+        self.version.set(None);
+        eventually("that version", || {
+            if UnixStream::connect(self.place.path("state/diwork.sock")).is_err() {
+                return None;
+            }
+            let status = self.place.ask(json!({"type": "status"}));
+            let runner = &status["runners"][0];
+            let seen = match service {
+                Coordinator => &status["version"],
+                Runner => &runner["version"],
+            };
+            (*seen == version && runner["online"] == true).then_some(())
+        });
+    }
+
+    fn is_draining(&self) -> bool {
+        self.place.ask(json!({"type": "status"}))["runners"][0]["draining"] == true
+    }
+
+    fn drain(&self, on: bool) {
+        let drain = json!({"type": "drain", "runner": "box", "on": on});
+        assert_eq!(self.place.ask(drain)["type"], "ok");
+    }
+}
+
+fn uninterrupted() -> &'static Interrupt {
+    Box::leak(Box::new(Interrupt::new()))
+}
+
+fn said(done: anyhow::Result<()>) -> Result<(), String> {
+    done.map_err(|e| format!("{e:#}"))
 }
 
 impl Drop for Launchd<'_> {
@@ -250,10 +440,12 @@ const INSTALLED: [&str; 3] = [
     "dev.diwork.runner.plist",
     "diwork",
 ];
-const START: [&str; 2] = [
-    "bootstrap dev.diwork.coordinator.plist",
-    "bootstrap dev.diwork.runner.plist",
-];
+const NOTHING: [&str; 0] = [];
+const OUT_RUNNER: &str = "bootout dev.diwork.runner";
+const OUT_COORDINATOR: &str = "bootout dev.diwork.coordinator";
+const UP_RUNNER: &str = "bootstrap dev.diwork.runner.plist";
+const UP_COORDINATOR: &str = "bootstrap dev.diwork.coordinator.plist";
+const RESTART: [&str; 4] = [OUT_RUNNER, OUT_COORDINATOR, UP_COORDINATOR, UP_RUNNER];
 
 #[test]
 fn a_new_installation_is_complete_and_works() {
@@ -261,218 +453,732 @@ fn a_new_installation_is_complete_and_works() {
     let config = place.path("config/runner.toml");
     std::fs::remove_file(&config).unwrap();
     let launchd = Launchd::new(&place);
-    launchd.install().unwrap();
-    assert_eq!(launchd.changes(), START);
+    launchd.install(Coordinator).unwrap();
+    assert_eq!(launchd.changes(), [UP_COORDINATOR]);
+    assert_eq!(files(place.path("home")), [INSTALLED[0], INSTALLED[2]]);
+    // It does without a runner and its configuration.
+    assert_eq!(files(place.path("config")), NOTHING);
+    assert!(launchd.told().contains("diwork runner install"));
+    let ended = place.client(["status"]).end();
+    assert_eq!((ended.code, ended.err()), (Some(0), ""));
+
+    launchd.install(Runner).unwrap();
+    assert_eq!(launchd.changes(), [UP_RUNNER]);
     assert_eq!(files(place.path("home")), INSTALLED);
     assert_eq!(files(place.path("config")), ["runner.toml"]);
-    assert_eq!(mode(place.path("home/.local/bin/diwork")), 0o755);
+    assert_eq!(mode(launchd.copy()), 0o755);
     assert_eq!(mode(&config), 0o600);
     assert_eq!(mode(place.path("state")), 0o700);
-    for log in ["coordinator.log", "runner.log"] {
-        assert_eq!(mode(place.path("state").join(log)), 0o600);
+    for file in ["coordinator.log", "runner.log", "install.json"] {
+        assert_eq!(mode(place.path("state").join(file)), 0o600);
     }
     let loaded = load_runner(&config).unwrap();
     assert_eq!((loaded.name.as_str(), loaded.slots), ("new-box", 6));
-    let told = launchd.told.borrow().clone();
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains("\ncoordinator = \"unix\"\n"), "{text}");
+    let told = launchd.told();
     assert!(told.contains("new-box is online with 6 slots"), "{told}");
     assert!(told.contains(config.to_str().unwrap()), "{told}");
+    assert!(told.contains("is not on your PATH"), "{told}");
     let ended = place.run("echo works").end();
     assert_eq!((ended.code, ended.out()), (Some(0), "works\n"));
+}
+
+/// The real installation can be checked against this. `launchctl print` alone changes
+/// nothing.
+#[test]
+fn the_steps_of_an_installation_have_this_order() {
+    let place = Place::new();
+    std::fs::remove_file(place.path("config/runner.toml")).unwrap();
+    let launchd = Launchd::new(&place);
+    let trace = |launchd: &Launchd| {
+        let dir = place.path("").display().to_string();
+        let version = env!("CARGO_PKG_VERSION");
+        let told = launchd.told().replace(&dir, "~/").replace(version, "X");
+        told.lines().map(String::from).collect::<Vec<_>>()
+    };
+    let path_hint = "tell ~/home/.local/bin is not on your PATH. Add this line to the file that \
+                     your shell reads at its start, for zsh ~/.zshrc: \
+                     export PATH=\"$HOME/.local/bin:$PATH\"";
+    launchd.install(Coordinator).unwrap();
+    let expected = [
+        "begin diwork coordinator install",
+        "step checking this machine",
+        "launchctl print gui/1",
+        "launchctl print-disabled gui/1",
+        "launchctl print gui/1/dev.diwork.coordinator",
+        "launchctl print gui/1/dev.diwork.runner",
+        "done the files are in place",
+        "step stopping the coordinator",
+        "launchctl print gui/1/dev.diwork.coordinator",
+        "step starting the coordinator",
+        "launchctl bootstrap gui/1 dev.diwork.coordinator.plist",
+        "done the coordinator is running",
+        "tell the logs are in ~/state",
+        path_hint,
+        "launchctl print gui/1/dev.diwork.runner",
+        "tell to run commands on this machine as well: diwork runner install",
+        "finish the coordinator of diwork X is installed",
+    ];
+    assert_eq!(trace(&launchd), expected);
+
+    launchd.answer.set(Some(Some(0)));
+    launchd.install_runner(None, false).unwrap();
+    let expected = [
+        "begin diwork runner install",
+        "step checking this machine",
+        "launchctl print gui/1",
+        "launchctl print-disabled gui/1",
+        "launchctl print gui/1/dev.diwork.runner",
+        "step looking for coordinators",
+        "done found 1 coordinator",
+        "choose Which coordinator does this runner belong to? \
+         [(\"new-box, this machine\", \"unix\")]",
+        "launchctl print gui/1/dev.diwork.runner",
+        "done the files are in place",
+        "step stopping the runner",
+        "launchctl print gui/1/dev.diwork.runner",
+        "step starting the runner",
+        "launchctl bootstrap gui/1 dev.diwork.runner.plist",
+        "done the runner new-box is online with 6 slots",
+        "tell the settings of this machine are new, have a look at ~/config/runner.toml",
+        "tell the logs are in ~/state",
+        path_hint,
+        "finish the runner of diwork X is installed",
+    ];
+    assert_eq!(trace(&launchd), expected);
+
+    // An update by another program, which both of them use.
+    another_program(&launchd);
+    launchd.install_runner(None, false).unwrap();
+    let expected = [
+        "begin diwork runner install",
+        "step checking this machine",
+        "launchctl print gui/1",
+        "launchctl print-disabled gui/1",
+        "launchctl print gui/1/dev.diwork.runner",
+        "step looking for coordinators",
+        "done the coordinator on this machine answers",
+        "launchctl print-disabled gui/1",
+        "done the files are in place",
+        "step stopping the runner",
+        "launchctl print gui/1/dev.diwork.runner",
+        "launchctl bootout gui/1/dev.diwork.runner",
+        "launchctl print gui/1/dev.diwork.runner",
+        "step stopping the coordinator",
+        "launchctl print gui/1/dev.diwork.coordinator",
+        "launchctl bootout gui/1/dev.diwork.coordinator",
+        "launchctl print gui/1/dev.diwork.coordinator",
+        "step starting the coordinator",
+        "launchctl bootstrap gui/1 dev.diwork.coordinator.plist",
+        "done the coordinator is running",
+        "step starting the runner",
+        "launchctl bootstrap gui/1 dev.diwork.runner.plist",
+        "done the runner new-box is online with 6 slots",
+        "tell the coordinator was restarted too, because its program was replaced",
+        "tell the settings of this machine are as they were in ~/config/runner.toml",
+        "tell the logs are in ~/state",
+        path_hint,
+        "finish the runner of diwork X is installed",
+    ];
+    assert_eq!(trace(&launchd), expected);
+}
+
+/// The next installation is started from a program with other content, which works as
+/// well.
+fn another_program(launchd: &Launchd) {
+    let dir = launchd.place.path("target");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("CACHEDIR.TAG"), "# created by cargo\n").unwrap();
+    let exe = dir.join("diwork");
+    let mut program = std::fs::read(binary()).unwrap();
+    // Behind the end, where nobody looks.
+    program.push(0);
+    std::fs::write(&exe, program).unwrap();
+    std::fs::set_permissions(&exe, PermissionsExt::from_mode(0o755)).unwrap();
+    launchd.exe.replace(exe);
 }
 
 #[test]
 fn install_never_overwrites_an_existing_runner_toml() {
     let place = Place::new();
     let config = place.path("config/runner.toml");
-    let before = std::fs::read(&config).unwrap();
-    let modified = || std::fs::metadata(&config).unwrap().modified().unwrap();
-    let time = modified();
+    let mut text = std::fs::read_to_string(&config).unwrap();
+    text.insert_str(0, "# mine\ncoordinator = 'unix' # here\n");
+    std::fs::write(&config, &text).unwrap();
+    let state = || {
+        let file = std::fs::metadata(&config).unwrap();
+        (file.ino(), file.modified().unwrap())
+    };
+    let before = state();
     let launchd = Launchd::new(&place);
-    launchd.install().unwrap();
-    launchd.install().unwrap();
-    assert_eq!(std::fs::read(&config).unwrap(), before);
-    assert_eq!(modified(), time);
+    launchd.install(Coordinator).unwrap();
+    launchd.install(Runner).unwrap();
+    // The stored choice is enough, with a terminal and without.
+    launchd.install_runner(None, false).unwrap();
+    launchd.answer.set(Some(None));
+    launchd.install_runner(None, false).unwrap();
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
+    assert_eq!(state(), before);
     // Looking for Xcode takes a while.
     assert_eq!(launchd.defaults.get(), 0);
 }
 
 #[test]
-fn an_update_replaces_the_binary_and_waits_for_the_old_services_to_go() {
+fn only_the_coordinator_is_set_in_an_existing_runner_toml() {
     let place = Place::new();
+    let config = place.path("config/runner.toml");
+    // It may belong to a repository of settings.
+    let real = place.path("dotfile");
+    let before = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&real, format!("# mine\n{before}")).unwrap();
+    std::fs::set_permissions(&real, PermissionsExt::from_mode(0o640)).unwrap();
+    std::fs::remove_file(&config).unwrap();
+    symlink(&real, &config).unwrap();
+    let launchd = Launchd::installed(&place);
+    let name = "name = \"box\"\n";
+    let after = before.replacen(name, &format!("{name}coordinator = \"unix\"\n"), 1);
+    assert_eq!(
+        std::fs::read_to_string(&real).unwrap(),
+        format!("# mine\n{after}")
+    );
+    assert!(config.is_symlink());
+    assert_eq!(mode(&real), 0o640);
+    assert!(launchd.told().contains("the coordinator was set in"));
+}
+
+#[test]
+fn a_runner_needs_a_coordinator_that_answers() {
+    let place = Place::new();
+    std::fs::remove_file(place.path("config/runner.toml")).unwrap();
     let launchd = Launchd::new(&place);
-    launchd.install().unwrap();
-    let binary = place.path("home/.local/bin/diwork");
-    let old = File::open(&binary).unwrap();
-    launchd.install().unwrap();
-    let expected = [
-        "bootout dev.diwork.runner",
-        "bootout dev.diwork.coordinator",
-        START[0],
-        START[1],
-    ];
-    assert_eq!(launchd.changes(), expected);
+    let refused = |given: Option<&str>, what: &str| {
+        let error = launchd.install_runner(given, false).unwrap_err();
+        assert!(error.contains(what), "{error}");
+        assert_eq!(launchd.changes(), NOTHING);
+        assert_eq!(files(place.path("home")), NOTHING);
+        assert_eq!(files(place.path("config")), NOTHING);
+    };
+    let how = "To have one here: diwork coordinator install";
+    refused(Some("local"), how);
+    refused(Some("unix"), how);
+    refused(None, "--coordinator local");
+    refused(Some("box:7117"), "other machines are not supported yet");
+    launchd.answer.set(Some(Some(0)));
+    refused(None, how);
+    // Nobody listens on a socket that a killed one has left.
+    drop(std::os::unix::net::UnixListener::bind(place.path("state/diwork.sock")).unwrap());
+    refused(None, how);
+    std::fs::remove_file(place.path("state/diwork.sock")).unwrap();
+
+    place.start_with("coordinator", &[("DIWORK_TEST_VERSION", "0.0.9")]);
+    refused(Some("local"), "started by hand and is 0.0.9");
+    place.end("coordinator", SIGTERM);
+    // One of the same version is good enough.
+    place.start("coordinator");
+    launchd.install_runner(None, false).unwrap();
+    assert_eq!(files(place.path("home")), INSTALLED[1..]);
+    assert!(launchd.told().contains("choose Which coordinator"));
+}
+
+#[test]
+fn cancelling_before_the_first_change_leaves_everything_as_it_was() {
+    let place = Place::new();
+    std::fs::remove_file(place.path("config/runner.toml")).unwrap();
+    place.start("coordinator");
+    let state = files(place.path("state"));
+    let launchd = Launchd::new(&place);
+    let cancelled = |launchd: &Launchd| {
+        let done = launchd.act(async |mac| mac.install_runner(None, false).await);
+        let error = done.unwrap_err();
+        assert_eq!(error.downcast_ref::<Cancelled>().unwrap().0, 128 + SIGINT);
+        assert_eq!(launchd.changes(), NOTHING);
+        assert_eq!(files(place.path("home")), NOTHING);
+        assert!(!place.path("home/Library").exists());
+        assert_eq!(files(place.path("config")), NOTHING);
+        let mut now = files(place.path("state"));
+        now.retain(|file| file != "install.lock");
+        assert_eq!(now, state);
+    };
+    // Esc.
+    launchd.answer.set(Some(None));
+    cancelled(&launchd);
+    launchd.answer.set(Some(Some(0)));
+    launchd.interrupt.get().tell(SIGINT);
+    cancelled(&launchd);
+
+    // Too late.
+    let interrupt = uninterrupted();
+    launchd.interrupt.set(interrupt);
+    let too_late = Box::new(|| interrupt.tell(SIGINT));
+    launchd
+        .hook
+        .replace(Some(("stopping the runner", too_late)));
+    launchd.install_runner(None, false).unwrap();
+    assert!(launchd.hook.borrow().is_none());
+}
+
+/// Waits until nothing runs any more.
+fn is_over(place: &Place) {
+    eventually("the end of the runs", || {
+        let is_active = |run: &Value| run["state"] == "running" || run["state"] == "queued";
+        (!place.runs().iter().any(is_active)).then_some(())
+    });
+}
+
+#[test]
+fn a_run_that_waits_does_not_start_during_an_installation() {
+    let place = Place::new();
+    let launchd = Launchd::installed(&place);
+    let queue = || {
+        let ended = place.client(["--detach", "work", "touch ran"]).end();
+        assert_eq!(ended.code, Some(0), "{ended:?}");
+        std::thread::sleep(super::harness::MOMENT);
+        assert_eq!(place.runs().last().unwrap()["state"], "queued");
+        assert!(!place.work("ran").exists());
+    };
+    let while_stopping = |act: &dyn Fn() -> Result<(), String>| {
+        launchd
+            .hook
+            .replace(Some(("stopping the runner", Box::new(queue))));
+        let done = act();
+        assert!(launchd.hook.borrow().is_none());
+        done
+    };
+    while_stopping(&|| launchd.install(Runner)).unwrap();
+    eventually("the run", || place.work("ran").exists().then_some(()));
+    assert!(!launchd.is_draining());
+    std::fs::remove_file(place.work("ran")).unwrap();
+    is_over(&place);
+
+    // The user does not want anything to start there, before and after.
+    launchd.drain(true);
+    launchd.install(Runner).unwrap();
+    assert!(launchd.is_draining());
+    launchd.drain(false);
+
+    // Neither does a failure leave it like that.
+    launchd.keeps.set(true);
+    let error = while_stopping(&|| launchd.install(Runner)).unwrap_err();
+    assert!(error.contains("no luck"), "{error}");
+    assert!(!launchd.is_draining());
+    eventually("the run", || place.work("ran").exists().then_some(()));
+    launchd.keeps.set(false);
+    is_over(&place);
+
+    launchd.uninstall(Runner).unwrap();
+    assert!(!launchd.is_draining());
+}
+
+#[test]
+fn what_a_killed_installation_has_drained_is_resumed_by_the_next() {
+    let place = Place::new();
+    let launchd = Launchd::installed(&place);
+    let record = place.path("state/install.json");
+    let mut value: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    assert_eq!(value["drained"], json!([]));
+    value["drained"] = json!(["box"]);
+    value["behind"] = json!([Coordinator.label()]);
+    std::fs::write(&record, value.to_string()).unwrap();
+    launchd.drain(true);
+    launchd.install(Runner).unwrap();
+    assert!(!launchd.is_draining());
+    // It had replaced the program, but not restarted the other service yet.
+    assert_eq!(launchd.changes(), RESTART);
+    launchd.install(Runner).unwrap();
+    assert_eq!(launchd.changes(), [OUT_RUNNER, UP_RUNNER]);
+}
+
+#[test]
+fn an_update_replaces_the_copy_and_restarts_the_other_service_too() {
+    let place = Place::new();
+    let launchd = Launchd::installed(&place);
+    let old = File::open(launchd.copy()).unwrap();
+    // With the same program there is no reason for it.
+    let runner = launchd.pid(Runner);
+    launchd.install(Coordinator).unwrap();
+    assert_eq!(launchd.changes(), [OUT_COORDINATOR, UP_COORDINATOR]);
+    assert_eq!(launchd.pid(Runner), runner);
+
+    another_program(&launchd);
+    launchd.install(Coordinator).unwrap();
+    assert_eq!(launchd.changes(), RESTART);
+    let told = launchd.told();
+    assert!(told.contains("the runner was restarted too"), "{told}");
     // Writing into the file of a running program would kill it.
-    let inode = std::fs::metadata(&binary).unwrap().ino();
+    let inode = std::fs::metadata(launchd.copy()).unwrap().ino();
     assert_ne!(old.metadata().unwrap().ino(), inode);
     assert_eq!(files(place.path("home")), INSTALLED);
 }
 
 #[test]
+fn another_service_is_restarted_when_it_is_older_and_refused_when_it_is_newer() {
+    let place = Place::new();
+    let launchd = Launchd::installed(&place);
+    for (service, other, name) in [
+        (Coordinator, Runner, "the runner"),
+        (Runner, Coordinator, "the coordinator"),
+    ] {
+        launchd.relaunch(other, "99.0.0");
+        let error = launchd.install(service).unwrap_err();
+        for part in [name, "99.0.0", "uninstall"] {
+            assert!(error.contains(part), "{error}");
+        }
+        assert_eq!(launchd.changes(), NOTHING);
+
+        launchd.relaunch(other, "0.0.9");
+        launchd.install(service).unwrap();
+        assert_eq!(launchd.changes(), RESTART);
+        let told = launchd.told();
+        let why = format!("{name} was restarted too, because it was diwork 0.0.9");
+        assert!(told.contains(&why), "{told}");
+        assert_eq!(place.client(["status"]).end().err(), "");
+    }
+}
+
+#[test]
 fn active_runs_are_named_and_only_ended_by_force() {
     let place = Place::new();
-    let launchd = Launchd::new(&place);
-    launchd.install().unwrap();
+    let launchd = Launchd::installed(&place);
     let mut client = place.run(WAIT_FOR_GO);
     let run = place.until_state("running")["run"].clone();
     let run = run.as_str().unwrap();
-    let list = place.path("home/Library/LaunchAgents/dev.diwork.runner.plist");
+    let list = launchd.list(Runner);
     std::fs::write(&list, "as it was").unwrap();
 
-    for refused in [launchd.install(), launchd.uninstall()] {
-        let refused = refused.unwrap_err();
+    let refusals: [&dyn Fn() -> Result<(), String>; 3] = [
+        &|| launchd.install(Runner),
+        &|| launchd.uninstall(Runner),
+        &|| launchd.uninstall(Coordinator),
+    ];
+    for refused in refusals {
+        let refused = refused().unwrap_err();
         assert!(
             refused.contains(run) && refused.contains("--force"),
             "{refused}"
         );
-        assert_eq!(launchd.changes(), Vec::<String>::new());
+        assert_eq!(launchd.changes(), NOTHING);
+        assert!(!launchd.is_draining());
     }
     assert!(client.is_running());
     assert_eq!(std::fs::read(&list).unwrap(), b"as it was");
     assert_eq!(files(place.path("home")), INSTALLED);
 
-    launchd.act(true, true).unwrap();
-    assert!(launchd.told.borrow().contains(run));
+    launchd.install_with(Runner, true).unwrap();
+    assert!(launchd.told().contains(run));
     client.end().failed_with("the runner was stopped");
+}
+
+#[test]
+fn a_new_coordinator_leaves_runs_alone() {
+    let place = Place::new();
+    let launchd = Launchd::installed(&place);
+    let mut client = place.run(&format!("{WAIT_FOR_GO}; exit 7"));
+    let run = place.until_state("running")["run"].clone();
+    let run = run.as_str().unwrap();
+    launchd.install(Coordinator).unwrap();
+    let told = launchd.told();
+    assert!(told.contains("connects again") && told.contains(run));
+    assert!(client.is_running());
+
+    // The runner would need a restart as well, but that has to wait.
+    another_program(&launchd);
+    launchd.install(Coordinator).unwrap();
+    assert_eq!(launchd.changes(), [OUT_COORDINATOR, UP_COORDINATOR]);
+    let told = launchd.told();
+    let later = told.lines().find(|line| line.contains("not updated yet"));
+    let later = later.expect(&told);
+    assert!(later.contains(run) && later.contains("diwork runner install"));
+    assert!(client.is_running() && !launchd.is_draining());
+    place.go();
+    assert_eq!(client.end().code, Some(7));
+
+    // It is not forgotten.
+    launchd.install(Coordinator).unwrap();
+    assert_eq!(launchd.changes(), RESTART);
+    launchd.install(Coordinator).unwrap();
+    assert_eq!(launchd.changes(), [OUT_COORDINATOR, UP_COORDINATOR]);
 }
 
 #[test]
 fn nothing_is_changed_when_something_is_wrong_from_the_start() {
     let place = Place::new();
     let launchd = Launchd::new(&place);
-    let refused = |what: &str| {
-        let error = launchd.install().unwrap_err();
+    let refused = |service: Service, what: &str| {
+        let error = launchd.install(service).unwrap_err();
         assert!(error.contains(what), "{error}");
-        assert_eq!(launchd.changes(), Vec::<String>::new());
-        assert_eq!(files(place.path("home")), Vec::<String>::new());
+        assert_eq!(launchd.changes(), NOTHING);
+        assert_eq!(files(place.path("home")), NOTHING);
     };
     launchd.session.set(false);
-    refused("login session");
+    refused(Coordinator, "login session");
+    refused(Runner, "login session");
     launchd.session.set(true);
 
+    launchd.disabled.set(Some(Coordinator));
+    refused(Coordinator, "launchctl enable gui/1/dev.diwork.coordinator");
+    launchd.disabled.set(None);
+
+    std::fs::create_dir_all(launchd.agents()).unwrap();
+    std::fs::set_permissions(launchd.agents(), PermissionsExt::from_mode(0o500)).unwrap();
+    refused(Coordinator, "LaunchAgents");
+    std::fs::set_permissions(launchd.agents(), PermissionsExt::from_mode(0o700)).unwrap();
+
+    place.start("coordinator");
+    refused(Coordinator, "not started by launchd");
+
+    launchd.disabled.set(Some(Runner));
+    refused(Runner, "launchctl enable gui/1/dev.diwork.runner");
+    launchd.disabled.set(None);
     let config = place.path("config/runner.toml");
     let good = std::fs::read(&config).unwrap();
-    std::fs::write(&config, "name = \"box\"\nslotz = 8\n").unwrap();
-    refused("slotz");
-    assert_eq!(
-        std::fs::read(&config).unwrap(),
-        b"name = \"box\"\nslotz = 8\n"
-    );
-    std::fs::write(
-        &config,
-        "name = \"box\"\nslots = 8\ncoordinator = \"x:1\"\n",
-    )
-    .unwrap();
-    refused("not supported yet");
+    let wrong = "name = \"box\"\nslotz = 8\n";
+    std::fs::write(&config, wrong).unwrap();
+    refused(Runner, "slotz");
+    assert_eq!(std::fs::read(&config).unwrap(), wrong.as_bytes());
     // A link to a file that is not there is somebody's configuration as well.
     std::fs::remove_file(&config).unwrap();
-    std::os::unix::fs::symlink("elsewhere", &config).unwrap();
-    refused("runner.toml");
+    symlink("elsewhere", &config).unwrap();
+    refused(Runner, "runner.toml");
     std::fs::remove_file(&config).unwrap();
     std::fs::write(&config, good).unwrap();
 
-    launchd.disabled.set(Some(RUNNER));
-    refused("launchctl enable gui/1/dev.diwork.runner");
-    launchd.disabled.set(None);
+    place.start("runner");
+    refused(Runner, "not started by launchd");
+}
 
-    let agents = place.path("home/Library/LaunchAgents");
-    std::fs::create_dir_all(&agents).unwrap();
-    std::fs::set_permissions(&agents, PermissionsExt::from_mode(0o500)).unwrap();
-    refused("LaunchAgents");
-    std::fs::set_permissions(&agents, PermissionsExt::from_mode(0o700)).unwrap();
+#[test]
+fn directories_made_for_an_installation_that_was_refused_are_removed() {
+    let place = Place::new();
+    let launchd = Launchd::new(&place);
+    std::fs::remove_dir(place.path("state")).unwrap();
+    // The last directory cannot be made in it.
+    let local = place.path("home/.local");
+    std::fs::create_dir(&local).unwrap();
+    std::fs::set_permissions(&local, PermissionsExt::from_mode(0o500)).unwrap();
+    let error = launchd.install(Coordinator).unwrap_err();
+    std::fs::set_permissions(&local, PermissionsExt::from_mode(0o700)).unwrap();
+    assert!(error.contains("cannot create"), "{error}");
+    assert_eq!(launchd.changes(), NOTHING);
+    assert!(!place.path("home/Library").exists());
+    assert!(!place.path("state").exists());
+}
 
-    place.start("coordinator");
-    refused("not started by launchd");
+#[test]
+fn another_coordinator_in_runner_toml_is_replaced_only_when_asked() {
+    let place = Place::new();
+    let launchd = Launchd::new(&place);
+    launchd.install(Coordinator).unwrap();
+    let config = place.path("config/runner.toml");
+    let text = "name = \"box\"\nslots = 8\ncoordinator = \"x:1\" # mine\n";
+    std::fs::write(&config, text).unwrap();
+    let error = launchd.install_runner(None, false).unwrap_err();
+    assert!(error.contains("x:1") && error.contains("--coordinator local"));
+    assert_eq!(launchd.changes(), NOTHING);
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
+    launchd.install(Runner).unwrap();
+    let now = std::fs::read_to_string(&config).unwrap();
+    assert_eq!(now, text.replace("x:1", "unix"));
 }
 
 #[test]
 fn a_program_of_somebody_else_is_neither_replaced_nor_removed() {
     let place = Place::new();
     let launchd = Launchd::new(&place);
-    let binary = place.path("home/.local/bin/diwork");
-    std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
-    let untouched = |launchd: &Launchd, installed: bool| {
-        let error = launchd.install().unwrap_err();
-        assert!(error.contains(binary.to_str().unwrap()), "{error}");
-        assert_eq!(launchd.changes(), Vec::<String>::new());
-        launchd.uninstall().unwrap();
-        let told = launchd.told.borrow().clone();
+    let copy = launchd.copy();
+    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    let untouched = |installed: bool| {
+        let error = launchd.install(Coordinator).unwrap_err();
+        assert!(error.contains(copy.to_str().unwrap()), "{error}");
+        assert_eq!(launchd.changes(), NOTHING);
+        launchd.uninstall(Coordinator).unwrap();
+        let told = launchd.told();
         assert!(
-            told.contains(&format!("{} stays", binary.display())),
+            told.contains(&format!("{} stays", copy.display())),
             "{told}"
         );
         assert_eq!(launchd.changes().is_empty(), !installed);
-        assert_eq!(std::fs::read(&binary).unwrap(), b"another program");
+        assert_eq!(std::fs::read(&copy).unwrap(), b"another program");
     };
-    std::fs::write(&binary, "another program").unwrap();
-    untouched(&launchd, false);
+    std::fs::write(&copy, "another program").unwrap();
+    untouched(false);
 
-    // We never make a link, so it is not ours even beside our services.
-    std::fs::remove_file(&binary).unwrap();
-    launchd.install().unwrap();
-    std::fs::remove_file(&binary).unwrap();
-    std::fs::write(place.path("other"), "another program").unwrap();
-    std::os::unix::fs::symlink(place.path("other"), &binary).unwrap();
-    untouched(&launchd, true);
-    assert!(binary.is_symlink());
+    // Neither a link nor another file is ours, even beside our services.
+    for is_link in [true, false] {
+        std::fs::remove_file(&copy).unwrap();
+        launchd.install(Coordinator).unwrap();
+        std::fs::remove_file(&copy).unwrap();
+        std::fs::write(place.path("other"), "another program").unwrap();
+        match is_link {
+            true => symlink(place.path("other"), &copy).unwrap(),
+            false => std::fs::rename(place.path("other"), &copy).unwrap(),
+        }
+        untouched(true);
+        assert_eq!(copy.is_symlink(), is_link);
+    }
+}
+
+#[test]
+fn an_installed_program_is_used_where_it_is() {
+    let place = Place::new();
+    let launchd = Launchd::new(&place);
+    let cargo = place.path("home/.cargo/bin/diwork");
+    std::fs::create_dir_all(cargo.parent().unwrap()).unwrap();
+    std::fs::copy(binary(), &cargo).unwrap();
+    // It has nothing to do with this one.
+    std::fs::create_dir_all(launchd.copy().parent().unwrap()).unwrap();
+    std::fs::write(launchd.copy(), "another program").unwrap();
+    launchd.exe.replace(cargo.clone());
+    launchd.install(Coordinator).unwrap();
+    launchd.install(Runner).unwrap();
+    for service in [Coordinator, Runner] {
+        assert_eq!(launchd.program(service), cargo);
+    }
+    assert!(!launchd.told().contains("PATH"));
+    launchd.uninstall(Runner).unwrap();
+    launchd.uninstall(Coordinator).unwrap();
+    let told = launchd.told();
+    assert!(told.contains(&format!("the program {} stays", cargo.display())));
+    assert!(cargo.exists());
+    assert_eq!(std::fs::read(launchd.copy()).unwrap(), b"another program");
+}
+
+#[test]
+fn a_program_of_homebrew_is_used_through_its_link() {
+    let place = Place::new();
+    let launchd = Launchd::new(&place);
+    let prefix = place.path("").canonicalize().unwrap().join("brew");
+    let link = prefix.join("bin/diwork");
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    let pour = |version: &str| {
+        let real = prefix.join(format!("Cellar/diwork/{version}/bin/diwork"));
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        std::fs::copy(binary(), &real).unwrap();
+        let _ = std::fs::remove_file(&link);
+        symlink(&real, &link).unwrap();
+        real
+    };
+    for exe in [pour("0.1.0"), pour("0.2.0"), link.clone()] {
+        // The program of an older version, which a clean-up has not removed yet.
+        let is_old = exe.canonicalize().unwrap() != link.canonicalize().unwrap();
+        launchd.exe.replace(exe);
+        let done = launchd.install(Coordinator);
+        assert_eq!(done.is_err(), is_old, "{done:?}");
+        if !is_old {
+            assert_eq!(launchd.program(Coordinator), link);
+        }
+    }
+    assert!(!launchd.copy().exists());
+}
+
+#[test]
+fn the_copy_goes_only_with_the_last_service() {
+    for order in [[Runner, Coordinator], [Coordinator, Runner]] {
+        let place = Place::new();
+        let launchd = Launchd::installed(&place);
+        launchd.uninstall(order[0]).unwrap();
+        let bootout = |s: Service| format!("bootout {}", s.label());
+        assert_eq!(launchd.changes(), [bootout(order[0])]);
+        let left = [format!("{}.plist", order[1].label()), "diwork".into()];
+        assert_eq!(files(place.path("home")), left);
+        assert!(launchd.told().contains("is still installed"));
+        launchd.uninstall(order[1]).unwrap();
+        assert_eq!(launchd.changes(), [bootout(order[1])]);
+        assert_eq!(files(place.path("home")), NOTHING);
+        assert!(place.path("config/runner.toml").exists());
+        assert!(place.path("state/diwork.db").exists());
+        let told = launchd.told();
+        for dir in ["config", "state"] {
+            assert!(told.contains(place.path(dir).to_str().unwrap()), "{told}");
+        }
+        launchd.uninstall(order[1]).unwrap();
+        assert_eq!(launchd.changes(), NOTHING);
+        assert!(launchd.told().contains("was not installed"));
+    }
 }
 
 #[test]
 fn an_uninstall_that_failed_half_way_can_be_repeated() {
     let place = Place::new();
     let launchd = Launchd::new(&place);
-    launchd.install().unwrap();
+    launchd.install(Coordinator).unwrap();
     let bin = place.path("home/.local/bin");
     std::fs::set_permissions(&bin, PermissionsExt::from_mode(0o500)).unwrap();
-    assert!(launchd.uninstall().is_err());
-    assert_eq!(files(place.path("home")), INSTALLED);
+    assert!(launchd.uninstall(Coordinator).is_err());
+    assert_eq!(files(place.path("home")), [INSTALLED[0], INSTALLED[2]]);
     std::fs::set_permissions(&bin, PermissionsExt::from_mode(0o700)).unwrap();
-    launchd.uninstall().unwrap();
-    assert_eq!(files(place.path("home")), Vec::<String>::new());
+    launchd.uninstall(Coordinator).unwrap();
+    assert_eq!(files(place.path("home")), NOTHING);
+
+    // Somebody has removed the list, but the service still runs.
+    launchd.install(Coordinator).unwrap();
+    std::fs::remove_file(launchd.list(Coordinator)).unwrap();
+    launchd.keeps.set(true);
+    assert!(launchd.uninstall(Coordinator).is_err());
+    assert_eq!(files(place.path("home")), [INSTALLED[2]]);
+    launchd.keeps.set(false);
+    launchd.uninstall(Coordinator).unwrap();
+    assert_eq!(launchd.changes(), [OUT_COORDINATOR]);
+    assert_eq!(files(place.path("home")), NOTHING);
 }
 
 #[test]
 fn it_is_said_when_only_some_files_were_replaced() {
     let place = Place::new();
-    std::fs::remove_file(place.path("config/runner.toml")).unwrap();
-    let launchd = Launchd::new(&place);
-    launchd.blocks_runner_list.set(true);
-    let error = launchd.install().unwrap_err();
+    let list = place.path("home/Library/LaunchAgents/dev.diwork.runner.plist");
+    let launchd = Launchd::installed(&place);
+    let client = place.run(WAIT_FOR_GO);
+    place.until_state("running");
+    // It comes in the way when everything else is written, but not in place yet.
+    let block = || {
+        std::fs::remove_file(&list).unwrap();
+        std::fs::create_dir(&list).unwrap();
+    };
+    launchd.hook.replace(Some(("ending ", Box::new(block))));
+    let error = launchd.install_with(Runner, true).unwrap_err();
     assert!(
         error.contains("some files may already be replaced"),
         "{error}"
     );
     assert!(error.contains("dev.diwork.runner.plist"), "{error}");
-    assert_eq!(launchd.changes(), Vec::<String>::new());
-    let list = place.path("home/Library/LaunchAgents/dev.diwork.runner.plist");
-    std::fs::remove_dir(list).unwrap();
-    launchd.install().unwrap();
+    assert_eq!(launchd.changes(), NOTHING);
+    assert!(!launchd.is_draining());
+    std::fs::remove_dir(&list).unwrap();
+    place.go();
+    assert_eq!(client.end().code, Some(0));
+    launchd.install(Runner).unwrap();
     assert_eq!(files(place.path("home")), INSTALLED);
 }
 
 #[test]
 fn what_a_killed_installation_left_is_removed() {
     let place = Place::new();
-    let launchd = Launchd::new(&place);
-    launchd.install().unwrap();
+    let launchd = Launchd::installed(&place);
     let mut ended = Command::new("true").spawn().unwrap();
     ended.wait().unwrap();
-    let left = place.path(&format!("home/.local/bin/.diwork.{}.new", ended.id()));
-    std::fs::write(&left, "").unwrap();
-    launchd.install().unwrap();
-    assert!(!left.exists());
-    std::fs::write(&left, "").unwrap();
-    launchd.uninstall().unwrap();
-    assert!(!left.exists());
+    let left = |place: &Place| {
+        [
+            "home/.local/bin/.diwork",
+            "home/Library/LaunchAgents/.dev.diwork.runner.plist",
+            "config/.runner.toml",
+            "state/.install.json",
+        ]
+        .map(|name| place.path(&format!("{name}.{}.new", ended.id())))
+    };
+    let left = left(&place);
+    let leave = || {
+        left.iter()
+            .for_each(|file| std::fs::write(file, "").unwrap())
+    };
+    let is_clean = || !left.iter().any(|file| file.exists());
+    leave();
+    another_program(&launchd);
+    launchd.install(Runner).unwrap();
+    assert!(is_clean());
+    launchd.uninstall(Coordinator).unwrap();
+    leave();
+    launchd.uninstall(Runner).unwrap();
+    assert!(is_clean());
 }
 
 #[test]
@@ -480,53 +1186,193 @@ fn bootstrap_is_tried_again_for_a_while() {
     let place = Place::new();
     let launchd = Launchd::new(&place);
     launchd.refuses.set(3);
-    launchd.install().unwrap();
-    assert_eq!(launchd.uninstall(), Ok(()));
+    launchd.install(Coordinator).unwrap();
+    assert_eq!(launchd.uninstall(Coordinator), Ok(()));
     launchd.refuses.set(u32::MAX);
-    let error = launchd.install().unwrap_err();
+    let error = launchd.install(Coordinator).unwrap_err();
     assert!(error.contains("Input/output error"), "{error}");
-    assert!(error.contains("diwork runner uninstall"), "{error}");
+    assert!(error.contains("diwork coordinator uninstall"), "{error}");
 }
 
 #[test]
 fn a_service_that_does_not_work_is_reported_with_its_log() {
     let place = Place::new();
     let launchd = Launchd::new(&place);
+    launchd.install(Coordinator).unwrap();
     std::fs::write(place.path("state/runner.log"), "diwork: long ago\n").unwrap();
     launchd.instead.set(Some("exit 1"));
-    let error = launchd.install().unwrap_err();
+    let error = launchd.install(Runner).unwrap_err();
     assert!(error.contains("box has not connected"), "{error}");
     assert!(!error.contains("long ago"), "{error}");
     launchd
         .instead
         .set(Some("echo 'diwork: no luck' >&2; exit 1"));
-    let error = launchd.install().unwrap_err();
+    let error = launchd.install(Runner).unwrap_err();
     let log = place.path("state/runner.log");
     for part in ["diwork: no luck", log.to_str().unwrap()] {
         assert!(error.contains(part), "{error}");
     }
 }
 
+/// Has the choice, and the rest of an installation, on the terminal of this process.
+/// Only for `on_a_terminal`, which starts it in a process of its own.
 #[test]
-fn uninstall_leaves_configuration_and_state() {
+#[ignore]
+fn helper_with_a_terminal() {
     let place = Place::new();
+    std::fs::remove_file(place.path("config/runner.toml")).unwrap();
     let launchd = Launchd::new(&place);
-    launchd.install().unwrap();
-    launchd.uninstall().unwrap();
-    let expected = [
-        "bootout dev.diwork.runner",
-        "bootout dev.diwork.coordinator",
-    ];
-    assert_eq!(launchd.changes(), expected);
-    assert_eq!(files(place.path("home")), Vec::<String>::new());
-    assert!(place.path("config/runner.toml").exists());
-    assert!(place.path("state/diwork.db").exists());
-    let told = launchd.told.borrow().clone();
-    for dir in ["config", "state"] {
-        assert!(told.contains(place.path(dir).to_str().unwrap()), "{told}");
+    launchd.install(Coordinator).unwrap();
+    let interrupt = listen();
+    let ui = Terminal::new(interrupt);
+    let done = launchd.act_with(&ui, interrupt, async |mac| {
+        mac.install_runner(None, false).await
+    });
+    let code = match &done {
+        Ok(()) => 0,
+        Err(e) => {
+            ui.fail(&format!("{e:#}"));
+            e.downcast_ref::<Cancelled>().map_or(125, |c| c.0)
+        }
+    };
+    let is_there = launchd.list(Runner).exists();
+    drop(launchd);
+    drop(place);
+    std::process::exit(if is_there == (code == 0) { code } else { 99 });
+}
+
+/// What was on the terminal and the exit code, after these keys or this signal.
+fn on_a_terminal(keys: &[u8], signal: Option<i32>, env: &[(&str, &str)]) -> (String, Option<i32>) {
+    let (mut ours, mut theirs) = (0, 0);
+    let mut size = libc::winsize {
+        ws_row: 40,
+        ws_col: 100,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let null = std::ptr::null_mut();
+    let opened = unsafe { libc::openpty(&mut ours, &mut theirs, null, null.cast(), &mut size) };
+    assert_eq!(opened, 0);
+    let (ours, theirs) = unsafe { (OwnedFd::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs)) };
+    // The other side is gone together with the session.
+    let asked = ours.try_clone().unwrap();
+    let mode = || unsafe {
+        let mut mode: libc::termios = std::mem::zeroed();
+        assert_eq!(libc::tcgetattr(asked.as_raw_fd(), &mut mode), 0);
+        (mode.c_iflag, mode.c_oflag, mode.c_lflag)
+    };
+    let before = mode();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", "service::helper_with_a_terminal"])
+        .args(["--ignored", "--nocapture"])
+        .env_remove("NO_COLOR")
+        .env_remove("CLICOLOR")
+        .env("TERM", "xterm-256color")
+        .envs(env.iter().copied())
+        .stdin(theirs.try_clone().unwrap())
+        .stdout(Stdio::null())
+        .stderr(theirs.try_clone().unwrap());
+    let session = || unsafe {
+        for signal in [SIGINT, SIGTERM] {
+            libc::signal(signal, libc::SIG_DFL);
+        }
+        libc::setsid();
+        // Makes it the terminal that Ctrl+C belongs to.
+        match libc::ioctl(0, libc::TIOCSCTTY as _, 0) {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    };
+    unsafe { command.pre_exec(session) };
+    let mut child = command.spawn().unwrap();
+    let mut ours = File::from(ours);
+    let mut reader = ours.try_clone().unwrap();
+    let (sender, pieces) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut piece = [0; 4096];
+        while let Ok(n @ 1..) = reader.read(&mut piece) {
+            if sender.send(piece[..n].to_vec()).is_err() {
+                return;
+            }
+        }
+    });
+    let mut screen = Vec::new();
+    eventually("the choice", || {
+        screen.extend(pieces.try_iter().flatten());
+        let text = String::from_utf8_lossy(&screen);
+        let raw = mode().2 & libc::ICANON == 0;
+        (raw && text.contains("this machine")).then_some(())
+    });
+    ours.write_all(keys).unwrap();
+    if let Some(signal) = signal {
+        send_signal(&child, signal);
     }
-    launchd.uninstall().unwrap();
-    assert_eq!(launchd.changes(), Vec::<String>::new());
+    let code = eventually("its end", || {
+        screen.extend(pieces.try_iter().flatten());
+        child.try_wait().unwrap()
+    })
+    .code();
+    std::thread::sleep(Duration::from_millis(100));
+    screen.extend(pieces.try_iter().flatten());
+    assert_eq!(mode(), before, "the terminal is not as it was");
+    (String::from_utf8_lossy(&screen).into_owned(), code)
+}
+
+#[test]
+fn on_a_terminal_enter_is_enough_and_everything_else_cancels() {
+    let (screen, code) = on_a_terminal(b"\r", None, &[]);
+    assert_eq!(code, Some(0), "{screen}");
+    for part in [
+        "Which coordinator does this runner belong to?",
+        "new-box, this machine",
+        "is online with 6 slots",
+        "is installed",
+        // Colours, although stdout is not a terminal.
+        "\u{1b}[3",
+    ] {
+        assert!(screen.contains(part), "{part}: {screen}");
+    }
+    assert!(screen.rfind("\u{1b}[?25h") > screen.rfind("\u{1b}[?25l"));
+
+    for (keys, signal, expected) in [
+        (&b"\x1b"[..], None, 130),
+        (b"\x03", None, 130),
+        (b"", Some(SIGINT), 130),
+        (b"", Some(SIGTERM), 143),
+    ] {
+        let (screen, code) = on_a_terminal(keys, signal, &[]);
+        assert_eq!(code, Some(expected), "{screen}");
+        assert!(
+            screen.contains("cancelled, nothing was changed"),
+            "{screen}"
+        );
+        assert!(!screen.contains("Operation"), "{screen}");
+        assert!(screen.rfind("\u{1b}[?25h") > screen.rfind("\u{1b}[?25l"));
+    }
+
+    let (screen, code) = on_a_terminal(b"\r", None, &[("NO_COLOR", "1")]);
+    assert_eq!(code, Some(0), "{screen}");
+    let coloured = screen.split("\u{1b}[").skip(1).any(|rest| {
+        rest.trim_start_matches(|c: char| c.is_ascii_digit() || c == ';')
+            .starts_with('m')
+    });
+    assert!(!coloured, "{screen:?}");
+}
+
+/// The real program must never get as far as the real directories in a test.
+#[test]
+fn the_real_program_refuses_other_directories() {
+    let place = Place::new();
+    for args in [
+        "coordinator install",
+        "coordinator uninstall",
+        "runner install --coordinator local",
+        "runner uninstall",
+    ] {
+        let ended = place.client(args.split(' ')).end();
+        ended.failed_with("DIWORK_STATE_DIR is set");
+    }
 }
 
 #[test]
@@ -553,4 +1399,16 @@ fn a_service_starts_a_new_log_when_the_old_one_is_large() {
     let old = std::fs::metadata(place.path("state/runner.log.1")).unwrap();
     assert_eq!(old.len(), 10 * 1024 * 1024 + 1);
     drop(runner);
+}
+
+#[test]
+fn only_one_installation_at_a_time() {
+    let place = Place::new();
+    let launchd = Launchd::installed(&place);
+    let lock = File::open(place.path("state/install.lock")).unwrap();
+    lock.lock().unwrap();
+    for refused in [launchd.install(Coordinator), launchd.uninstall(Runner)] {
+        assert_eq!(refused.unwrap_err(), "another installation is going on");
+        assert_eq!(launchd.changes(), NOTHING);
+    }
 }

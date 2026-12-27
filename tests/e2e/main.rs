@@ -10,7 +10,7 @@ mod versions;
 
 use std::ffi::OsString;
 use std::hash::{DefaultHasher, Hasher};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt;
@@ -302,6 +302,24 @@ fn the_first_ctrl_c_after_the_end_keeps_printing() {
     assert_eq!(client.end().code, Some(130));
 }
 
+/// Waits for a client, answers its question about the versions, and reads what it wants
+/// to run.
+fn submitted(listener: &UnixListener) -> std::os::unix::net::UnixStream {
+    let (stream, _) = eventually("a client", || listener.accept().ok());
+    stream.set_nonblocking(false).unwrap();
+    let mut requests = BufReader::new(&stream).lines();
+    let mut next =
+        || -> Value { serde_json::from_str(&requests.next().unwrap().unwrap()).unwrap() };
+    assert_eq!(next()["type"], "status");
+    let version = env!("CARGO_PKG_VERSION");
+    let snapshot = format!(
+        r#"{{"type":"snapshot","api":1,"version":"{version}","seq":1,"runners":[],"runs":[]}}"#
+    );
+    writeln!(&stream, "{snapshot}").unwrap();
+    assert_eq!(next()["type"], "submit");
+    stream
+}
+
 #[test]
 fn a_signal_before_the_answer_ends_the_client() {
     for (args, message) in [
@@ -315,10 +333,7 @@ fn a_signal_before_the_answer_ends_the_client() {
         let listener = UnixListener::bind(place.path("state/diwork.sock")).unwrap();
         listener.set_nonblocking(true).unwrap();
         let client = place.client(args);
-        let (stream, _) = eventually("a client", || listener.accept().ok());
-        stream.set_nonblocking(false).unwrap();
-        let mut request = String::new();
-        BufReader::new(&stream).read_line(&mut request).unwrap();
+        let _stream = submitted(&listener);
         client.signal(SIGTERM);
         let ended = client.end();
         assert_eq!((ended.code, ended.err()), (Some(128 + SIGTERM), message));
@@ -603,12 +618,7 @@ fn a_connection_lost_before_the_answer_is_not_tried_again() {
     let listener = UnixListener::bind(place.path("state/diwork.sock")).unwrap();
     let client = place.run("touch ran");
     listener.set_nonblocking(true).unwrap();
-    let (stream, _) = eventually("a client", || listener.accept().ok());
-    stream.set_nonblocking(false).unwrap();
-    let mut request = String::new();
-    BufReader::new(stream).read_line(&mut request).unwrap();
-    let request: Value = serde_json::from_str(&request).unwrap();
-    assert_eq!(request["type"], "submit");
+    drop(submitted(&listener));
     client
         .end()
         .failed_with("it is not known whether the command was queued");

@@ -6,13 +6,13 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use super::short;
+use super::Service;
 
 /// A log that is larger when its service starts is put aside.
 const MAX_LOG: u64 = 10 * 1024 * 1024;
 
-pub(super) fn log_of(label: &str, state: &Path) -> PathBuf {
-    state.join(format!("{}.log", short(label)))
+pub(super) fn log_of(service: Service, state: &Path) -> PathBuf {
+    state.join(format!("{}.log", service.name()))
 }
 
 /// Creates a file that only this user can read, or makes it one.
@@ -52,8 +52,8 @@ impl Tail {
 
 /// For a service at its start: a log that has become too large is put aside, and
 /// what this process writes goes to a new one. Only one old log is kept.
-pub fn tidy_log(label: &str, state: &Path) {
-    let log = log_of(label, state);
+pub fn tidy_log(service: Service, state: &Path) {
+    let log = log_of(service, state);
     let fds = [libc::STDOUT_FILENO, libc::STDERR_FILENO];
     if let Err(e) = tend_log(&log, &fds, MAX_LOG) {
         eprintln!("diwork: cannot start a new log {}: {e}", log.display());

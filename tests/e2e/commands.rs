@@ -68,15 +68,27 @@ fn status_json_keeps_what_this_version_does_not_know() {
     assert_eq!(client.read("out"), format!("{line}\n").as_bytes());
 }
 
-/// Answers one client with this line, and keeps the connection.
+/// Answers every request of one client with this line, and keeps its connections.
 fn answered(place: &Place, args: &[&str], line: &str) -> Ended {
     let socket = place.path("state/diwork.sock");
     let _ = std::fs::remove_file(&socket);
     let listener = UnixListener::bind(socket).unwrap();
-    let client = place.client(args);
-    let mut stream = accept(&listener);
-    request(&stream);
-    writeln!(stream, "{line}").unwrap();
+    let mut client = place.client(args);
+    listener.set_nonblocking(true).unwrap();
+    std::thread::scope(|scope| {
+        eventually("the end of a client", || {
+            if let Ok((stream, _)) = listener.accept() {
+                stream.set_nonblocking(false).unwrap();
+                // Ends with the connection, so with the client at the latest.
+                scope.spawn(move || {
+                    for _ in BufReader::new(&stream).lines().map_while(Result::ok) {
+                        let _ = writeln!(&stream, "{line}");
+                    }
+                });
+            }
+            (!client.is_running()).then_some(())
+        });
+    });
     client.end()
 }
 

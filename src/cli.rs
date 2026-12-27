@@ -9,6 +9,7 @@ use anyhow::{Context, bail, ensure};
 
 use crate::client::{self, say};
 use crate::config::{Kind, Overrides, load_runner, parse_duration};
+use crate::service::Service;
 use crate::version::say_if_chosen;
 use crate::{coordinator, paths, runner, service};
 
@@ -39,8 +40,12 @@ diwork wait <run>            wait for the end of a run and take its exit code
 diwork cancel <run>          end a run
 diwork runner list           the machines that run commands
 diwork runner drain <name>   start nothing new there, until: runner resume <name>
-diwork runner install        install or update diwork on this Mac, and start it
-diwork runner uninstall      remove it, but keep its configuration and state
+
+diwork coordinator install   install or update the coordinator on this Mac, and start it
+diwork runner install        the same for the runner, which makes this Mac run commands
+  --coordinator local        which one it belongs to, instead of asking
+diwork coordinator uninstall remove it, but keep the configuration and the state
+diwork runner uninstall      the same for the runner
   --force                    also when that ends what runs now
 ";
 
@@ -62,15 +67,38 @@ enum Action {
     Coordinator,
     Runner,
     Run(RunArgs),
-    Status { json: bool },
-    Events { json: bool },
-    Logs { run: String, follow: bool },
-    Cancel { run: String },
-    Wait { run: String },
+    Status {
+        json: bool,
+    },
+    Events {
+        json: bool,
+    },
+    Logs {
+        run: String,
+        follow: bool,
+    },
+    Cancel {
+        run: String,
+    },
+    Wait {
+        run: String,
+    },
     Runners,
-    Drain { runner: String, on: bool },
-    Install { force: bool },
-    Uninstall { force: bool },
+    Drain {
+        runner: String,
+        on: bool,
+    },
+    InstallCoordinator {
+        force: bool,
+    },
+    InstallRunner {
+        coordinator: Option<String>,
+        force: bool,
+    },
+    Uninstall {
+        service: Service,
+        force: bool,
+    },
 }
 
 /// Never returns: a runtime that is dropped would wait for threads that hang.
@@ -84,13 +112,13 @@ pub fn main() -> ! {
         }
         Action::Coordinator => {
             let state = paths::state_dir()?;
-            service::tidy_log(service::COORDINATOR, &state);
+            service::tidy_log(Service::Coordinator, &state);
             say_if_chosen();
             until_done(async { coordinator::serve(&state).await.map(|()| 0) })
         }
         Action::Runner => {
             let state = paths::state_dir()?;
-            service::tidy_log(service::RUNNER, &state);
+            service::tidy_log(Service::Runner, &state);
             say_if_chosen();
             let cfg = load_runner(&paths::config_dir()?.join("runner.toml"))?;
             until_done(async {
@@ -113,8 +141,11 @@ pub fn main() -> ! {
         Action::Drain { runner, on } => {
             until_done(client::status::drain(runner, on, &client::socket()?))
         }
-        Action::Install { force } => until_done(service::install(force)),
-        Action::Uninstall { force } => until_done(service::uninstall(force)),
+        Action::InstallCoordinator { force } => until_done(service::install_coordinator(force)),
+        Action::InstallRunner { coordinator, force } => {
+            until_done(service::install_runner(coordinator, force))
+        }
+        Action::Uninstall { service, force } => until_done(service::uninstall(service, force)),
     });
     exit(code.unwrap_or_else(|e| {
         if e.is::<client::Closed>() {
@@ -150,8 +181,10 @@ fn parse(args: Vec<OsString>) -> anyhow::Result<Action> {
         Some("logs") => "diwork logs [-f] <run>",
         Some("cancel") => "diwork cancel <run>",
         Some("wait") => "diwork wait <run>",
+        Some("coordinator") => "diwork coordinator install [--force] or uninstall [--force]",
         Some("runner") => {
-            "diwork runner list, drain <name>, resume <name>, install [--force] or uninstall [--force]"
+            "diwork runner list, drain <name>, resume <name>, \
+             install [--coordinator local] [--force] or uninstall [--force]"
         }
         _ => return parse_run(std::iter::once(first).chain(args)),
     };
@@ -195,12 +228,54 @@ fn parse_command(args: &[&str]) -> Option<Action> {
             runner: name(runner)?,
             on: false,
         },
-        ["runner", "install"] => Action::Install { force: false },
-        ["runner", "install", "--force"] => Action::Install { force: true },
-        ["runner", "uninstall"] => Action::Uninstall { force: false },
-        ["runner", "uninstall", "--force"] => Action::Uninstall { force: true },
+        ["runner", "install", ref options @ ..] => install_runner(options)?,
+        ["coordinator", "install", ref options @ ..] => Action::InstallCoordinator {
+            force: only_force(options)?,
+        },
+        ["coordinator", "uninstall", ref options @ ..] => Action::Uninstall {
+            service: Service::Coordinator,
+            force: only_force(options)?,
+        },
+        ["runner", "uninstall", ref options @ ..] => Action::Uninstall {
+            service: Service::Runner,
+            force: only_force(options)?,
+        },
         _ => return None,
     })
+}
+
+fn only_force(options: &[&str]) -> Option<bool> {
+    match options {
+        [] => Some(false),
+        ["--force"] => Some(true),
+        _ => None,
+    }
+}
+
+fn install_runner(mut options: &[&str]) -> Option<Action> {
+    let (mut coordinator, mut force) = (None, false);
+    while let [option, rest @ ..] = options {
+        options = rest;
+        let address = match option.strip_prefix("--coordinator") {
+            None if *option == "--force" && !force => {
+                force = true;
+                continue;
+            }
+            Some("") => {
+                let (address, rest) = options.split_first()?;
+                options = rest;
+                address
+            }
+            Some(joined) => joined.strip_prefix('=')?,
+            None => return None,
+        };
+        // More likely a forgotten value than an address.
+        if address.is_empty() || address.starts_with('-') || coordinator.is_some() {
+            return None;
+        }
+        coordinator = Some(address.to_string());
+    }
+    Some(Action::InstallRunner { coordinator, force })
 }
 
 fn parse_run(mut args: impl Iterator<Item = OsString>) -> anyhow::Result<Action> {
@@ -395,20 +470,53 @@ mod tests {
     }
 
     #[test]
-    fn install_and_uninstall_take_only_force() {
+    fn each_service_is_installed_and_removed_on_its_own() {
+        let coordinator = |force| Action::InstallCoordinator { force };
+        let runner = |address: Option<&str>, force| Action::InstallRunner {
+            coordinator: address.map(Into::into),
+            force,
+        };
+        let uninstall = |service, force| Action::Uninstall { service, force };
         for (args, action) in [
-            (vec!["install"], Action::Install { force: false }),
-            (vec!["install", "--force"], Action::Install { force: true }),
-            (vec!["uninstall"], Action::Uninstall { force: false }),
+            ("coordinator install", coordinator(false)),
+            ("coordinator install --force", coordinator(true)),
             (
-                vec!["uninstall", "--force"],
-                Action::Uninstall { force: true },
+                "coordinator uninstall",
+                uninstall(Service::Coordinator, false),
             ),
+            (
+                "coordinator uninstall --force",
+                uninstall(Service::Coordinator, true),
+            ),
+            ("runner install", runner(None, false)),
+            (
+                "runner install --force --coordinator local",
+                runner(Some("local"), true),
+            ),
+            (
+                "runner install --coordinator=a:1 --force",
+                runner(Some("a:1"), true),
+            ),
+            ("runner uninstall", uninstall(Service::Runner, false)),
+            ("runner uninstall --force", uninstall(Service::Runner, true)),
         ] {
-            let args: Vec<_> = ["runner"].into_iter().chain(args).collect();
+            let args: Vec<_> = args.split(' ').collect();
             assert_eq!(parsed(&args).unwrap(), action);
         }
-        assert!(refused(&["runner", "install", "box"]).contains("install [--force]"));
+        for args in [
+            "runner install box",
+            "runner install --coordinator",
+            "runner install --coordinator=",
+            "runner install --coordinator --force",
+            "runner install --coordinators local",
+            "runner uninstall --coordinator local",
+        ] {
+            let args: Vec<_> = args.split(' ').collect();
+            let error = refused(&args);
+            assert!(error.contains("install [--coordinator local]"), "{error}");
+        }
+        let error = refused(&["coordinator", "install", "--coordinator", "local"]);
+        assert!(error.contains("diwork coordinator install [--force]"));
     }
 
     #[test]

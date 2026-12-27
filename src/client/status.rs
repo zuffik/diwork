@@ -8,7 +8,7 @@ use anyhow::{Context, bail};
 use serde_json::Value;
 
 use super::print::to_stdout;
-use super::{Conn, refusal};
+use super::{Conn, compare_versions, refusal};
 use crate::config::Kind;
 use crate::proto::{Request, Response, RunInfo, RunState, RunnerInfo, Snapshot};
 
@@ -20,14 +20,19 @@ pub async fn status(json: bool, socket: &Path) -> anyhow::Result<i32> {
     let mut conn = Conn::open_or_start(socket).await?;
     if !json {
         let snapshot = conn.snapshot().await?;
+        compare_versions(&snapshot);
         to_stdout(render_status(&snapshot, SystemTime::now()).as_bytes())?;
         return Ok(0);
     }
     conn.send(Request::Status).await?;
     let mut line = conn.next_line().await.context("no answer")?;
     // As it came, with whatever is newer than this program.
-    if serde_json::from_slice::<Value>(&line)?["type"] != "snapshot" {
-        bail!(refusal(serde_json::from_slice(&line)?));
+    let message = serde_json::from_slice::<Value>(&line)?;
+    if message["type"] != "snapshot" {
+        bail!(refusal(serde_json::from_value(message)?));
+    }
+    if let Ok(snapshot) = serde_json::from_value(message) {
+        compare_versions(&snapshot);
     }
     line.push(b'\n');
     to_stdout(&line)?;
@@ -36,13 +41,14 @@ pub async fn status(json: bool, socket: &Path) -> anyhow::Result<i32> {
 
 pub async fn runners(socket: &Path) -> anyhow::Result<i32> {
     let snapshot = Conn::open_or_start(socket).await?.snapshot().await?;
+    compare_versions(&snapshot);
     to_stdout(render_runners(&snapshot).as_bytes())?;
     Ok(0)
 }
 
 /// Starts or ends draining: nothing new starts on a runner that drains.
 pub async fn drain(runner: String, on: bool, socket: &Path) -> anyhow::Result<i32> {
-    let mut conn = Conn::open_or_start(socket).await?;
+    let mut conn = Conn::open_and_compare(socket).await?;
     match conn.ask(Request::Drain { runner, on }).await? {
         Response::Ok => Ok(0),
         other => bail!(refusal(other)),

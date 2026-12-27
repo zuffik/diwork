@@ -2,6 +2,22 @@
 
 use super::harness::Place;
 
+#[test]
+fn events_say_it_too_and_only_once() {
+    let place = of_version("0.0.9", "0.0.9");
+    let client = place.client(["events", "--json"]);
+    client.until_err("the coordinator is 0.0.9");
+    client.until_out("\"snapshot\"");
+    place.end("coordinator", libc::SIGTERM);
+    place.start_with("coordinator", &[("DIWORK_TEST_VERSION", "0.0.9")]);
+    client.until_err("connected to the coordinator again");
+    std::thread::sleep(super::harness::MOMENT);
+    let err = String::from_utf8(client.read("err")).unwrap();
+    assert_eq!(err.matches("this is diwork").count(), 1, "{err}");
+    let out = String::from_utf8(client.read("out")).unwrap();
+    assert!(!out.contains("this is diwork"), "{out}");
+}
+
 /// A coordinator and a runner that claim to be of this version.
 fn of_version(coordinator: &str, runner: &str) -> Place {
     let place = Place::new();

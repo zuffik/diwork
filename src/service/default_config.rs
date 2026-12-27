@@ -2,7 +2,8 @@
 
 /// The `runner.toml` of a machine that has none yet. A `#` right before a setting
 /// only turns that setting off, one before a space begins an explanation.
-pub fn default_config(host: &str, cores: usize, xcode: bool) -> String {
+pub fn default_config(coordinator: &str, host: &str, cores: usize, xcode: bool) -> String {
+    let coordinator = toml::Value::from(coordinator);
     let name = machine_name(host);
     // With less, a build would be refused.
     let slots = (cores / 2).max(4);
@@ -36,10 +37,21 @@ capabilities = {capabilities}
 # Nothing new starts while the load is higher than this for each core.
 #max_load_per_core = 1.5
 
-# Where the coordinator is, and which machine is chosen first. Both matter only with
-# more than one machine, which is not possible yet.
-#coordinator = "unix"
+# Where the coordinator is, as chosen when this was installed. Nothing but "unix",
+# this machine, works yet.
+coordinator = {coordinator}
+
+# Which machine is chosen first. It matters only with more than one, which is not
+# possible yet.
 #priority = 0
+
+# Programs that others use too, for example a cache server for builds. diwork never
+# ends them, not even when a command has started them. `shared` has the exact names of
+# their executable files.
+#shared = ["example-cache-server"]
+
+# The most that the log of one run may have. What comes after that is thrown away.
+#max_log = "1GB"
 
 # Shell code to run before every command.
 #setup = "ulimit -c 0"
@@ -62,7 +74,7 @@ capabilities = {capabilities}
 
 /// The first part of the host name, in lower case and with nothing but letters of
 /// ASCII, digits and dashes.
-fn machine_name(host: &str) -> String {
+pub(super) fn machine_name(host: &str) -> String {
     let short = host.split('.').next().unwrap_or_default();
     let mut name = String::new();
     for c in short.to_lowercase().chars() {
@@ -94,11 +106,11 @@ mod tests {
 
     #[test]
     fn the_default_configuration_fits_the_machine() {
-        let c = parsed(&default_config("Studio-2.example.com", 10, true));
+        let c = parsed(&default_config("unix", "Studio-2.example.com", 10, true));
         assert_eq!((c.name.as_str(), c.slots), ("studio-2", 5));
         assert!(c.capabilities.contains("macos") && c.capabilities.contains("xcode"));
         assert!(c.external.is_empty());
-        let c = parsed(&default_config("x", 2, false));
+        let c = parsed(&default_config("unix", "x", 2, false));
         assert_eq!(c.slots, 4, "a build must fit");
         assert!(!c.capabilities.contains("xcode"));
     }
@@ -112,14 +124,14 @@ mod tests {
             ("", "mac"),
             ("\"\n", "mac"),
         ] {
-            assert_eq!(parsed(&default_config(host, 8, false)).name, name);
+            assert_eq!(parsed(&default_config("unix", host, 8, false)).name, name);
         }
     }
 
     /// Lines that are only commented out have no space after the `#`.
     #[test]
     fn what_is_commented_out_in_the_default_configuration_is_valid_too() {
-        let text = default_config("mac", 8, false);
+        let text = default_config("unix", "mac", 8, false);
         let plain = parsed(&text);
         let lines = text.lines().map(|line| match line.strip_prefix('#') {
             Some(rest) if !rest.starts_with(' ') => rest,
@@ -127,10 +139,13 @@ mod tests {
         });
         let all = parsed(&lines.collect::<Vec<_>>().join("\n"));
         assert_eq!(all.external.len(), 1);
-        assert!(all.setup.is_some() && !all.env.is_empty());
+        assert!(all.setup.is_some() && !all.env.is_empty() && !all.shared.is_empty());
         // The rest shows the defaults.
         assert_eq!((all.priority, all.nice), (plain.priority, plain.nice));
-        assert_eq!(all.coordinator, plain.coordinator);
+        assert_eq!(
+            (all.coordinator.as_str(), all.max_log),
+            ("unix", plain.max_log)
+        );
         assert_eq!(all.max_load_per_core, plain.max_load_per_core);
         assert_eq!(all.start_on_memory_warning, plain.start_on_memory_warning);
     }

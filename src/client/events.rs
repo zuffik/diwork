@@ -4,13 +4,14 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::bail;
+use serde::Deserialize;
 use serde_json::Value;
 use tokio::time::{Instant, sleep};
 
 use super::print::{stdout_closed, to_stdout};
 use super::status::{DOT, duration, plain, task};
-use super::{Conn, QUIET, RETRY, refusal, say};
-use crate::proto::{Event, EventBody, ExternalEvent, Request, RunEvent};
+use super::{Conn, QUIET, RETRY, compare_versions, refusal, say};
+use crate::proto::{Event, EventBody, ExternalEvent, Request, RunEvent, Snapshot};
 
 /// Goes on until it is ended from outside or nobody reads it any more.
 pub async fn events(json: bool, socket: &Path) -> anyhow::Result<i32> {
@@ -46,6 +47,11 @@ async fn stream(json: bool, mut conn: Conn, socket: &Path) -> anyhow::Result<i32
                 }
                 if message["type"] == "snapshot" && since.is_some() {
                     say("some events in between may be missing");
+                }
+                if since.is_none()
+                    && let Ok(snapshot) = Snapshot::deserialize(&message)
+                {
+                    compare_versions(&snapshot);
                 }
                 since = message["seq"].as_u64().or(since);
                 if json {

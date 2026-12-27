@@ -32,7 +32,7 @@ use crate::config::tasks::git_root;
 use crate::config::{RunnerConfig, load_runner, resolve};
 use crate::paths;
 use crate::proto::{ClientRequest, Request, Response, Snapshot, Submit};
-use crate::service::COORDINATOR;
+use crate::service::Service;
 use crate::version::{mismatch, version};
 use crate::wire::{Lines, WireError, send};
 
@@ -74,23 +74,8 @@ impl Conn {
         Ok(Conn::new(UnixStream::connect(socket).await?))
     }
 
-    /// The same, but starts the coordinator if it is not there. Says so when a service
-    /// has another version than this program. For the first connection of a command.
+    /// The same, but starts the coordinator if it is not there.
     pub async fn open_or_start(socket: &Path) -> anyhow::Result<Conn> {
-        let mut conn = Conn::start(socket).await?;
-        let Ok(Ok(snapshot)) = timeout(ANSWER_WITHIN, conn.snapshot()).await else {
-            // The answer may still come, or the connection may be closed. What is wrong
-            // is said when the real request fails.
-            return Conn::start(socket).await;
-        };
-        let installed = is_service(std::env::var_os("DIWORK_STATE_DIR").as_deref());
-        if let Some(message) = mismatch(&snapshot, version(), installed) {
-            say(&message);
-        }
-        Ok(conn)
-    }
-
-    async fn start(socket: &Path) -> anyhow::Result<Conn> {
         let failed = match Conn::open(socket).await {
             Ok(conn) => return Ok(conn),
             Err(e) => e,
@@ -125,6 +110,19 @@ impl Conn {
             let log = socket.with_file_name("coordinator.log");
             not_started(&absent, installed, &log)
         })
+    }
+
+    /// The same, and compares the versions first. For a command that asks for something
+    /// that does not have them.
+    pub async fn open_and_compare(socket: &Path) -> anyhow::Result<Conn> {
+        let mut conn = Conn::open_or_start(socket).await?;
+        let Ok(Ok(snapshot)) = timeout(ANSWER_WITHIN, conn.snapshot()).await else {
+            // The answer may still come, or the connection may be closed. What is wrong
+            // is said when the real request fails.
+            return Conn::open_or_start(socket).await;
+        };
+        compare_versions(&snapshot);
+        Ok(conn)
     }
 
     pub async fn send(&mut self, request: Request) -> io::Result<()> {
@@ -209,7 +207,9 @@ fn refusal(answer: Response) -> String {
 /// knows it.
 fn not_started(absent: &str, installed: bool, log: &Path) -> String {
     if !installed {
-        return format!("{absent} and could not be started. To install it: diwork runner install");
+        return format!(
+            "{absent} and could not be started. To install it: diwork coordinator install"
+        );
     }
     let absent = format!("{absent} and did not start");
     match last_line(log) {
@@ -232,6 +232,14 @@ fn last_line(log: &Path) -> Option<String> {
     Some(line.replace(char::is_control, "\u{fffd}"))
 }
 
+/// Says so when a service has another version than this program. Once for each command.
+fn compare_versions(snapshot: &Snapshot) {
+    let installed = is_service(std::env::var_os("DIWORK_STATE_DIR").as_deref());
+    if let Some(message) = mismatch(snapshot, version(), installed) {
+        say(&message);
+    }
+}
+
 /// Whether the coordinator is the one that launchd takes care of. A state
 /// directory chosen by hand belongs to one that somebody started by hand.
 fn is_service(state_dir: Option<&OsStr>) -> bool {
@@ -243,7 +251,7 @@ fn kickstart() -> Command {
     let uid = unsafe { libc::getuid() };
     command
         .arg("kickstart")
-        .arg(format!("gui/{uid}/{COORDINATOR}"))
+        .arg(format!("gui/{uid}/{}", Service::Coordinator.label()))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -386,7 +394,7 @@ mod tests {
         // Whatever an earlier installation has left there.
         let message = not_started("it is not running", false, &log);
         let expected = "it is not running and could not be started. \
-                        To install it: diwork runner install";
+                        To install it: diwork coordinator install";
         assert_eq!(message, expected);
     }
 

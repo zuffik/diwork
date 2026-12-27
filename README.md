@@ -43,24 +43,64 @@ diwork runs on macOS. There are no releases yet, so you build it from source. Yo
 current stable [Rust](https://www.rust-lang.org/tools/install) and the command line tools
 of Xcode (`xcode-select --install`).
 
+> **diwork does not set up your machine.** Compilers, SDKs, Node, Docker, logins and
+> environment variables must be in place on every machine that runs commands. You install
+> and update them yourself. What a machine can do, its
+> [`capabilities`](docs/configuration.md#runnertoml), is your claim: diwork does not check it.
+
+diwork has two services. The coordinator has the queue. The runner runs the commands of a
+machine and belongs to a coordinator. They are installed one after the other:
+
 ```sh
 git clone https://github.com/zuffik/diwork
 cd diwork
 cargo build --release
+./target/release/diwork coordinator install
 ./target/release/diwork runner install
 ```
 
-The last command
+The second one looks for coordinators and asks which one to use. For now it finds only the
+one on this machine, so Enter is enough:
 
-- copies the program to `~/.local/bin/diwork`,
-- creates `~/.config/diwork/runner.toml`, unless you have one,
-- starts two services through launchd, now and at every login: the coordinator, which
-  has the queue, and the runner, which runs the commands.
+```text
+┌  diwork runner install
+│
+◇  found 1 coordinator
+│
+◆  Which coordinator does this runner belong to?
+│  ● mac, this machine (unix)
+└
+```
 
-To update, run `git pull` and the last two commands again. An update ends the runs that
-are active, so it refuses to start while there are any, unless you add `--force`.
-`diwork runner uninstall` removes the program and the services, and leaves your
-configuration and the state (`~/.local/state/diwork`).
+Then it shows what it does, and ends with:
+
+```text
+◇  the files are in place
+│
+◇  the runner mac is online with 8 slots
+│
+●  the settings of this machine are new, have a look at ~/.config/diwork/runner.toml
+│
+└  the runner of diwork 0.1.0 is installed
+```
+
+If it finds no coordinator, it installs nothing. In a script, name the coordinator:
+`diwork runner install --coordinator local`.
+
+Both services are started by launchd, now and at every login. Because this program comes
+from a build directory, it is copied to `~/.local/bin/diwork`. The settings of the machine go
+to `~/.config/diwork/runner.toml`, unless you have that file already.
+
+**To update,** run `git pull` and the last three commands again. The choice of the coordinator is
+kept. A new runner ends the runs that are active, so it refuses to start while there are
+any, unless you add `--force`. A new coordinator lets them go on.
+
+**To remove it,** run `diwork runner uninstall` and `diwork coordinator uninstall`. The copy of
+the program goes with the last of the two. Your configuration and the state
+(`~/.local/state/diwork`) stay.
+
+Homebrew, `cargo install` from crates.io and a `.deb` package are planned, but do not exist
+yet.
 
 ## First run
 
@@ -137,8 +177,8 @@ echo '{"api":1,"type":"status"}' | nc -U ~/.local/state/diwork/diwork.sock
 The answer is one line, here broken into several:
 
 ```json response
-{"type":"snapshot","api":1,"seq":5,
- "runners":[{"name":"mac","online":true,"slots":8,"used":1,"blocked":null,
+{"type":"snapshot","api":1,"version":"0.1.0","seq":5,
+ "runners":[{"name":"mac","online":true,"version":"0.1.0","slots":8,"used":1,"blocked":null,
    "capabilities":["arm64","macos"],"external":[]}],
  "runs":[{"run":"r-e202977e","project":"web-shop","dir":"/work/web-shop","id":"tests",
    "kind":"test","state":"running","runner":"mac","weight":1,

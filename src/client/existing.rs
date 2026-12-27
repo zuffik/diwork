@@ -73,7 +73,7 @@ async fn open(run: String, socket: &std::path::Path) -> anyhow::Result<(Conn, Ru
     let digits = run.strip_prefix("r-").unwrap_or_default();
     // Less could match a run that was not meant, as when a variable is empty.
     ensure!(!digits.is_empty(), "{run:?} is not the id of a run");
-    let mut conn = Conn::open_or_start(socket).await?;
+    let mut conn = Conn::open_and_compare(socket).await?;
     if digits.len() >= 8 {
         return Ok((conn, run));
     }

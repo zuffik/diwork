@@ -59,6 +59,46 @@ impl Drop for Staged {
     }
 }
 
+/// Directories and files that an installation needs before its first change. What was
+/// not there before is removed again, unless it is kept.
+#[derive(Default)]
+pub(super) struct Made {
+    /// In the order in which they were created.
+    paths: Vec<PathBuf>,
+}
+
+impl Made {
+    pub(super) fn dir(&mut self, dir: &Path) -> anyhow::Result<()> {
+        let missing: Vec<_> = dir.ancestors().take_while(|d| !d.exists()).collect();
+        self.paths
+            .extend(missing.into_iter().rev().map(Path::to_path_buf));
+        std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))
+    }
+
+    /// Call it before the file is created.
+    pub(super) fn file(&mut self, file: &Path) {
+        if file.symlink_metadata().is_err() {
+            self.paths.push(file.to_path_buf());
+        }
+    }
+
+    pub(super) fn keep(&mut self) {
+        self.paths.clear();
+    }
+}
+
+impl Drop for Made {
+    fn drop(&mut self) {
+        for path in self.paths.iter().rev() {
+            // A directory stays if somebody has put something there.
+            let _ = match path.is_dir() {
+                true => std::fs::remove_dir(path),
+                false => std::fs::remove_file(path),
+            };
+        }
+    }
+}
+
 /// Removes what an installation that was killed has left beside `target`.
 /// Fails silently: such a file does no harm.
 pub(super) fn sweep(target: &Path) {
@@ -105,6 +145,29 @@ mod tests {
         let write = |file: &mut File| file.write_all(b"new");
         drop(Staged::new(target.clone(), 0o600, write).unwrap());
         assert!(!other.exists() && !target.exists());
+    }
+
+    #[test]
+    fn only_what_was_not_there_before_is_removed_again() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("a/b");
+        let (old, new) = (root.path().join("old"), dir.join("new"));
+        std::fs::write(&old, "").unwrap();
+        for keep in [false, true] {
+            let mut made = Made::default();
+            made.dir(root.path()).unwrap();
+            made.dir(&dir).unwrap();
+            made.file(&old);
+            made.file(&new);
+            std::fs::write(&new, "").unwrap();
+            if keep {
+                made.keep();
+            }
+            drop(made);
+            assert_eq!(root.path().join("a").exists(), keep);
+            assert_eq!(new.exists(), keep);
+            assert!(old.exists());
+        }
     }
 
     #[test]
