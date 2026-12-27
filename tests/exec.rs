@@ -9,7 +9,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use diwork::config::{Kind, TaskSpec};
 use diwork::proto::{Stream, Submit};
-use diwork::runner::exec::{Exit, Owned, Running, spawn};
+use diwork::runner::exec::{Exit, Output, Owned, Running, spawn};
 use diwork::runner::procs::{group, start_time};
 use diwork::runner::runlog::{LogWriter, read_from};
 use tokio::sync::watch;
@@ -99,8 +99,7 @@ impl Run {
             self.setup.as_deref(),
             &self.runner_env,
             self.nice,
-            log,
-            grew,
+            Output::Log(log, grew),
             owned,
             self.grace,
         )?;

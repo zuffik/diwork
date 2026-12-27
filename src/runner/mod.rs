@@ -51,8 +51,10 @@ use procs::{FakeProcs, ProcSource, SystemProcs};
 use runlog::read_from;
 use trouble::Trouble;
 
+/// Tells a command which run it belongs to, and so diwork when the command calls it.
+pub const RUN_VARIABLE: &str = "DIWORK_RUN";
 /// What the processes of a run get between SIGTERM and SIGKILL.
-const GRACE: Duration = Duration::from_secs(10);
+pub(crate) const GRACE: Duration = Duration::from_secs(10);
 /// How long the runner may take to end its runs when it has to end itself.
 const STOP_WITHIN: Duration = Duration::from_secs(14);
 /// A state is sent at least this often.

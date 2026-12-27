@@ -1248,6 +1248,8 @@ fn a_snapshot_and_events_give_the_next_snapshot() {
         run: run.into(),
         at: "2026-01-01T00:00:00Z".into(),
     };
+    let mut with_lock = submit("a", 4);
+    with_lock.task.locks = vec!["port".into()];
     let mut bigger = hello("box", 12);
     bigger.config.capabilities = ["node".into()].into();
     let active = |hello: &RunnerHello, runs: &[&str]| RunnerHello {
@@ -1256,7 +1258,7 @@ fn a_snapshot_and_events_give_the_next_snapshot() {
     };
     use Pressure::*;
     for (what, input) in [
-        ("waits for a runner", submit_as("a", submit("a", 4))),
+        ("waits for a runner", submit_as("a", with_lock)),
         ("a new runner", up(hello("box", 8))),
         ("its first report", report(&[], Normal)),
         ("starts", started("a")),

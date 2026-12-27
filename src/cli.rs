@@ -96,8 +96,8 @@ pub fn main() -> ! {
             })
         }
         Action::Run(args) => {
-            let (request, socket) = client::prepare(args)?;
-            until_done(client::run::run(request, socket))
+            let prepared = client::prepare(args)?;
+            until_done(client::run::run(prepared))
         }
         Action::Status { json } => until_done(client::status::status(json, &client::socket()?)),
         Action::Events { json } => until_done(client::events::events(json, &client::socket()?)),

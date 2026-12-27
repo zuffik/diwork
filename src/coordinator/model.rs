@@ -125,6 +125,7 @@ impl RunRecord {
             // Only the state knows.
             runner_offline: false,
             weight: self.weight,
+            locks: self.submit.task.locks.clone(),
             submitted_at: rfc3339(self.submitted),
             started_at: self.started_at.clone(),
             waiting_for: None,
@@ -206,6 +207,7 @@ impl Run {
             kind: info.kind,
             runner: info.runner,
             weight: info.weight,
+            locks: info.locks,
             submitted_at: info.submitted_at,
             started_at: info.started_at,
             exit_code: info.exit_code,

@@ -13,7 +13,8 @@ use tokio::sync::{Mutex, watch};
 
 use crate::config::RunnerConfig;
 use crate::proto::{Pressure, RunId, RunnerReport, Submit};
-use crate::runner::exec::{Owned, Running, spawn};
+use crate::runner::RUN_VARIABLE;
+use crate::runner::exec::{Output, Owned, Running, spawn};
 use crate::runner::external::Tracker;
 use crate::runner::health::Health;
 use crate::runner::leftovers::{RunsFile, SavedRun, end_processes};
@@ -178,13 +179,14 @@ impl Machine {
         let cfg = &self.cfg;
         let tracked = Arc::new(OnceLock::new());
         let owned = self.owned(run.clone(), tracked.clone());
+        let mut env = cfg.env.clone();
+        env.insert(RUN_VARIABLE.into(), run.clone());
         let running = spawn(
             submit,
             cfg.setup.as_deref(),
-            &cfg.env,
+            &env,
             cfg.nice,
-            log,
-            grew,
+            Output::Log(log, grew),
             owned,
             grace,
         )?;

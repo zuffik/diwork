@@ -74,6 +74,9 @@ diwork logs -f r-91bc               # the output of a run
 diwork cancel r-91bc
 ```
 
+A command may call `diwork` itself: the inner command then runs inside the outer run, without
+slots of its own.
+
 `diwork --help` lists all commands and options.
 
 ## Configuration

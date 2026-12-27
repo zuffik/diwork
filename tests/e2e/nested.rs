@@ -1,0 +1,226 @@
+//! diwork called by a command that diwork runs. Each of these would wait for its own
+//! outer run if it were queued: they share a directory.
+
+use super::*;
+
+/// Runs `script` as the outer command. In it, `$diwork` is the program.
+fn outer(place: &Place, options: &[&str], script: &str) -> Client {
+    let mut command = place.diwork();
+    command.args(["--timeout", "20s"]).args(options);
+    command.args(["work", script]).env("diwork", binary());
+    Client::start(command)
+}
+
+fn note(ended_err: &str) -> &str {
+    let line = ended_err.lines().find(|l| l.contains("running inside r-"));
+    line.unwrap_or_else(|| panic!("no note: {ended_err}"))
+}
+
+#[test]
+fn a_nested_call_runs_inside_the_outer_run() {
+    let place = Place::running();
+    let script = "echo $DIWORK_RUN; \"$diwork\" . 'echo in; echo err >&2; echo $DIWORK_RUN; exit 7'; \
+                  echo \"code $?\"; exit 3";
+    let ended = outer(&place, &["--weight", "8"], script).end();
+    assert_eq!(ended.code, Some(3), "{ended:?}");
+    let runs = place.runs();
+    assert_eq!(runs.len(), 1);
+    let run = runs[0]["run"].as_str().unwrap();
+    assert_eq!(ended.out(), format!("{run}\nin\n{run}\ncode 7\n"));
+    let note = format!("diwork: running inside {run}, no slots of its own\n");
+    assert_eq!(ended.err(), format!("{note}err\n"));
+}
+
+#[test]
+fn several_levels_work_and_pass_every_byte() {
+    let place = Place::running();
+    let bytes: Vec<u8> = (0..3_000_001u32).map(|i| (i * 7 + i / 251) as u8).collect();
+    std::fs::write(place.work("out.bin"), &bytes).unwrap();
+    let script = r#""$diwork" . '"$diwork" . "\"\$diwork\" . \"cat out.bin; exit 5\""'"#;
+    let ended = outer(&place, &[], script).end();
+    assert_eq!(ended.code, Some(5), "{}", ended.err());
+    assert!(ended.out == bytes, "{}", ended.out.len());
+    assert_eq!(ended.err().matches("running inside r-").count(), 3);
+    assert_eq!(place.runs().len(), 1);
+}
+
+#[test]
+fn the_settings_of_the_task_and_the_machine_apply() {
+    let place = Place::new();
+    let config = "name = \"box\"\nslots = 8\nsetup = 'level=$((${level:-0} + 1)); export level'\n\
+                  [env]\nBOTH = \"runner\"\n";
+    std::fs::write(place.path("config/runner.toml"), config).unwrap();
+    let project = "[tasks.slow]\nmatch = \"*sleep 100\"\ntimeout = \"1s\"\n";
+    std::fs::write(place.work("diwork.toml"), project).unwrap();
+    place.start("coordinator");
+    place.start("runner");
+    let script = "BOTH=mine \"$diwork\" . 'echo $level $BOTH'; \
+                  \"$diwork\" . 'echo $$ >pid; exec sleep 100'; echo $?; \
+                  \"$diwork\" missing true; echo $?; \
+                  \"$diwork\" . 'kill -9 $$'; echo $?";
+    let client = outer(&place, &["--id", "outer"], script);
+    let slow = place.process("pid");
+    let ended = client.end();
+    assert_eq!(ended.out(), "2 runner\n125\n125\n137\n", "{ended:?}");
+    let err = ended.err();
+    assert!(
+        err.contains("diwork: the command was ended: timeout\n"),
+        "{err}"
+    );
+    assert!(err.contains("diwork: missing: "), "{err}");
+    assert!(!alive(slow));
+}
+
+#[test]
+fn a_lock_that_the_outer_run_does_not_hold_is_refused() {
+    let place = Place::running();
+    let script = "\"$diwork\" --lock port . 'echo port'; \
+                  \"$diwork\" --lock port --lock phone . 'touch ran'; echo $?; \
+                  \"$diwork\" --why --lock phone . 'touch ran'; echo $?";
+    let ended = outer(&place, &["--lock", "port"], script).end();
+    let run = place.runs()[0]["run"].as_str().unwrap().to_string();
+    let refusal = format!("this runs inside {run}, which does not hold the lock phone");
+    let out = format!("port\n125\nwould be refused\n{refusal}\n0\n");
+    assert_eq!(ended.out(), out, "{ended:?}");
+    let said = format!("diwork: {refusal}\n");
+    assert_eq!(ended.err().matches(&said).count(), 1, "{ended:?}");
+    assert!(!place.work("ran").exists());
+}
+
+#[test]
+fn what_this_machine_cannot_do_is_refused() {
+    let place = Place::running();
+    let script = "\"$diwork\" --needs gpu . 'touch ran'; echo $?; \
+                  \"$diwork\" --on attic . 'touch ran'; echo $?";
+    let ended = outer(&place, &[], script).end();
+    assert_eq!(ended.out(), "125\n125\n", "{ended:?}");
+    assert!(ended.err().contains("box has no gpu"), "{ended:?}");
+    assert!(ended.err().contains("not on attic"), "{ended:?}");
+    assert!(!place.work("ran").exists());
+}
+
+#[test]
+fn a_larger_weight_is_said() {
+    let place = Place::running();
+    let script = "\"$diwork\" --kind build . true; \"$diwork\" --weight 2 . true; \
+                  \"$diwork\" --why --kind build . true";
+    let ended = outer(&place, &["--weight", "2"], script).end();
+    assert_eq!(ended.code, Some(0));
+    let run = place.runs()[0]["run"].as_str().unwrap().to_string();
+    let small = format!("running inside {run}, no slots of its own");
+    let larger = format!("{small}; it would take 4 slots, but that run has 2");
+    let expected = format!("diwork: {larger}\ndiwork: {small}\n");
+    assert_eq!(ended.err(), expected);
+    assert_eq!(
+        ended.out(),
+        "would start now\n".to_string() + &larger + "\n"
+    );
+}
+
+#[test]
+fn a_detached_call_is_queued_as_usual() {
+    let place = Place::running();
+    let script = "\"$diwork\" --detach . 'echo $DIWORK_RUN >inner'; \
+                  \"$diwork\" --why --detach . true; echo $DIWORK_RUN";
+    let ended = outer(&place, &[], script).end();
+    assert_eq!(ended.code, Some(0), "{ended:?}");
+    assert!(
+        ended
+            .out()
+            .contains("would not start now\ndirectory in use by r-")
+    );
+    let lines: Vec<&str> = ended.out().lines().collect();
+    let (inner, outer) = (lines[0], lines[lines.len() - 1]);
+    assert_ne!(inner, outer);
+    let seen = eventually("the detached run", || {
+        std::fs::read_to_string(place.work("inner"))
+            .ok()
+            .filter(|s| s.ends_with('\n'))
+    });
+    assert_eq!(seen.trim(), inner);
+    assert!(!ended.err().contains("running inside"), "{ended:?}");
+}
+
+#[test]
+fn a_run_that_is_over_is_ignored() {
+    let place = Place::running();
+    let ended = place.run("echo $DIWORK_RUN").end();
+    let over = ended.out().trim().to_string();
+    for run in [&*over, "r-00000000", ""] {
+        let mut late = place.diwork();
+        late.args(["work", "echo $DIWORK_RUN"])
+            .env("DIWORK_RUN", run);
+        let ended = Client::start(late).end();
+        assert_eq!((ended.code, ended.err()), (Some(0), ""), "{run}");
+        assert_ne!(ended.out().trim(), run);
+    }
+}
+
+#[test]
+fn without_a_coordinator_a_nested_call_fails_like_any_other() {
+    let place = Place::running();
+    let script = format!("{WAIT_FOR_GO}; \"$diwork\" . 'touch ran' 2>err; echo $? >code");
+    let _client = outer(&place, &[], &script);
+    place.until_state("running");
+    place.end("coordinator", SIGKILL);
+    place.go();
+    let code = eventually("the code", || {
+        std::fs::read_to_string(place.work("code"))
+            .ok()
+            .filter(|s| s.ends_with('\n'))
+    });
+    assert_eq!(code, "125\n");
+    let err = std::fs::read_to_string(place.work("err")).unwrap();
+    assert!(err.contains("the coordinator is not running"), "{err}");
+    assert!(!place.work("ran").exists());
+}
+
+#[test]
+fn a_signal_to_the_nested_client_ends_only_its_command() {
+    let place = Place::running();
+    let script = "\"$diwork\" . 'trap \"echo cleaned; exit 3\" TERM; sleep 100 & echo $! >child; \
+                  echo $$ >pid; while :; do sleep 0.05; done' & echo $! >client; \
+                  wait $!; echo $?; touch after; until [ -e go ]; do sleep 0.05; done";
+    let client = outer(&place, &[], script);
+    let (command, child) = (place.process("pid"), place.process("child"));
+    let nested = place.process("client");
+    unsafe { libc::kill(nested.0, SIGTERM) };
+    eventually("what comes after it", || {
+        place.work("after").exists().then_some(())
+    });
+    assert!(!alive(command) && !alive(child));
+    place.go();
+    let ended = client.end();
+    assert_eq!((ended.code, ended.out()), (Some(0), "cleaned\n143\n"));
+    note(ended.err());
+}
+
+#[test]
+fn what_a_nested_command_leaves_behind_ends_with_it_or_with_the_outer_run() {
+    let place = Place::running();
+    // Nobody can have seen whose child the first one is.
+    let script = "\"$diwork\" . 'sleep 100 & echo $! >quick'; \
+                  \"$diwork\" . 'sleep 100 & echo $! >child; sleep 3'; touch after; \
+                  until [ -e go ]; do sleep 0.05; done";
+    let client = outer(&place, &[], script);
+    let (quick, child) = (place.process("quick"), place.process("child"));
+    eventually("what comes after it", || {
+        place.work("after").exists().then_some(())
+    });
+    assert!(!alive(child));
+    place.go();
+    let ended = client.end();
+    assert_eq!(ended.code, Some(0), "{ended:?}");
+    assert!(!alive(quick));
+}
+
+#[test]
+fn the_end_of_the_outer_run_ends_nested_commands() {
+    let place = Place::running();
+    let nested = "trap \"\" TERM; echo $$ >pid; while :; do sleep 0.05; done";
+    let client = outer(&place, &[], &format!("\"$diwork\" . '{nested}'"));
+    let command = place.process("pid");
+    client.signal(SIGINT);
+    assert_eq!(client.end().code, Some(130));
+    ends(command);
+}

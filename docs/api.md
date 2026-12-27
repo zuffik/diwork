@@ -89,7 +89,7 @@ The answer is a snapshot:
     "external":[]}],
  "runs":[
    {"run":"r-91bc04d2","project":"shop","dir":"/work/shop","id":"ios","kind":"build",
-    "state":"running","runner":"mac","weight":4,
+    "state":"running","runner":"mac","weight":4,"locks":["simulator"],
     "submitted_at":"2026-01-01T17:35:48Z","started_at":"2026-01-01T17:35:50Z"},
    {"run":"r-0c5e77a1","project":"game","dir":"/work/game","id":"build","kind":"build",
     "state":"queued","weight":4,"submitted_at":"2026-01-01T17:36:10Z",
@@ -124,6 +124,7 @@ ended within the last minute, in the order they were submitted:
 | `runner` | where it was assigned. Not there while it waits |
 | `runner_offline` | true when that runner is not connected, so nothing is known about how the run goes. Left out when false |
 | `weight` | how many slots it takes |
+| `locks` | the locks that it needs, and holds while it is active. Left out when empty |
 | `submitted_at`, `started_at` | times. `started_at` only once the command has started |
 | `waiting_for` | why a queued run has not started. A text for people |
 | `exit_code` | the code of the command, only when `state` is `finished`. 128+n when signal n ended it |
@@ -423,7 +424,7 @@ here, and the command does not wait for it.
 | `dir` | an absolute path, without symbolic links: two runs never share a directory, and the paths are compared as they are |
 | `project` | a name for people and for filters |
 | `command` | what `bash -c` runs |
-| `env` | the variables of the command, `PATH` too. The runner adds those from its own `runner.toml`, which win. Optional: without it, the command has only those and what bash sets by itself, nothing from the environment of the runner |
+| `env` | the variables of the command, `PATH` too. The runner adds those from its own `runner.toml`, which win. Optional: without it, the command has only those and what bash sets by itself, nothing from the environment of the runner. In any case it gets `DIWORK_RUN`, the id of the run |
 | `detach` | true: the run does not depend on this connection. Default false |
 | `force` | true: start it without regard to slots, load and other programs. Default false |
 | `max_wait_s` | cancel it if it has not started after this many seconds. Default: wait forever |
@@ -447,6 +448,9 @@ The task:
 
 `diwork` reads `diwork.toml` before it submits. The socket does not: `task` is used as
 it is.
+
+`submit` always queues. It is the program `diwork` that runs a command directly when it is
+called inside of a run, and the socket does not hear of that command.
 
 The variables in `env` never appear in a snapshot, an event or an answer. The
 coordinator keeps them on its disk until the command starts.

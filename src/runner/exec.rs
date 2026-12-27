@@ -57,7 +57,7 @@ pub struct Exit {
 
 pub struct Running {
     /// The main process, which also gives its number to its session and process
-    /// group.
+    /// group if it has its own.
     pub pid: i32,
     pub start: u64,
     /// Ends the run for the reason sent.
@@ -65,21 +65,29 @@ pub struct Running {
     pub done: oneshot::Receiver<Exit>,
 }
 
+/// Where the output of a command goes.
+pub enum Output {
+    /// To a log. The sender gets its length whenever it grows and is closed right
+    /// before the run is done.
+    Log(LogWriter, watch::Sender<u64>),
+    /// Straight to the stdout and stderr of this process, which is a part of a run
+    /// itself. The command stays in the process group of that run, so that it ends
+    /// with the run whatever happens to this process.
+    Inherited,
+}
+
 /// Runs the command of `s` in its directory. `env` is added to the variables of
-/// `s` and wins over them; nothing else is inherited. `grew` gets the length of
-/// the log whenever it grows and is closed right before the run is done.
-/// Processes get `grace` between SIGTERM and SIGKILL.
+/// `s` and wins over them; nothing else is inherited. Processes get `grace`
+/// between SIGTERM and SIGKILL.
 ///
 /// Blocks until the command runs, which takes long if its directory does not
 /// respond. Must be called within a tokio runtime.
-#[allow(clippy::too_many_arguments)]
 pub fn spawn(
     s: &Submit,
     setup: Option<&str>,
     env: &BTreeMap<String, String>,
     nice: i32,
-    log: LogWriter,
-    grew: watch::Sender<u64>,
+    output: Output,
     owned: Owned,
     grace: Duration,
 ) -> io::Result<Running> {
@@ -92,11 +100,16 @@ pub fn spawn(
     command.current_dir(&s.dir);
     command.env_clear().envs(&s.env).envs(env);
     let runner = std::process::id() as pid_t;
-    unsafe { command.pre_exec(move || prepare(runner, nice)) };
+    let own_group = matches!(output, Output::Log(..));
+    unsafe { command.pre_exec(move || prepare(runner, nice, own_group)) };
 
     // All that can fail is done before the command starts.
     let mut child_ended = signal(SignalKind::child())?;
-    let (child, out, err) = start(command).map_err(|e| {
+    let log = match output {
+        Output::Log(log, grew) => Some((log, grew)),
+        Output::Inherited => None,
+    };
+    let (child, pipes) = start(command, log.is_some()).map_err(|e| {
         let message = match s.dir.is_dir() {
             true => format!("cannot start bash: {e}"),
             false => format!("{} is not a directory", s.dir.display()),
@@ -104,7 +117,8 @@ pub fn spawn(
         io::Error::new(e.kind(), message)
     })?;
     let started = Instant::now();
-    let mut main = Main::new(child, owned)?;
+    let mut main = Main::new(child, own_group, owned)?;
+    let (out, err) = pipes.unzip();
 
     let (kill, mut kill_requests) = mpsc::channel(1);
     let (exited, done) = oneshot::channel();
@@ -133,7 +147,7 @@ pub fn spawn(
         let mut out = Pipe::new(out);
         let mut err = Pipe::new(err);
         let mut log = Log {
-            open: Some((log, grew)),
+            open: log,
             failure: None,
         };
         let (mut exit, all_read) = {
@@ -165,9 +179,9 @@ pub fn spawn(
 
 /// Between fork and exec, already in the directory of the command. Only plain
 /// system calls are allowed here.
-fn prepare(runner: pid_t, nice: i32) -> io::Result<()> {
+fn prepare(runner: pid_t, nice: i32, own_group: bool) -> io::Result<()> {
     // A new session also has a process group of its own, but no terminal.
-    if unsafe { libc::setsid() } == -1 {
+    if own_group && unsafe { libc::setsid() } == -1 {
         return Err(io::Error::last_os_error());
     }
     set_limits(nice)?;
@@ -217,18 +231,22 @@ pub(super) fn hold_starts() -> std::sync::MutexGuard<'static, ()> {
     STARTING.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Starts the command and returns the other ends of its stdout and stderr.
-fn start(mut command: Command) -> io::Result<(Child, Receiver, Receiver)> {
+/// Starts the command and returns the other ends of its stdout and stderr, unless it
+/// has those of this process.
+fn start(mut command: Command, piped: bool) -> io::Result<(Child, Option<(Receiver, Receiver)>)> {
     let _one_at_a_time = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
 
+    command.stdin(Stdio::null());
+    if !piped {
+        return Ok((command.spawn()?, None));
+    }
     let (out, out_writer) = io::pipe()?;
     let (err, err_writer) = io::pipe()?;
     let out = Receiver::from_owned_fd(out.into())?;
     let err = Receiver::from_owned_fd(err.into())?;
-    command.stdin(Stdio::null());
     command.stdout(out_writer).stderr(err_writer);
     // Our copies of the writing ends are closed along with `command`.
-    Ok((command.spawn()?, out, err))
+    Ok((command.spawn()?, Some((out, err))))
 }
 
 /// Decides how the run ended and ends its processes.
@@ -309,16 +327,18 @@ struct Main {
     child: Child,
     pid: i32,
     start: u64,
+    /// Whether all processes of its group are of the run.
+    own_group: bool,
     owned: Owned,
 }
 
 impl Main {
-    fn new(mut child: Child, owned: Owned) -> io::Result<Main> {
+    fn new(mut child: Child, own_group: bool, owned: Owned) -> io::Result<Main> {
         let pid = child.id() as i32;
         let Some(start) = procs::start_time(pid) else {
             let error = io::Error::other("the system does not say when the command started");
             // It is ours and not reaped, so the number is right.
-            unsafe { libc::kill(-pid, SIGKILL) };
+            unsafe { libc::kill(if own_group { -pid } else { pid }, SIGKILL) };
             child.wait()?;
             return Err(error);
         };
@@ -326,6 +346,7 @@ impl Main {
             child,
             pid,
             start,
+            own_group,
             owned,
         })
     }
@@ -347,9 +368,12 @@ impl Main {
     }
 
     async fn others(&self) -> Left {
-        let (main, owned) = (self.pid, self.owned.clone());
+        let (main, own_group, owned) = (self.pid, self.own_group, self.owned.clone());
         let look = move || {
-            let group = procs::group(main);
+            let group = match own_group {
+                true => procs::group(main),
+                false => Some(Vec::new()),
+            };
             let known = catch_unwind(AssertUnwindSafe(|| owned()));
             let is_all = group.is_some() && known.is_ok();
             let mut processes = group.unwrap_or_default();
@@ -400,9 +424,9 @@ impl Main {
         }
     }
 
-    /// Sends a signal to the process group and to those outside it, once to each.
+    /// Sends a signal to its own process group and to those outside it, once to each.
     fn signal(&self, signal: c_int, others: &[(i32, u64)]) {
-        let group_is_ours = is_same(self.pid, self.start);
+        let group_is_ours = self.own_group && is_same(self.pid, self.start);
         if group_is_ours {
             unsafe { libc::kill(-self.pid, signal) };
         }
@@ -427,15 +451,15 @@ pub(super) fn is_same(pid: i32, start: u64) -> bool {
 }
 
 struct Pipe {
-    /// None when all has been read.
+    /// None when all has been read, or there is nothing to read.
     end: Option<Receiver>,
     buffer: Vec<u8>,
 }
 
 impl Pipe {
-    fn new(end: Receiver) -> Pipe {
+    fn new(end: Option<Receiver>) -> Pipe {
         Pipe {
-            end: Some(end),
+            end,
             buffer: vec![0; MAX_RECORD],
         }
     }
@@ -470,7 +494,8 @@ async fn copy(out: &mut Pipe, err: &mut Pipe, log: &mut Log) {
 }
 
 struct Log {
-    /// The file, and who hears of its length. None once the run is done.
+    /// The file, and who hears of its length. None once the run is done, or when
+    /// there is no log.
     open: Option<(LogWriter, watch::Sender<u64>)>,
     /// Why writing failed. Output is thrown away after that, as after the end,
     /// because a command whose output nobody reads would hang.
@@ -517,7 +542,8 @@ mod tests {
         let owned: Owned = Arc::new(Vec::new);
         let grace = Duration::from_secs(1);
         let env = BTreeMap::new();
-        let running = spawn(&submit, None, &env, 0, log, grew, owned, grace);
+        let output = Output::Log(log, grew);
+        let running = spawn(&submit, None, &env, 0, output, owned, grace);
         let exit = running.unwrap().done.await.unwrap();
         assert_eq!((exit.code, exit.incomplete), (Some(7), true));
         let reason = exit.reason.unwrap();
@@ -553,7 +579,7 @@ mod tests {
                     }
                     libc::usleep(1000);
                 }
-                let error = match prepare(runner, 0) {
+                let error = match prepare(runner, 0, true) {
                     Ok(()) => 0,
                     Err(e) => e.raw_os_error().unwrap_or(-1),
                 };

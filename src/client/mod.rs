@@ -4,6 +4,7 @@
 
 pub mod events;
 pub mod existing;
+mod nested;
 mod print;
 pub mod run;
 pub mod status;
@@ -27,7 +28,7 @@ pub use print::Closed;
 
 use crate::cli::RunArgs;
 use crate::config::tasks::git_root;
-use crate::config::{load_runner, resolve};
+use crate::config::{RunnerConfig, load_runner, resolve};
 use crate::paths;
 use crate::proto::{ClientRequest, Request, Response, Snapshot, Submit};
 use crate::service::COORDINATOR;
@@ -203,8 +204,17 @@ pub fn socket() -> anyhow::Result<PathBuf> {
     Ok(paths::state_dir()?.join("diwork.sock"))
 }
 
+/// What is needed to have a command run.
+pub struct Prepared {
+    /// `Submit` or `Why`.
+    request: Request,
+    socket: PathBuf,
+    /// The settings of this machine.
+    machine: RunnerConfig,
+}
+
 /// Turns the arguments into a request and finds the socket to send it to.
-pub fn prepare(args: RunArgs) -> anyhow::Result<(Request, PathBuf)> {
+pub fn prepare(args: RunArgs) -> anyhow::Result<Prepared> {
     let socket = socket()?;
     let config = paths::config_dir()?;
     let dir = args.dir.display();
@@ -222,7 +232,7 @@ pub fn prepare(args: RunArgs) -> anyhow::Result<(Request, PathBuf)> {
         &args.overrides,
         &config.join("config.toml"),
     )?;
-    let runner = load_runner(&config.join("runner.toml"))
+    let machine = load_runner(&config.join("runner.toml"))
         .context("the settings of this machine are missing or wrong, see: diwork runner install")?;
     let (env, skipped) = environment(std::env::vars_os());
     if !skipped.is_empty() {
@@ -232,7 +242,7 @@ pub fn prepare(args: RunArgs) -> anyhow::Result<(Request, PathBuf)> {
         ));
     }
     let submit = Box::new(Submit {
-        origin: runner.name,
+        origin: machine.name.clone(),
         project: project(&dir),
         dir,
         command: args.command,
@@ -246,7 +256,11 @@ pub fn prepare(args: RunArgs) -> anyhow::Result<(Request, PathBuf)> {
         true => Request::Why(submit),
         false => Request::Submit(submit),
     };
-    Ok((request, socket))
+    Ok(Prepared {
+        request,
+        socket,
+        machine,
+    })
 }
 
 /// The variables that can be sent, and the names of the others.

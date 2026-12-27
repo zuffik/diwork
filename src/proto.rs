@@ -180,6 +180,9 @@ pub struct RunInfo {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub runner_offline: bool,
     pub weight: u32,
+    /// What it holds while it is active. Left out when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locks: Vec<String>,
     /// RFC 3339 in UTC, like every time here.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub submitted_at: String,
@@ -282,6 +285,8 @@ pub struct RunEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runner: Option<String>,
     pub weight: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locks: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub submitted_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -573,6 +578,7 @@ mod tests {
             runner: Some("box".into()),
             runner_offline: false,
             weight: 4,
+            locks: Vec::new(),
             submitted_at: String::new(),
             started_at: Some("2026-01-01T17:35:50Z".into()),
             waiting_for: None,
@@ -593,6 +599,7 @@ mod tests {
             kind: Kind::Build,
             runner: Some("box".into()),
             weight: 4,
+            locks: Vec::new(),
             exit_code: Some(0),
             duration_s: Some(253.1),
             waiting_for: None,

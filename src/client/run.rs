@@ -19,7 +19,7 @@ use tokio::sync::oneshot;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 use super::print::{self, Messages, Output, Printing, Room};
-use super::{Conn, Incoming, QUIET, RETRY, refusal, say};
+use super::{Conn, Incoming, Prepared, QUIET, RETRY, nested, refusal, say};
 use crate::cli::FAILED;
 use crate::proto::{Request, Response, RunId, RunInfo, RunState};
 
@@ -34,9 +34,25 @@ const HEARD_WITHIN: Duration = Duration::from_secs(10);
 const LEAVE_WITHIN: Duration = Duration::from_secs(20);
 
 /// Runs what was asked for and returns the exit code of the client.
-pub async fn run(request: Request, socket: PathBuf) -> anyhow::Result<i32> {
+pub async fn run(prepared: Prepared) -> anyhow::Result<i32> {
+    let Prepared {
+        request,
+        socket,
+        machine,
+    } = prepared;
     // A signal still ends the client by itself: there is nothing to clean up.
     let mut conn = Conn::open_or_start(&socket).await?;
+    if let Request::Submit(submit) | Request::Why(submit) = &request
+        && let Some(outer) = nested::outer(&mut conn, submit, &machine).await?
+    {
+        // Nothing of the coordinator is needed any more, and it may restart.
+        drop(conn);
+        return match request {
+            Request::Submit(submit) => nested::run(*submit, &outer, &machine).await,
+            Request::Why(submit) => nested::why(&submit, &outer, &machine),
+            _ => unreachable!("checked above"),
+        };
+    }
     let detach = match &request {
         Request::Submit(submit) => submit.detach,
         _ => return why(conn, request).await,
@@ -572,12 +588,12 @@ impl Follower {
 }
 
 /// The signals that ask the client to end.
-struct Signals(Vec<(c_int, Signal)>);
+pub(super) struct Signals(Vec<(c_int, Signal)>);
 
 impl Signals {
     /// Leaves out those that were ignored when the client was started, as `nohup`
     /// does: a command run directly would ignore them too.
-    fn new() -> io::Result<Signals> {
+    pub(super) fn new() -> io::Result<Signals> {
         let heeded = [SIGINT, SIGTERM, SIGHUP]
             .into_iter()
             .filter(|&s| !is_ignored(s));
@@ -585,7 +601,7 @@ impl Signals {
         heeded.map(listen).collect::<io::Result<_>>().map(Signals)
     }
 
-    async fn next(&mut self) -> c_int {
+    pub(super) async fn next(&mut self) -> c_int {
         poll_fn(|context| {
             for (number, signal) in &mut self.0 {
                 if signal.poll_recv(context).is_ready() {
@@ -631,6 +647,7 @@ mod tests {
             exit_code,
             duration_s: None,
             runner_offline: false,
+            locks: Vec::new(),
             reason: reason.map(Into::into),
         }
     }

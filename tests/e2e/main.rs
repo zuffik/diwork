@@ -4,6 +4,7 @@
 
 mod commands;
 mod harness;
+mod nested;
 mod service;
 
 use std::ffi::OsString;
@@ -14,7 +15,7 @@ use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt;
 use std::time::{Duration, Instant};
 
-use harness::{Client, MOMENT, Place, alive, canonical, ends, eventually};
+use harness::{Client, MOMENT, Place, alive, binary, canonical, ends, eventually};
 use libc::{SIGHUP, SIGINT, SIGKILL, SIGTERM};
 use serde_json::{Value, json};
 
@@ -61,7 +62,10 @@ fn the_command_gets_the_environment_of_the_client_and_nothing_of_ours() {
     let ours = Client::start(ours).end();
     assert_eq!(ours.code, Some(0));
     // The services have DIWORK_TEST_PROCS, sockets and locks.
-    assert_eq!(ours.out(), direct.out());
+    let run = place.runs()[0]["run"].as_str().unwrap().to_string();
+    let added = format!("DIWORK_RUN={run}\n");
+    assert_eq!(ours.out().replacen(&added, "", 1), direct.out());
+    assert!(ours.out().contains(&added));
     let err = ours.err();
     assert_eq!(err.matches("diwork: ").count(), 1, "{err}");
     assert!(err.contains("NOT_TEXT") && !err.contains("s3cr3t"), "{err}");
