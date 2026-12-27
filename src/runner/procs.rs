@@ -100,6 +100,13 @@ pub fn start_time(pid: i32) -> Option<u64> {
     os::start_time(pid)
 }
 
+/// The running processes of this user in a process group: pid and start time.
+/// None when the system does not say.
+pub fn group(pgid: i32) -> Option<Vec<(i32, u64)>> {
+    let members = os::list()?.into_iter().filter(|p| p.pgid == pgid);
+    Some(members.map(|p| (p.pid, p.start)).collect())
+}
+
 /// For tests: a JSON array of `Proc`, read again for every snapshot. No file
 /// means no processes.
 pub struct FakeProcs(pub PathBuf);

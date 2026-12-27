@@ -1,0 +1,502 @@
+//! Real commands, started and ended the way the runner does it.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use diwork::config::{Kind, TaskSpec};
+use diwork::proto::{Stream, Submit};
+use diwork::runner::exec::{Exit, Running, spawn};
+use diwork::runner::procs::{group, start_time};
+use diwork::runner::runlog::{LogWriter, read_from};
+use tokio::sync::watch;
+
+const GRACE: Duration = Duration::from_secs(1);
+/// Ends a test that hangs. Far above what any of them needs.
+const PATIENCE: Duration = Duration::from_secs(30);
+
+type Pids = Arc<Mutex<Vec<(i32, u64)>>>;
+
+/// One run in its own directory. Kills everything it knows of when dropped.
+struct Run {
+    dir: tempfile::TempDir,
+    submit: Submit,
+    setup: Option<String>,
+    runner_env: BTreeMap<String, String>,
+    nice: i32,
+    grace: Duration,
+    /// What the runner knows about the run besides its process group.
+    owned: Pids,
+    /// Everything to clean up: main processes, whose group goes too, and others.
+    started: Vec<(i32, u64)>,
+    grew: watch::Receiver<u64>,
+}
+
+impl Run {
+    fn new(command: &str) -> Run {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let submit = Submit {
+            origin: "here".into(),
+            dir: dir.path().to_path_buf(),
+            project: "project".into(),
+            command: command.into(),
+            task: TaskSpec {
+                id: "task".into(),
+                kind: Kind::Other,
+                weight: 1,
+                weight_on: BTreeMap::new(),
+                needs: BTreeSet::new(),
+                prefer: Vec::new(),
+                on: None,
+                locks: Vec::new(),
+                timeout: Duration::from_secs(3600),
+                keep_children: false,
+                described: true,
+            },
+            env: BTreeMap::from([("PATH".into(), "/usr/bin:/bin:/usr/sbin:/sbin".into())]),
+            detach: false,
+            force: false,
+            max_wait_s: None,
+        };
+        Run {
+            dir,
+            submit,
+            setup: None,
+            runner_env: BTreeMap::new(),
+            nice: 0,
+            grace: GRACE,
+            owned: Pids::default(),
+            started: Vec::new(),
+            grew: watch::channel(0).1,
+        }
+    }
+
+    fn log(&self) -> PathBuf {
+        self.dir.path().join("log")
+    }
+
+    async fn start(&mut self) -> Running {
+        let log = LogWriter::create(&self.log()).unwrap();
+        self.start_with(log).await.unwrap()
+    }
+
+    async fn start_with(&mut self, log: LogWriter) -> std::io::Result<Running> {
+        let (grew, seen) = watch::channel(0);
+        self.grew = seen;
+        let owned = self.owned.clone();
+        let running = spawn(
+            &self.submit,
+            self.setup.as_deref(),
+            &self.runner_env,
+            self.nice,
+            log,
+            grew,
+            Arc::new(move || owned.lock().unwrap().clone()),
+            self.grace,
+        )
+        .await?;
+        self.started.push((running.pid, running.start));
+        Ok(running)
+    }
+
+    async fn finish(&mut self) -> Exit {
+        let running = self.start().await;
+        end(running).await
+    }
+
+    /// Waits for a process to write its pid to a file, and will clean it up.
+    async fn child(&mut self, file: &str) -> (i32, u64) {
+        let path = self.dir.path().join(file);
+        let pid = eventually(|| std::fs::read_to_string(&path).ok()?.trim().parse().ok()).await;
+        let child = (pid, start_time(pid).unwrap());
+        self.started.push(child);
+        child
+    }
+
+    /// All of the output, stdout and stderr.
+    fn output(&self) -> (Vec<u8>, Vec<u8>) {
+        output(&self.log())
+    }
+
+    fn stdout(&self) -> String {
+        String::from_utf8(self.output().0).unwrap()
+    }
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        for &(pid, start) in &self.started {
+            let mut left = group(pid).unwrap_or_default();
+            // The number may belong to somebody else once the run is over.
+            left.retain(|member| self.started.contains(member) || start_time(pid) == Some(start));
+            left.push((pid, start));
+            for (pid, start) in left {
+                if pid > 1 && start_time(pid) == Some(start) {
+                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                }
+            }
+        }
+    }
+}
+
+fn output(log: &Path) -> (Vec<u8>, Vec<u8>) {
+    let (mut out, mut err, mut offset) = (Vec::new(), Vec::new(), 0);
+    loop {
+        let (records, next) = read_from(log, offset, 256 * 1024).unwrap();
+        if records.is_empty() {
+            return (out, err);
+        }
+        for record in records {
+            let data = STANDARD.decode(&record.data_b64).unwrap();
+            assert!(data.len() <= 64 * 1024);
+            match record.stream {
+                Stream::Out => out.extend(data),
+                Stream::Err => err.extend(data),
+            }
+        }
+        offset = next;
+    }
+}
+
+async fn end(running: Running) -> Exit {
+    let done = tokio::time::timeout(PATIENCE, running.done).await;
+    done.expect("the run hangs").unwrap()
+}
+
+async fn eventually<T>(mut look: impl FnMut() -> Option<T>) -> T {
+    let begin = Instant::now();
+    loop {
+        if let Some(found) = look() {
+            return found;
+        }
+        assert!(begin.elapsed() < PATIENCE, "it never happened");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// One that has ended may wait for a moment until the system reaps it.
+async fn gone(process: (i32, u64)) {
+    eventually(|| (start_time(process.0) != Some(process.1)).then_some(())).await;
+}
+
+fn alive(process: (i32, u64)) -> bool {
+    start_time(process.0) == Some(process.1)
+}
+
+/// Runs perl code in a session of its own, away from the run's process group.
+fn in_own_session(code: &str) -> String {
+    format!(
+        "perl -MPOSIX -e 'exit if fork; POSIX::setsid(); {code} \
+         open F, \">pid.new\"; print F $$; close F; rename \"pid.new\", \"pid\"; sleep 60'"
+    )
+}
+
+#[tokio::test]
+async fn exit_code_is_passed_through() {
+    let mut run = Run::new("exit 7");
+    let exit = run.finish().await;
+    assert_eq!((exit.code, exit.reason), (Some(7), None));
+    assert!(exit.duration < PATIENCE);
+}
+
+#[tokio::test]
+async fn signal_becomes_128_plus_n() {
+    let exit = Run::new("kill -9 $$").finish().await;
+    assert_eq!((exit.code, exit.reason), (Some(137), None));
+}
+
+#[tokio::test]
+async fn stdout_and_stderr_are_separate_and_binary_safe() {
+    let mut run = Run::new(
+        "printf '\\377\\000a'; printf 'e\\376' >&2; \
+         perl -e 'print pack(\"N*\", 0..1310719)'; printf 'end' >&2",
+    );
+    assert_eq!(run.finish().await.code, Some(0));
+    let mut expected = b"\xff\0a".to_vec();
+    expected.extend((0..1310719u32 + 1).flat_map(u32::to_be_bytes));
+    let (out, err) = run.output();
+    assert_eq!(out.len(), 3 + 5 * 1024 * 1024);
+    assert!(out == expected);
+    assert_eq!(err, b"e\xfeend");
+    // The last length announced is the whole file.
+    let len = std::fs::metadata(run.log()).unwrap().len();
+    assert_eq!(*run.grew.borrow(), len);
+}
+
+#[tokio::test]
+async fn output_can_be_read_while_the_command_runs() {
+    let mut run = Run::new("echo first; until [ -e go ]; do sleep 0.05; done; echo second");
+    let running = run.start().await;
+    let grew = tokio::time::timeout(PATIENCE, run.grew.wait_for(|len| *len > 0)).await;
+    let len = *grew.unwrap().unwrap();
+    let (records, next) = read_from(&run.log(), 0, u32::MAX).unwrap();
+    assert_eq!((records.len(), next), (1, len));
+    assert_eq!(run.stdout(), "first\n");
+    std::fs::write(run.dir.path().join("go"), "").unwrap();
+    assert_eq!(end(running).await.code, Some(0));
+    assert_eq!(run.stdout(), "first\nsecond\n");
+}
+
+#[tokio::test]
+async fn background_child_holding_stdout_does_not_delay_the_end() {
+    let mut run =
+        Run::new("sleep 60 & echo $! > pid; until [ -e go ]; do sleep 0.05; done; echo x");
+    let running = run.start().await;
+    let child = run.child("pid").await;
+    let begin = Instant::now();
+    std::fs::write(run.dir.path().join("go"), "").unwrap();
+    let exit = end(running).await;
+    assert_eq!((exit.code, exit.reason), (Some(0), None));
+    assert!(begin.elapsed() < Duration::from_secs(5));
+    gone(child).await;
+    assert_eq!(run.stdout(), "x\n");
+}
+
+#[tokio::test]
+async fn an_unknown_process_holding_stdout_delays_the_end_only_shortly() {
+    // It leaves the group and nobody tells `owned` about it.
+    let mut run = Run::new(&format!(
+        "{}; until [ -e pid ]; do sleep 0.05; done; echo x",
+        in_own_session("")
+    ));
+    let running = run.start().await;
+    let child = run.child("pid").await;
+    let begin = Instant::now();
+    let exit = end(running).await;
+    assert_eq!((exit.code, exit.reason), (Some(0), None));
+    assert!(begin.elapsed() < Duration::from_secs(5));
+    assert!(alive(child));
+    assert_eq!(run.stdout(), "x\n");
+}
+
+#[tokio::test]
+async fn keep_children_leaves_it_alive() {
+    // The child still writes after the end of the run, which must not kill it.
+    let mut run = Run::new(
+        "(until [ -e go ]; do sleep 0.05; done; echo late; echo late; echo yes > wrote; \
+         exec sleep 60) & echo $! > pid; echo x",
+    );
+    run.submit.task.keep_children = true;
+    let running = run.start().await;
+    let child = run.child("pid").await;
+    let exit = end(running).await;
+    assert_eq!((exit.code, exit.reason), (Some(0), None));
+    assert!(alive(child));
+    std::fs::write(run.dir.path().join("go"), "").unwrap();
+    let wrote = run.dir.path().join("wrote");
+    eventually(|| wrote.exists().then_some(())).await;
+    assert!(alive(child));
+    assert_eq!(run.stdout(), "x\n");
+}
+
+#[tokio::test]
+async fn keep_children_does_not_apply_to_a_cancelled_run() {
+    let mut run = Run::new("sleep 60 & echo $! > pid; wait");
+    run.submit.task.keep_children = true;
+    let running = run.start().await;
+    let child = run.child("pid").await;
+    running.kill.send("cancelled".into()).await.unwrap();
+    let exit = end(running).await;
+    assert_eq!((exit.code, exit.reason), (None, Some("cancelled".into())));
+    gone(child).await;
+}
+
+#[tokio::test]
+async fn child_in_its_own_session_is_killed_when_owned() {
+    let mut run = Run::new(&format!(
+        "{}; until [ -e go ]; do sleep 0.05; done",
+        in_own_session("")
+    ));
+    let running = run.start().await;
+    let child = run.child("pid").await;
+    run.owned.lock().unwrap().push(child);
+    std::fs::write(run.dir.path().join("go"), "").unwrap();
+    let exit = end(running).await;
+    assert_eq!((exit.code, exit.reason), (Some(0), None));
+    gone(child).await;
+}
+
+#[tokio::test]
+async fn a_process_that_got_the_pid_of_an_owned_one_is_left_alone() {
+    let mut run = Run::new("true");
+    let mut other = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let pid = other.id() as i32;
+    let start = start_time(pid).unwrap();
+    let me = std::process::id() as i32;
+    // Numbers that must never get a signal, whatever the caller says.
+    let mut owned = vec![(pid, start - 1), (0, 0), (-1, 0), (-pid, start)];
+    owned.push((me, start_time(me).unwrap()));
+    run.owned.lock().unwrap().extend(owned);
+    let exit = run.finish().await;
+    let state = other.try_wait();
+    other.kill().unwrap();
+    other.wait().unwrap();
+    assert_eq!((exit.code, exit.reason), (Some(0), None));
+    assert!(exit.duration < GRACE);
+    assert_eq!(state.unwrap(), None);
+}
+
+#[tokio::test]
+async fn term_ignoring_child_gets_sigkill_after_10s() {
+    let mut run = Run::new(
+        "(trap '' TERM; echo $$ > ready; while :; do sleep 0.1; done) & echo $! > pid; until [ -e ready ]; do sleep 0.05; done",
+    );
+    let running = run.start().await;
+    let child = run.child("pid").await;
+    let begin = Instant::now();
+    let exit = end(running).await;
+    assert_eq!((exit.code, exit.reason), (Some(0), None));
+    assert!(begin.elapsed() >= GRACE, "{:?}", begin.elapsed());
+    gone(child).await;
+}
+
+#[tokio::test]
+async fn a_process_that_appears_while_ending_is_killed_too() {
+    // On SIGTERM it starts another one, which ignores the signal and leaves the group.
+    let late = in_own_session("$SIG{TERM} = \"IGNORE\";");
+    let mut run = Run::new(&format!(
+        "trap '{}' TERM; echo > ready; while :; do sleep 0.05; done",
+        late.replace('\'', r"'\''")
+    ));
+    run.grace = Duration::from_secs(3);
+    let running = run.start().await;
+    let ready = run.dir.path().join("ready");
+    eventually(|| ready.exists().then_some(())).await;
+    running.kill.send("cancelled".into()).await.unwrap();
+    let child = run.child("pid").await;
+    run.owned.lock().unwrap().push(child);
+    let exit = end(running).await;
+    assert_eq!((exit.code, exit.reason), (None, Some("cancelled".into())));
+    gone(child).await;
+}
+
+#[tokio::test]
+async fn a_command_may_clean_up_after_sigterm() {
+    let mut run = Run::new(
+        "trap 'sleep 0.3; echo cleaned; exit 3' TERM; echo > ready; while :; do sleep 0.05; done",
+    );
+    let running = run.start().await;
+    let ready = run.dir.path().join("ready");
+    eventually(|| ready.exists().then_some(())).await;
+    running.kill.send("cancelled".into()).await.unwrap();
+    let exit = end(running).await;
+    assert_eq!((exit.code, exit.reason), (None, Some("cancelled".into())));
+    assert_eq!(run.stdout(), "cleaned\n");
+}
+
+#[tokio::test]
+async fn timeout_ends_with_reason_timeout() {
+    let mut run = Run::new("echo x; sleep 60; echo y");
+    run.submit.task.timeout = Duration::from_millis(500);
+    let running = run.start().await;
+    let main = (running.pid, running.start);
+    let exit = end(running).await;
+    assert_eq!((exit.code, exit.reason), (None, Some("timeout".into())));
+    assert!(exit.duration >= Duration::from_millis(500));
+    assert!(!alive(main));
+    assert_eq!(run.stdout(), "x\n");
+}
+
+#[tokio::test]
+async fn a_command_that_ended_before_the_kill_keeps_its_code() {
+    let mut run = Run::new("exit 7");
+    let running = run.start().await;
+    // This thread also runs the run, so it cannot notice the end by itself yet.
+    std::thread::sleep(Duration::from_millis(500));
+    running.kill.try_send("cancelled".into()).unwrap();
+    let exit = end(running).await;
+    assert_eq!((exit.code, exit.reason), (Some(7), None));
+}
+
+#[tokio::test]
+async fn a_run_nobody_can_kill_any_more_still_ends_by_itself() {
+    let mut run = Run::new("sleep 0.3; exit 7");
+    let Running { kill, done, .. } = run.start().await;
+    drop(kill);
+    let exit = tokio::time::timeout(PATIENCE, done).await.unwrap().unwrap();
+    assert_eq!((exit.code, exit.reason), (Some(7), None));
+}
+
+#[tokio::test]
+async fn file_limit_is_at_least_10240() {
+    let limit = |new: Option<libc::rlim_t>| unsafe {
+        let mut limit = std::mem::zeroed::<libc::rlimit>();
+        assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+        let before = limit.rlim_cur;
+        if let Some(new) = new {
+            limit.rlim_cur = new;
+            assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+        }
+        before
+    };
+    let mut run = Run::new("ulimit -n");
+    // For the whole test process, so not lower than the other tests need.
+    let before = limit(Some(256));
+    let running = run.start().await;
+    limit(Some(before));
+    assert_eq!(end(running).await.code, Some(0));
+    let given: u64 = run.stdout().trim().parse().unwrap();
+    assert!(given >= 10240, "{given}");
+}
+
+#[tokio::test]
+async fn nice_lowers_the_priority() {
+    let mut run = Run::new("ps -o nice= -p $$");
+    run.nice = 5;
+    assert_eq!(run.finish().await.code, Some(0));
+    let own = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+    assert_eq!(run.stdout().trim(), (own + 5).to_string());
+}
+
+#[tokio::test]
+async fn stdin_is_empty_and_setup_runs_before_the_command() {
+    let mut run = Run::new("cat; echo \"$greeting\"; pwd -P");
+    // As written in a config file, with a comment and a newline at the end.
+    run.setup = Some("greeting=hello # for the command\n".into());
+    assert_eq!(run.finish().await.code, Some(0));
+    let dir = run.dir.path().canonicalize().unwrap();
+    assert_eq!(run.stdout(), format!("hello\n{}\n", dir.display()));
+}
+
+#[tokio::test]
+async fn missing_directory_is_an_error_not_a_hang() {
+    let mut run = Run::new("true");
+    run.submit.dir = run.dir.path().join("missing");
+    let log = LogWriter::create(&run.log()).unwrap();
+    let started = tokio::time::timeout(PATIENCE, run.start_with(log)).await;
+    let error = started.unwrap().err().unwrap();
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    assert!(error.to_string().contains("missing"), "{error}");
+}
+
+#[tokio::test]
+async fn submit_env_is_used_and_runner_env_overrides_it() {
+    let mut run = Run::new("env");
+    run.submit.env.insert("BOTH".into(), "submit".into());
+    run.submit.env.insert("SUBMIT".into(), "1".into());
+    run.runner_env.insert("BOTH".into(), "runner".into());
+    run.runner_env.insert("RUNNER".into(), "2".into());
+    assert_eq!(run.finish().await.code, Some(0));
+    let output = run.stdout();
+    // bash adds a few of its own, and macOS one more.
+    let added = [
+        "PATH",
+        "PWD",
+        "OLDPWD",
+        "SHLVL",
+        "_",
+        "__CF_USER_TEXT_ENCODING",
+    ];
+    let mut given: Vec<&str> = output
+        .lines()
+        .filter(|line| !added.contains(&line.split('=').next().unwrap()))
+        .collect();
+    given.sort();
+    assert_eq!(given, ["BOTH=runner", "RUNNER=2", "SUBMIT=1"]);
+}

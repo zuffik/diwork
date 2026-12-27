@@ -1,0 +1,467 @@
+//! Starts the command of a run, keeps its output and ends everything it started.
+
+use std::collections::BTreeMap;
+use std::io;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::pin::pin;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use libc::{SIGKILL, SIGTERM, c_int, rlim_t};
+use tokio::io::AsyncReadExt;
+use tokio::net::unix::pipe::Receiver;
+use tokio::signal::unix::{Signal, SignalKind, signal};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::{Instant, sleep, timeout};
+
+use crate::proto::{Stream, Submit};
+use crate::runner::procs;
+use crate::runner::runlog::{LogWriter, MAX_RECORD};
+
+/// The open files a command may have, if the system allows that many. A service
+/// started by launchd gets 256, which is too few for a build.
+const OPEN_FILES: rlim_t = 65536;
+/// A process may outlive a run unseen and hold its output open. So after the end
+/// the output is read only this much longer.
+const READ_REST: Duration = Duration::from_secs(2);
+/// How often to look whether processes that got a signal are gone.
+const LOOK_EVERY: Duration = Duration::from_millis(50);
+/// Even SIGKILL cannot end a process stuck in the system. The run ends without
+/// it after this long.
+const KILL_PATIENCE: Duration = Duration::from_secs(5);
+
+/// Gives the living processes known to belong to a run: pid and start time.
+/// Every call looks again. It may block.
+pub type Owned = Arc<dyn Fn() -> Vec<(i32, u64)> + Send + Sync>;
+
+/// How a run ended.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Exit {
+    /// 128+n after signal n. None when the run was killed.
+    pub code: Option<i32>,
+    /// Why the run was killed, and what went wrong with it on our side.
+    pub reason: Option<String>,
+    /// How long the command ran.
+    pub duration: Duration,
+}
+
+pub struct Running {
+    /// The main process, which also gives its number to the process group.
+    pub pid: i32,
+    pub start: u64,
+    /// Ends the run for the reason sent.
+    pub kill: mpsc::Sender<String>,
+    pub done: oneshot::Receiver<Exit>,
+}
+
+/// Runs the command of `s` in its directory. `env` is added to the variables of
+/// `s` and wins over them; nothing else is inherited. `grew` gets the length of
+/// the log whenever it grows. Processes get `grace` between SIGTERM and SIGKILL.
+#[allow(clippy::too_many_arguments)]
+pub async fn spawn(
+    s: &Submit,
+    setup: Option<&str>,
+    env: &BTreeMap<String, String>,
+    nice: i32,
+    log: LogWriter,
+    grew: watch::Sender<u64>,
+    owned: Owned,
+    grace: Duration,
+) -> io::Result<Running> {
+    let mut command = Command::new("bash");
+    command.arg("-c").arg(match setup {
+        // Not a `;`, which breaks after a comment or a newline.
+        Some(setup) => format!("{setup}\n{}", s.command),
+        None => s.command.clone(),
+    });
+    command.current_dir(&s.dir);
+    command.env_clear().envs(&s.env).envs(env);
+    command.process_group(0);
+    unsafe { command.pre_exec(move || set_limits(nice)) };
+
+    // All that can fail is done before the command starts.
+    let mut child_ended = signal(SignalKind::child())?;
+    let (child, out, err) = start(command).map_err(|e| {
+        if s.dir.is_dir() {
+            return e;
+        }
+        let message = format!("{} is not a directory", s.dir.display());
+        io::Error::new(e.kind(), message)
+    })?;
+    let started = Instant::now();
+    let mut main = Main::new(child, owned)?;
+
+    let (kill, mut kill_requests) = mpsc::channel(1);
+    let (exited, done) = oneshot::channel();
+    let running = Running {
+        pid: main.pid,
+        start: main.start,
+        kill,
+        done,
+    };
+    let limit = s.task.timeout;
+    let keep_children = s.task.keep_children;
+
+    tokio::spawn(async move {
+        let end = async {
+            let killed = tokio::select! {
+                biased;
+                _ = main.ended(&mut child_ended) => None,
+                Some(reason) = kill_requests.recv() => Some(reason),
+                _ = sleep(limit.saturating_sub(started.elapsed())) => Some("timeout".to_string()),
+            };
+            // One is enough: whoever sends another must not wait for us.
+            drop(kill_requests);
+            end_run(&mut main, killed, started, keep_children, grace).await
+        };
+
+        let mut out = Pipe::new(out);
+        let mut err = Pipe::new(err);
+        let mut log = Log {
+            writer: Some(log),
+            grew,
+            failure: None,
+        };
+        let (mut exit, all_read) = {
+            let mut copy = pin!(copy(&mut out, &mut err, &mut log));
+            let mut end = pin!(end);
+            let mut all_read = false;
+            let exit = loop {
+                tokio::select! {
+                    exit = &mut end => break exit,
+                    _ = &mut copy, if !all_read => all_read = true,
+                }
+            };
+            all_read = all_read || timeout(READ_REST, copy).await.is_ok();
+            (exit, all_read)
+        };
+        // Closes the file.
+        log.writer = None;
+        exit.reason = join(exit.reason, log.failure.take());
+        // Nobody may be interested any more.
+        let _ = exited.send(exit);
+
+        if keep_children && !all_read {
+            // Writing to a closed pipe would kill the children that were kept.
+            copy(&mut out, &mut err, &mut log).await;
+        }
+    });
+    Ok(running)
+}
+
+/// Between fork and exec, where only plain system calls are allowed.
+fn set_limits(nice: i32) -> io::Result<()> {
+    unsafe {
+        let mut limit: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        limit.rlim_cur = limit.rlim_max.min(OPEN_FILES);
+        if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Fails for a negative value without the right to it. The command can
+        // run all the same.
+        libc::nice(nice);
+    }
+    Ok(())
+}
+
+/// Starts the command and returns the other ends of its stdout and stderr.
+fn start(mut command: Command) -> io::Result<(Child, Receiver, Receiver)> {
+    // On macOS a new pipe is for a moment inherited by whatever starts just then,
+    // so two commands must not start at once: one would hold the pipes of the
+    // other open.
+    static STARTING: Mutex<()> = Mutex::new(());
+    let _one_at_a_time = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
+
+    let (out, out_writer) = io::pipe()?;
+    let (err, err_writer) = io::pipe()?;
+    let out = Receiver::from_owned_fd(out.into())?;
+    let err = Receiver::from_owned_fd(err.into())?;
+    command.stdin(Stdio::null());
+    command.stdout(out_writer).stderr(err_writer);
+    // Our copies of the writing ends are closed along with `command`.
+    Ok((command.spawn()?, out, err))
+}
+
+/// Decides how the run ended and ends its processes.
+async fn end_run(
+    main: &mut Main,
+    mut killed: Option<String>,
+    started: Instant,
+    keep_children: bool,
+    grace: Duration,
+) -> Exit {
+    let mut duration = started.elapsed();
+    let mut left = 0;
+    if killed.is_some() || !keep_children {
+        let others = main.others().await;
+        // The command may have ended by itself in the meantime.
+        if main.has_ended() {
+            killed = None;
+        }
+        if killed.is_some() || !keep_children {
+            left = main.end_all(others, grace).await;
+        }
+    }
+    if killed.is_some() {
+        duration = started.elapsed();
+    }
+    let left = (left > 0).then(|| format!("{left} of its processes could not be ended"));
+    // Only now, because until then nobody else can get its number.
+    let (code, unknown) = match main.child.wait() {
+        Ok(status) => (Some(exit_code(status)), None),
+        Err(e) => (None, Some(format!("its exit code is not known: {e}"))),
+    };
+    Exit {
+        code: code.filter(|_| killed.is_none()),
+        reason: join(join(killed, left), unknown),
+        duration,
+    }
+}
+
+fn exit_code(status: ExitStatus) -> i32 {
+    let by_signal = || 128 + status.signal().unwrap_or(0);
+    status.code().unwrap_or_else(by_signal)
+}
+
+fn join(a: Option<String>, b: Option<String>) -> Option<String> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+        (a, b) => a.or(b),
+    }
+}
+
+/// The main process of a run. It is not reaped until `child.wait()`, so that no
+/// other process or group can get its number.
+struct Main {
+    child: Child,
+    pid: i32,
+    start: u64,
+    owned: Owned,
+}
+
+impl Main {
+    fn new(mut child: Child, owned: Owned) -> io::Result<Main> {
+        let pid = child.id() as i32;
+        let Some(start) = procs::start_time(pid) else {
+            let error = io::Error::other("the system does not say when the command started");
+            // It is ours and not reaped, so the number is right.
+            unsafe { libc::kill(-pid, SIGKILL) };
+            child.wait()?;
+            return Err(error);
+        };
+        Ok(Main {
+            child,
+            pid,
+            start,
+            owned,
+        })
+    }
+
+    async fn ended(&self, child_ended: &mut Signal) {
+        while !self.has_ended() {
+            child_ended.recv().await;
+        }
+    }
+
+    fn has_ended(&self) -> bool {
+        unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+            let result = libc::waitid(libc::P_PID, self.pid as _, &mut info, options);
+            // It fails only when there is no such child any more.
+            result != 0 || info.si_signo != 0
+        }
+    }
+
+    /// The living processes of the run except the main one. None when the
+    /// system does not say.
+    async fn others(&self) -> Option<Vec<(i32, u64)>> {
+        let (main, owned) = (self.pid, self.owned.clone());
+        let look = move || {
+            let mut found = procs::group(main)?;
+            found.extend(owned());
+            found.sort();
+            found.dedup();
+            found.retain(|&(pid, start)| pid != main && may_signal(pid) && is_same(pid, start));
+            Some(found)
+        };
+        tokio::task::spawn_blocking(look).await.ok()?
+    }
+
+    /// Ends all processes of the run, `others` among them. Returns how many are
+    /// still there.
+    async fn end_all(&self, others: Option<Vec<(i32, u64)>>, grace: Duration) -> usize {
+        if self.has_ended() && others.as_ref().is_some_and(Vec::is_empty) {
+            return 0;
+        }
+        // What starts from now on may be cleaning up, so it gets no SIGTERM.
+        self.signal(SIGTERM, &others.unwrap_or_default());
+        let gone = async {
+            loop {
+                sleep(LOOK_EVERY).await;
+                if self.has_ended() && self.others().await.is_some_and(|o| o.is_empty()) {
+                    return;
+                }
+            }
+        };
+        if timeout(grace, gone).await.is_ok() {
+            return 0;
+        }
+
+        let begin = Instant::now();
+        loop {
+            // Again each time, for those that started in between.
+            let others = self.others().await;
+            let ended = self.has_ended();
+            if ended && others.as_ref().is_some_and(Vec::is_empty) {
+                return 0;
+            }
+            let others = others.unwrap_or_default();
+            // Without its main process ended, a run is not over.
+            if ended && begin.elapsed() > KILL_PATIENCE {
+                return others.len();
+            }
+            self.signal(SIGKILL, &others);
+            sleep(LOOK_EVERY).await;
+        }
+    }
+
+    /// Sends a signal to the process group and to those outside it, once to each.
+    fn signal(&self, signal: c_int, others: &[(i32, u64)]) {
+        let group_is_ours = is_same(self.pid, self.start);
+        if group_is_ours {
+            unsafe { libc::kill(-self.pid, signal) };
+        }
+        for &(pid, start) in others.iter().chain([&(self.pid, self.start)]) {
+            let in_group = || group_is_ours && unsafe { libc::getpgid(pid) } == self.pid;
+            // The last look is right before the signal.
+            if may_signal(pid) && !in_group() && is_same(pid, start) {
+                unsafe { libc::kill(pid, signal) };
+            }
+        }
+    }
+}
+
+/// 0, 1 and negative numbers mean more than one process, or the whole system.
+fn may_signal(pid: i32) -> bool {
+    pid > 1 && pid != std::process::id() as i32
+}
+
+/// Whether the pid still belongs to the process that started at that time.
+fn is_same(pid: i32, start: u64) -> bool {
+    procs::start_time(pid) == Some(start)
+}
+
+struct Pipe {
+    /// None when all has been read.
+    end: Option<Receiver>,
+    buffer: Vec<u8>,
+}
+
+impl Pipe {
+    fn new(end: Receiver) -> Pipe {
+        Pipe {
+            end: Some(end),
+            buffer: vec![0; MAX_RECORD],
+        }
+    }
+
+    /// The next output, or None after the last. Loses nothing when dropped early.
+    async fn read(&mut self) -> Option<io::Result<&[u8]>> {
+        let read = self.end.as_mut()?.read(&mut self.buffer).await;
+        match read {
+            Ok(0) => self.end = None,
+            Ok(n) => return Some(Ok(&self.buffer[..n])),
+            Err(e) => {
+                self.end = None;
+                return Some(Err(e));
+            }
+        }
+        None
+    }
+}
+
+/// Copies output to the log as it comes, until the other ends are closed.
+async fn copy(out: &mut Pipe, err: &mut Pipe, log: &mut Log) {
+    while out.end.is_some() || err.end.is_some() {
+        let (out_open, err_open) = (out.end.is_some(), err.end.is_some());
+        tokio::select! {
+            data = out.read(), if out_open => log.record(Stream::Out, data),
+            data = err.read(), if err_open => log.record(Stream::Err, data),
+        }
+    }
+}
+
+struct Log {
+    /// None once it is closed or failed. Output is then thrown away, because
+    /// a command whose output nobody reads would hang.
+    writer: Option<LogWriter>,
+    grew: watch::Sender<u64>,
+    failure: Option<String>,
+}
+
+impl Log {
+    fn record(&mut self, stream: Stream, data: Option<io::Result<&[u8]>>) {
+        let (Some(data), Some(writer)) = (data, &mut self.writer) else {
+            return;
+        };
+        match data.and_then(|data| writer.append(stream, data)) {
+            Ok(len) => {
+                self.grew.send_replace(len);
+            }
+            Err(e) => {
+                self.writer = None;
+                self.failure = Some(format!("its log is not complete: {e}"));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::runlog::read_from;
+
+    #[tokio::test]
+    async fn a_failing_log_stops_neither_the_command_nor_its_exit_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let mut log = LogWriter::create(&path).unwrap();
+        let len = log.append(Stream::Out, b"before").unwrap();
+        log.break_for_test(&path);
+        let submit: Submit = serde_json::from_value(serde_json::json!({
+            "origin": "here",
+            "dir": dir.path(),
+            "project": "project",
+            // More than fits in a pipe.
+            "command": "head -c 1000000 /dev/zero; exit 7",
+            "task": {"id": "t", "kind": "other", "weight": 1, "timeout_s": 60, "described": true},
+            "env": {"PATH": "/usr/bin:/bin"},
+        }))
+        .unwrap();
+        let (grew, seen) = watch::channel(0);
+        let owned: Owned = Arc::new(Vec::new);
+        let grace = Duration::from_secs(1);
+        let env = BTreeMap::new();
+        let running = spawn(&submit, None, &env, 0, log, grew, owned, grace).await;
+        let exit = running.unwrap().done.await.unwrap();
+        assert_eq!(exit.code, Some(7));
+        let reason = exit.reason.unwrap();
+        assert!(reason.starts_with("its log is not complete: "), "{reason}");
+        assert_eq!(*seen.borrow(), 0);
+        let (records, next) = read_from(&path, 0, 1000).unwrap();
+        assert_eq!((records.len(), next), (1, len));
+    }
+
+    #[test]
+    fn signals_never_go_to_more_than_one_process_or_to_ourselves() {
+        for pid in [i32::MIN, -100, -1, 0, 1, std::process::id() as i32] {
+            assert!(!may_signal(pid), "{pid}");
+        }
+        assert!(may_signal(2));
+    }
+}
