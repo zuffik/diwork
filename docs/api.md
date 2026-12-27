@@ -12,8 +12,9 @@ client in about a hundred lines.
 - [The state: `status`](#the-state-status)
 - [Events: `subscribe`](#events-subscribe)
 - [Output: `logs`](#output-logs)
-- [Running commands: `submit`, `why`, `attach`, `cancel`](#running-commands)
-- [Runners: `drain`](#runners-drain)
+- [Running commands: `submit`, `why`, `attach`, `cancel`, `nest`,
+  `nest_end`](#running-commands)
+- [Runners: `drain`, `hold`](#runners-drain-and-hold)
 - [Errors](#errors)
 - [Compatibility](#compatibility)
 - [What is not public](#what-is-not-public)
@@ -107,7 +108,7 @@ snapshot.
 | `name` | its name, which identifies it |
 | `online` | whether it is connected. If not, `slots`, `used`, `capabilities` and `external` are as they were last known |
 | `version` | the version of diwork that it runs, while it is connected, and also while it tries to connect and is turned away because of that version. Left out otherwise |
-| `draining` | true when nothing new may start there, see [`drain`](#runners-drain). Left out when false |
+| `draining` | true when nothing new may start there, see [`drain`](#runners-drain-and-hold). Left out when false |
 | `slots` | how many slots it has |
 | `used` | how many are taken, by runs and by programs outside of diwork. May be more than `slots` |
 | `blocked` | why nothing new starts there, apart from full slots, or null. For example `draining`, `memory is low`, `memory is critically low`, `load is too high`. A text for people |
@@ -595,7 +596,7 @@ A coordinator from before these requests answers `bad_request`. `diwork` then en
 125 instead of running a nested command in another directory, until the coordinator is
 restarted with the new version.
 
-## Runners: `drain`
+## Runners: `drain` and `hold`
 
 Nothing new starts on a runner that drains; what runs there goes on. This is remembered
 over restarts. `"on":false` ends it.

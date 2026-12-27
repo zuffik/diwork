@@ -62,14 +62,18 @@ updates. Only a program from a build directory of cargo is copied, to
 
 **Updating.** Both services should have the same version. If an installation finds the other
 service on this machine with an older version, or replaces the copy that it uses, it restarts
-that one too and says so. If the other service is newer, it refuses, as an older program
-may not understand what a newer one has stored. If that would end runs, `diwork coordinator install` leaves the
+that one too and says so. If that would end runs, `diwork coordinator install` leaves the
 runner as it is and says that `diwork runner install` is still to be done; with `--force` it
-does not wait. The same holds if a coordinator hangs, so that nobody knows what runs. When a service has another version than the `diwork` that you call, that is
-said on stderr, together with the command that solves it. Calls inside of a run do not repeat it.
+does not wait. The same holds if a coordinator hangs, so that nobody knows what runs. When a
+service has another version than the `diwork` that you call, that is said on stderr, together
+with the command that solves it. Calls inside of a run do not repeat it. If the other service
+is newer, the installation refuses, as an older program may not understand what a newer one
+has stored. A newer runner that is found only afterwards, because no coordinator could tell
+its version before, is reported and not refused.
 
-While a runner is installed or removed, nothing new starts there. What waits starts afterwards.
-`diwork runner drain` is a separate thing and stays as you have set it.
+While a runner is installed or removed, nothing new starts there. What waits starts
+afterwards. Commands [inside of an active run](#diwork-inside-of-diwork) still start, as they
+are a part of it. `diwork runner drain` is a separate thing and stays as you have set it.
 
 Ctrl+C or Esc cancels an installation until the first change. After that it is completed,
 as stopping half way would leave no service running. If it is killed nevertheless, install
@@ -401,6 +405,8 @@ diwork: running inside r-91bc02aa, no slots of its own
   `diwork` ends with 125 and names it instead of waiting.
 - After an update, `diwork` also ends with 125 in another directory, until the coordinator
   is restarted with the new version.
+- If the coordinator does not run, the inner `diwork` waits up to 30 seconds for it, as it
+  may just be restarting during an update. Then it ends with 125.
 - Between commands inside of the same outer run there is no protection, neither by the
   directory nor by a lock: the outer run holds both for all of them.
 - The processes of the inner command belong to the outer run, and end with it at the

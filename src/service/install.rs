@@ -397,7 +397,7 @@ impl Mac<'_> {
             }
             if services == [coordinator] && left.is_none() && plan.is_unknown {
                 // It has been out of reach until now.
-                match self.catch_up(plan.has_to_stay.take(), plan.force).await? {
+                match self.catch_up(plan.has_to_stay.take(), plan.force).await {
                     Some(Ok((hold, why))) => {
                         services.push(runner);
                         record.behind.push(runner.label().into());
@@ -469,7 +469,8 @@ impl Mac<'_> {
         {
             hint.iter().for_each(|hint| self.ui.tell(hint));
         }
-        if service == Service::Coordinator && !self.is_installed(Service::Runner)? {
+        let no_runner = || self.is_installed(Service::Runner).is_ok_and(|is| !is);
+        if service == Service::Coordinator && no_runner() {
             self.ui
                 .tell("to run commands on this machine as well: diwork runner install");
         }
@@ -481,25 +482,29 @@ impl Mac<'_> {
     }
 
     /// For a runner that has just found the new coordinator: why it has to restart, or
-    /// why it cannot. None if it can stay as it is.
+    /// why it cannot. None if it can stay as it is. The coordinator is installed by now,
+    /// so whatever is wrong here is about the runner and must not fail that.
     async fn catch_up(
         &self,
         has_to_stay: Option<String>,
         force: bool,
-    ) -> anyhow::Result<Option<Result<(Hold, String), String>>> {
+    ) -> Option<Result<(Hold, String), String>> {
         let runner = Service::Runner;
-        if !self.is_installed(runner)? || !self.is_loaded(runner)? {
-            return Ok(None);
+        let is_there = self.is_installed(runner);
+        match is_there.and_then(|is_there| Ok(is_there && self.is_loaded(runner)?)) {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(e) => return Some(Err(format!("as it is not known whether it runs: {e:#}"))),
         }
-        let Some(theirs) = self.version_of_runner().await? else {
+        let Some(theirs) = self.version_of_runner().await else {
             self.ui.tell(
                 "the runner has not connected yet. If diwork status does not show it soon: \
                  diwork runner install",
             );
-            return Ok(None);
+            return None;
         };
         if theirs == version() {
-            return Ok(None);
+            return None;
         }
         if is_older(version(), &theirs) {
             self.ui.tell(&format!(
@@ -507,17 +512,14 @@ impl Mac<'_> {
                  program for both",
                 version()
             ));
-            return Ok(None);
+            return None;
         }
         if let Some(why) = has_to_stay {
-            return Ok(Some(Err(why)));
+            return Some(Err(why));
         }
-        // The coordinator is installed, so whatever is wrong here is about the runner.
         let held = self.hold_or_leave(force).await;
         let held = held.unwrap_or_else(|e| Err(format!("as it cannot be restarted: {e:#}")));
-        Ok(Some(
-            held.map(|hold| (hold, format!("it was diwork {theirs}"))),
-        ))
+        Some(held.map(|hold| (hold, format!("it was diwork {theirs}"))))
     }
 
     /// The new `runner.toml`, if there has to be one, and whether there was none.

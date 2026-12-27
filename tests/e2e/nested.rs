@@ -7,8 +7,13 @@ use super::*;
 
 /// Runs `script` as the outer command. In it, `$diwork` is the program.
 fn outer(place: &Place, options: &[&str], script: &str) -> Client {
+    outer_for("20s", place, options, script)
+}
+
+/// With another time limit.
+fn outer_for(limit: &str, place: &Place, options: &[&str], script: &str) -> Client {
     let mut command = place.diwork();
-    command.args(["--timeout", "20s"]).args(options);
+    command.args(["--timeout", limit]).args(options);
     command.args(["work", script]).env("diwork", binary());
     Client::start(command)
 }
@@ -159,12 +164,13 @@ fn a_run_that_is_over_is_ignored() {
 }
 
 #[test]
-fn without_a_coordinator_a_nested_call_fails_like_any_other() {
+fn without_a_coordinator_a_nested_call_fails_after_a_while() {
     let place = Place::running();
     let script = format!("{WAIT_FOR_GO}; \"$diwork\" . 'touch ran' 2>err; echo $? >code");
-    let _client = outer(&place, &[], &script);
+    let _client = outer_for("60s", &place, &[], &script);
     place.until_state("running");
     place.end("coordinator", SIGKILL);
+    let begin = Instant::now();
     place.go();
     let code = eventually("the code", || {
         std::fs::read_to_string(place.work("code"))
@@ -172,8 +178,67 @@ fn without_a_coordinator_a_nested_call_fails_like_any_other() {
             .filter(|s| s.ends_with('\n'))
     });
     assert_eq!(code, "125\n");
+    assert!(begin.elapsed() > Duration::from_secs(20));
     let err = std::fs::read_to_string(place.work("err")).unwrap();
+    assert!(err.contains("waiting for the coordinator"), "{err}");
     assert!(err.contains("the coordinator is not running"), "{err}");
+    assert!(!place.work("ran").exists());
+}
+
+#[test]
+fn a_nested_call_waits_for_a_coordinator_that_is_being_restarted() {
+    let place = Place::running();
+    let script = format!(
+        "{WAIT_FOR_GO}; touch calls; \"$diwork\" . 'echo here'; echo $?; \
+         \"$diwork\" ../other 'echo there'; echo $?"
+    );
+    let client = with_other(&place, &script);
+    place.until_state("running");
+    place.end("coordinator", SIGTERM);
+    place.go();
+    appears(place.work("calls"));
+    std::thread::sleep(Duration::from_secs(1));
+    place.start("coordinator");
+    let ended = client.end();
+    assert_eq!(ended.out(), "here\n0\nthere\n0\n", "{ended:?}");
+}
+
+#[test]
+fn restarts_of_the_coordinator_fail_no_nested_call() {
+    let place = Place::running();
+    std::fs::create_dir(place.path("other")).unwrap();
+    let script = "touch calls; i=0; until [ -e go ]; do i=$((i + 1)); \
+                  \"$diwork\" . true || echo \"here $i\"; \
+                  \"$diwork\" ../other true || echo \"there $i\"; done; echo done";
+    let client = outer_for("60s", &place, &[], script);
+    appears(place.work("calls"));
+    for _ in 0..5 {
+        std::thread::sleep(MOMENT);
+        place.end("coordinator", SIGTERM);
+        std::thread::sleep(Duration::from_millis(100));
+        place.start("coordinator");
+    }
+    std::thread::sleep(MOMENT);
+    place.go();
+    let ended = client.end();
+    assert_eq!((ended.code, ended.out()), (Some(0), "done\n"), "{ended:?}");
+}
+
+#[test]
+fn a_nested_client_that_waits_for_the_coordinator_can_be_ended() {
+    let place = Place::running();
+    let script =
+        format!("{WAIT_FOR_GO}; \"$diwork\" . 'touch ran' & echo $! >client; wait $!; echo $?");
+    let client = outer(&place, &[], &script);
+    place.until_state("running");
+    place.end("coordinator", SIGKILL);
+    place.go();
+    let nested = place.process("client");
+    std::thread::sleep(MOMENT);
+    unsafe { libc::kill(nested.0, SIGTERM) };
+    ends(nested);
+    place.start("coordinator");
+    assert_eq!(client.end().out(), "143\n");
     assert!(!place.work("ran").exists());
 }
 
