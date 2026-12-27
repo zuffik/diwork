@@ -1089,6 +1089,66 @@ async fn the_state_is_sent_every_ten_seconds_even_if_nothing_changes() {
 }
 
 #[tokio::test]
+async fn a_runtime_with_a_single_thread_is_enough() {
+    let place = Place::new().await;
+    let listener = place.listen();
+    let (stop, stopping) = oneshot::channel();
+    let dir = place.state();
+    // On the thread of this test, which is the only one.
+    let runner = tokio::spawn(async move {
+        let (procs, health) = (Box::new(system()), Box::new(CalmHealth));
+        serve_until(config(), &dir, procs, health, stopped(stopping)).await
+    });
+    let (mut peer, ..) = joined(&listener).await;
+    let quick = place.submit("quick", "exit 7");
+    peer.give("r-1", &quick).await;
+    peer.started("r-1").await;
+    assert_eq!(peer.finished("r-1").await, (Some(7), None));
+    let slow = place.submit("slow", "sleep 60 & echo $! > pid; wait");
+    peer.give("r-2", &slow).await;
+    peer.started("r-2").await;
+    let child = place.process("pid").await;
+    stop.send(()).unwrap();
+    let reason = Some("the runner was stopped".into());
+    assert_eq!(peer.finished("r-2").await, (None, reason));
+    let ended = tokio::time::timeout(PATIENCE, runner).await;
+    ended.unwrap().unwrap().unwrap();
+    gone(child).await;
+}
+
+#[tokio::test]
+async fn an_end_that_was_never_sent_is_sent_before_the_runner_ends() {
+    let place = Place::new().await;
+    let listener = place.listen();
+    let runner = place.runner(config(), system());
+    let (mut peer, ..) = joined(&listener).await;
+    let submit = place.submit("app", &format!("{WAIT_FOR_GO}; exit 7"));
+    peer.give("r-1", &submit).await;
+    peer.started("r-1").await;
+    drop(peer);
+    // From now on it would try again only in a minute.
+    let (mut peer, _) = hello(&listener).await;
+    let refusal = Response::Error {
+        code: "runner_protocol".into(),
+        message: "for the test".into(),
+    };
+    peer.send(&refusal).await;
+    place.touch("go");
+    let file = place.state().join("runs.json");
+    let ended = || std::fs::read_to_string(&file).unwrap() == "[]";
+    eventually(|| ended().then_some(())).await;
+    tokio::time::sleep(MOMENT).await;
+    let last = async {
+        let (_peer, hello, _) = joined(&listener).await;
+        hello
+    };
+    let (_, last) = tokio::join!(runner.stop(), last);
+    assert_eq!(last.active, Vec::<RunId>::new());
+    let ended = &last.finished[0];
+    assert_eq!((&*ended.run, ended.exit_code), ("r-1", Some(7)));
+}
+
+#[tokio::test]
 async fn a_coordinator_that_hangs_does_not_delay_the_end() {
     let place = Place::new().await;
     let listener = place.listen();

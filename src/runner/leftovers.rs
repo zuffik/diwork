@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, sleep};
 
 use crate::proto::RunId;
-use crate::runner::exec::{KILL_PATIENCE, LOOK_EVERY, is_same, may_signal};
+use crate::runner::exec::{KILL_PATIENCE, is_same, look_again, may_signal};
 use crate::runner::external::Tracker;
 use crate::runner::procs;
 use crate::runner::trouble::Trouble;
@@ -146,7 +146,7 @@ pub async fn end_processes(
             termed = true;
             signal(&runs, SIGTERM);
         }
-        sleep(LOOK_EVERY).await;
+        sleep(look_again(begin)).await;
     }
     for SavedRun { run, owned, .. } in &runs {
         match owned.len() {

@@ -6,7 +6,7 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::pin;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 use std::time::Duration;
 
 use libc::{SIGKILL, SIGTERM, c_int, rlim_t};
@@ -26,8 +26,14 @@ const OPEN_FILES: rlim_t = 65536;
 /// A process may outlive a run unseen and hold its output open. So after the end
 /// the output is read only this much longer.
 const READ_REST: Duration = Duration::from_secs(2);
-/// How often to look whether processes that got a signal are gone.
-pub(super) const LOOK_EVERY: Duration = Duration::from_millis(50);
+/// Most processes are gone soon after a signal. For those that are not, a look at
+/// all processes is too much work to do it often.
+pub(super) fn look_again(since: Instant) -> Duration {
+    match since.elapsed() < Duration::from_secs(1) {
+        true => Duration::from_millis(50),
+        false => Duration::from_millis(250),
+    }
+}
 /// Even SIGKILL cannot end a process stuck in the system. The run ends without
 /// it after this long.
 pub(super) const KILL_PATIENCE: Duration = Duration::from_secs(5);
@@ -59,9 +65,13 @@ pub struct Running {
 
 /// Runs the command of `s` in its directory. `env` is added to the variables of
 /// `s` and wins over them; nothing else is inherited. `grew` gets the length of
-/// the log whenever it grows and is closed right before the run is done. Processes get `grace` between SIGTERM and SIGKILL.
+/// the log whenever it grows and is closed right before the run is done.
+/// Processes get `grace` between SIGTERM and SIGKILL.
+///
+/// Blocks until the command runs, which takes long if its directory does not
+/// respond. Must be called within a tokio runtime.
 #[allow(clippy::too_many_arguments)]
-pub async fn spawn(
+pub fn spawn(
     s: &Submit,
     setup: Option<&str>,
     env: &BTreeMap<String, String>,
@@ -179,9 +189,20 @@ fn set_limits(nice: i32) -> io::Result<()> {
 static STARTING: Mutex<()> = Mutex::new(());
 
 /// Starts a program that is not a run, without making it hold the pipes of one.
-pub(super) fn start_helper(command: &mut Command) -> io::Result<Child> {
-    let _one_at_a_time = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
-    command.spawn()
+/// None while a command is being started, which may take long.
+pub(super) fn start_helper(command: &mut Command) -> Option<io::Result<Child>> {
+    let _one_at_a_time = match STARTING.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => return None,
+    };
+    Some(command.spawn())
+}
+
+/// Makes every start wait until the result is dropped.
+#[cfg(test)]
+pub(super) fn hold_starts() -> std::sync::MutexGuard<'static, ()> {
+    STARTING.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Starts the command and returns the other ends of its stdout and stderr.
@@ -337,9 +358,10 @@ impl Main {
         }
         // What starts from now on may be cleaning up, so it gets no SIGTERM.
         self.signal(SIGTERM, &others.processes);
+        let begin = Instant::now();
         let gone = async {
             loop {
-                sleep(LOOK_EVERY).await;
+                sleep(look_again(begin)).await;
                 if self.has_ended() {
                     let others = self.others().await;
                     if others.is_nothing() {
@@ -361,7 +383,7 @@ impl Main {
                 return others;
             }
             self.signal(SIGKILL, &others.processes);
-            sleep(LOOK_EVERY).await;
+            sleep(look_again(begin)).await;
         }
     }
 
@@ -479,7 +501,7 @@ mod tests {
         let owned: Owned = Arc::new(Vec::new);
         let grace = Duration::from_secs(1);
         let env = BTreeMap::new();
-        let running = spawn(&submit, None, &env, 0, log, grew, owned, grace).await;
+        let running = spawn(&submit, None, &env, 0, log, grew, owned, grace);
         let exit = running.unwrap().done.await.unwrap();
         assert_eq!(exit.code, Some(7));
         let reason = exit.reason.unwrap();

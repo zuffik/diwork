@@ -10,11 +10,15 @@ pub mod exec;
 pub mod external;
 pub mod health;
 mod leftovers;
+mod lifecycle;
 mod link;
 mod machine;
 pub mod procs;
 pub mod runlog;
 mod trouble;
+
+#[cfg(test)]
+mod tests;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, ErrorKind};
@@ -22,11 +26,11 @@ use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until};
 
@@ -34,13 +38,13 @@ use crate::config::RunnerConfig;
 use crate::paths;
 use crate::proto::{
     FinishedRun, FromRunner, LogRecord, RUNNER_PROTOCOL, RunId, RunnerHello, RunnerPublic,
-    RunnerReport, Submit, ToRunner,
+    RunnerReport, ToRunner,
 };
-use crate::scheduler::{Active, Outcome, Queued, RunnerView, decide};
+use crate::scheduler::Active;
 use awake::Awake;
-use exec::{Exit, Running};
 use health::{CalmHealth, Health, SystemHealth};
 use leftovers::{RunsFile, end_leftovers};
+use lifecycle::{Event, Settled, Start, follow, not_run, settle};
 use link::{Limits, Link, stopped};
 use machine::Machine;
 use procs::{FakeProcs, ProcSource, SystemProcs};
@@ -55,8 +59,6 @@ const STOP_WITHIN: Duration = Duration::from_secs(14);
 const STATE_EVERY: Duration = Duration::from_secs(10);
 /// The end of a run is not acknowledged, so it is repeated for this long.
 const REPEAT_FINISHED: Duration = Duration::from_secs(10 * 60);
-/// The growth of a log is announced at most this often.
-const GREW_EVERY: Duration = Duration::from_millis(50);
 /// The most of a log in one message, except for a single longer record.
 const MAX_LOG_READ: u32 = 1024 * 1024;
 
@@ -135,26 +137,7 @@ pub async fn serve_until(
     tasks.spawn(machine.clone().keep_looking());
     let (stopping, stopped) = watch::channel(false);
     let (sender, events) = mpsc::channel(64);
-    let service = Service {
-        cfg,
-        logs,
-        socket: state_dir.join("diwork.sock"),
-        machine,
-        tasks,
-        events: sender,
-        pending: VecDeque::new(),
-        starting: None,
-        active: BTreeMap::new(),
-        finished: Vec::new(),
-        link: None,
-        retry_at: Instant::now(),
-        last_state: None,
-        link_trouble: Trouble::default(),
-        limits: Limits {
-            stopped,
-            deadline: None,
-        },
-    };
+    let service = Service::new(cfg, state_dir, machine, tasks, sender, stopped);
     let stop = async {
         stop.await;
         stopping.send_replace(true);
@@ -188,12 +171,6 @@ struct Service {
     limits: Limits,
 }
 
-struct Start {
-    run: RunId,
-    submit: Box<Submit>,
-    weight: u32,
-}
-
 /// The run that is being checked and started right now.
 struct Starting {
     run: RunId,
@@ -214,43 +191,53 @@ struct Finished {
     first_sent: Option<Instant>,
 }
 
-enum Event {
-    /// `Service::starting` is started or not.
-    Settled(Settled),
-    Grew {
-        run: RunId,
-        len: u64,
-    },
-    /// None when it is not known how, because of a bug.
-    Ended {
-        run: RunId,
-        exit: Option<Exit>,
-    },
-}
-
-enum Settled {
-    Started {
-        at: SystemTime,
-        running: Running,
-        log_len: watch::Receiver<u64>,
-    },
-    /// It does not fit any more.
-    Refused(RunnerReport),
-    Cancelled,
-    Failed(String),
-}
-
 impl Service {
+    fn new(
+        cfg: Arc<RunnerConfig>,
+        state_dir: &Path,
+        machine: Arc<Machine>,
+        tasks: JoinSet<()>,
+        events: mpsc::Sender<Event>,
+        stopped: watch::Receiver<bool>,
+    ) -> Service {
+        Service {
+            cfg,
+            logs: state_dir.join("logs"),
+            socket: state_dir.join("diwork.sock"),
+            machine,
+            tasks,
+            events,
+            pending: VecDeque::new(),
+            starting: None,
+            active: BTreeMap::new(),
+            finished: Vec::new(),
+            link: None,
+            retry_at: Instant::now(),
+            last_state: None,
+            link_trouble: Trouble::default(),
+            limits: Limits {
+                stopped,
+                deadline: None,
+            },
+        }
+    }
+
     async fn run(mut self, mut events: mpsc::Receiver<Event>) {
         let mut reports = self.machine.reports();
         // Dropped with the service, whatever ends it.
         let mut awake = Awake::default();
         loop {
-            self.start_next();
+            // First, because a start may hold up what this starts.
             awake.set(!self.active.is_empty());
+            self.start_next();
             let settled = self.starting.is_none();
             let stopping = self.limits.deadline;
             if stopping.is_some() && settled && self.active.is_empty() {
+                let unsent = self.finished.iter().any(|f| f.first_sent.is_none());
+                if self.link.is_none() && unsent {
+                    // Nobody will know how they ended after this.
+                    self.connect().await;
+                }
                 return;
             }
             let state_due = self.last_state.as_ref().map(|(_, at)| *at + STATE_EVERY);
@@ -438,7 +425,7 @@ impl Service {
         let (cfg, machine) = (self.cfg.clone(), self.machine.clone());
         let events = self.events.clone();
         self.tasks.spawn(async move {
-            let settled = settle(&cfg, &machine, start, active, log, &cancelled).await;
+            let settled = settle(&cfg, &machine, start, active, log, cancelled).await;
             // Fails only when the service has ended.
             let _ = events.send(Event::Settled(settled)).await;
         });
@@ -493,8 +480,9 @@ impl Service {
                 };
                 self.active.insert(run.clone(), active);
                 let events = self.events.clone();
+                let machine = self.machine.clone();
                 self.tasks
-                    .spawn(follow(run.clone(), log_len, running.done, events));
+                    .spawn(follow(machine, run.clone(), log_len, running.done, events));
                 let at = humantime::format_rfc3339_seconds(at).to_string();
                 self.send(FromRunner::Started { run, at }).await;
                 return;
@@ -577,98 +565,6 @@ async fn next(link: &mut Option<Link>) -> Result<ToRunner, String> {
     match link {
         Some(link) => link.next().await,
         None => std::future::pending().await,
-    }
-}
-
-/// Looks at the machine once more and starts the run if it still fits.
-async fn settle(
-    cfg: &RunnerConfig,
-    machine: &Arc<Machine>,
-    start: Start,
-    active: Vec<Active>,
-    log: io::Result<PathBuf>,
-    cancelled: &AtomicBool,
-) -> Settled {
-    if !start.submit.force {
-        let report = machine.look().await;
-        if !fits(cfg, &report, &start, active) {
-            return Settled::Refused(report);
-        }
-    }
-    let started = async {
-        let (run, submit) = (&start.run, &start.submit);
-        machine.start(run, submit, log?, GRACE, cancelled).await
-    };
-    match started.await {
-        Ok(Some((running, log_len))) => Settled::Started {
-            at: SystemTime::now(),
-            running,
-            log_len,
-        },
-        Ok(None) => Settled::Cancelled,
-        Err(e) => Settled::Failed(format!("could not be started: {e}")),
-    }
-}
-
-/// Asks the scheduler, as if this were the only runner and the only run waiting.
-fn fits(cfg: &RunnerConfig, report: &RunnerReport, start: &Start, mut active: Vec<Active>) -> bool {
-    for a in &mut active {
-        let observed = report.observed.get(&a.run).copied().unwrap_or(0);
-        a.weight = a.weight.max(observed);
-    }
-    let runner = RunnerView {
-        name: cfg.name.clone(),
-        online: true,
-        // It has decided about that when it gave us the run.
-        draining: false,
-        slots: cfg.slots,
-        priority: cfg.priority,
-        capabilities: cfg.capabilities.clone(),
-        external: report.external.clone(),
-        pressure: report.pressure,
-        load_high: report.load_high,
-        start_on_memory_warning: cfg.start_on_memory_warning,
-        last_assigned: 0,
-    };
-    let run = Queued {
-        run: start.run.clone(),
-        origin: start.submit.origin.clone(),
-        dir: start.submit.dir.clone(),
-        task: start.submit.task.clone(),
-        force: false,
-        waited: Duration::ZERO,
-    };
-    let decision = decide(&[run], &[runner], &active).pop();
-    matches!(decision, Some((_, Outcome::Assign { .. })))
-}
-
-/// Passes on what happens to a run, in order.
-async fn follow(
-    run: RunId,
-    mut log_len: watch::Receiver<u64>,
-    done: oneshot::Receiver<Exit>,
-    events: mpsc::Sender<Event>,
-) {
-    // Closed right before the run is done, but the last length still comes.
-    while log_len.changed().await.is_ok() {
-        let len = *log_len.borrow_and_update();
-        let run = run.clone();
-        if events.send(Event::Grew { run, len }).await.is_err() {
-            return;
-        }
-        tokio::time::sleep(GREW_EVERY).await;
-    }
-    let exit = done.await.ok();
-    // Fails only when the service has ended.
-    let _ = events.send(Event::Ended { run, exit }).await;
-}
-
-fn not_run(run: RunId, reason: String) -> FinishedRun {
-    FinishedRun {
-        run,
-        exit_code: None,
-        reason: Some(reason),
-        duration_s: 0.0,
     }
 }
 

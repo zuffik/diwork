@@ -36,7 +36,6 @@ impl Awake {
         if self.started.is_some_and(|at| at.elapsed() < RETRY) {
             return;
         }
-        self.started = Some(Instant::now());
         let mut command = Command::new("caffeinate");
         // With -w it ends by itself if this process crashes.
         command.args(["-i", "-w", &std::process::id().to_string()]);
@@ -44,7 +43,12 @@ impl Awake {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        match start_helper(&mut command) {
+        // Tried again soon.
+        let Some(started) = start_helper(&mut command) else {
+            return;
+        };
+        self.started = Some(Instant::now());
+        match started {
             Ok(helper) => self.helper = Some(helper),
             Err(e) => self
                 .trouble

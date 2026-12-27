@@ -103,8 +103,7 @@ impl Run {
             grew,
             owned,
             self.grace,
-        )
-        .await?;
+        )?;
         self.started.push((running.pid, running.start));
         Ok(running)
     }

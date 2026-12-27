@@ -1,12 +1,12 @@
 //! What is seen on this machine: its processes and health, by run and outside of
-//! runs. Everything goes through one lock, so that no look at the processes can
-//! find a run that is not known yet.
+//! runs. A look at the processes never takes a run that is just being started for
+//! a program outside of runs.
 
 use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{Mutex, watch};
@@ -16,8 +16,8 @@ use crate::proto::{Pressure, RunId, RunnerReport, Submit};
 use crate::runner::exec::{Owned, Running, spawn};
 use crate::runner::external::Tracker;
 use crate::runner::health::Health;
-use crate::runner::leftovers::{RunsFile, SavedRun};
-use crate::runner::procs::ProcSource;
+use crate::runner::leftovers::{RunsFile, SavedRun, end_processes};
+use crate::runner::procs::{Proc, ProcSource};
 use crate::runner::runlog::LogWriter;
 
 /// Between two looks when nothing else asks for one.
@@ -25,8 +25,8 @@ const LOOK_EVERY: Duration = Duration::from_secs(2);
 
 pub struct Machine {
     cfg: Arc<RunnerConfig>,
-    /// Not the lock of the standard library: this one stays usable after a panic
-    /// and may be held while a run is started.
+    /// Not the lock of the standard library: this one stays usable after a panic.
+    /// Held only for a moment, as the service waits for it.
     eyes: Mutex<Eyes>,
     report: watch::Sender<RunnerReport>,
 }
@@ -37,6 +37,8 @@ struct Eyes {
     tracker: Tracker,
     /// Main process of every tracked run: pid and start time.
     runs: BTreeMap<RunId, (i32, u64)>,
+    /// A run is being started and its processes are not known yet.
+    starting: bool,
     file: RunsFile,
     /// A load average above this is too high.
     max_load: f64,
@@ -55,6 +57,7 @@ impl Machine {
             health,
             tracker: Tracker::new(cfg.external.clone()),
             runs: BTreeMap::new(),
+            starting: false,
             file,
             max_load: cfg.max_load_per_core * cores as f64,
         };
@@ -115,7 +118,11 @@ impl Machine {
     }
 
     fn look_with(&self, eyes: &mut Eyes) -> RunnerReport {
-        let observed = eyes.tracker.update(&eyes.procs.snapshot(), Instant::now());
+        let mut procs = eyes.procs.snapshot();
+        if eyes.starting {
+            eyes.leave_out_new_children(&mut procs);
+        }
+        let observed = eyes.tracker.update(&procs, Instant::now());
         eyes.save();
         let (pressure, load) = eyes.health.read();
         let report = RunnerReport {
@@ -132,28 +139,45 @@ impl Machine {
         report
     }
 
-    /// Starts a run and tracks it from its first moment on. Returns None when it
-    /// was cancelled before that.
+    /// Starts a run and tracks it. Returns None when it was cancelled before that.
+    /// Only one may be starting at a time.
     pub async fn start(
         self: &Arc<Machine>,
         run: &str,
+        submit: Box<Submit>,
+        log: PathBuf,
+        grace: Duration,
+        cancelled: Arc<AtomicBool>,
+    ) -> io::Result<Option<(Running, watch::Receiver<u64>)>> {
+        self.eyes.lock().await.starting = true;
+        let (machine, run) = (self.clone(), run.to_string());
+        // Not on a thread that others need: a directory on a network may hang.
+        let start = move || {
+            if cancelled.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            machine.start_blocking(run, &submit, log, grace).map(Some)
+        };
+        let started = tokio::task::spawn_blocking(start).await;
+        self.eyes.lock().await.starting = false;
+        started.unwrap_or_else(|e| Err(e.into()))
+    }
+
+    fn start_blocking(
+        self: &Arc<Machine>,
+        run: RunId,
         submit: &Submit,
         log: PathBuf,
         grace: Duration,
-        cancelled: &AtomicBool,
-    ) -> io::Result<Option<(Running, watch::Receiver<u64>)>> {
-        // No look can happen until the run is known.
-        let mut eyes = self.eyes.lock().await;
-        if cancelled.load(Ordering::SeqCst) {
-            return Ok(None);
-        }
+    ) -> io::Result<(Running, watch::Receiver<u64>)> {
         let log = LogWriter::create(&log).map_err(|e| {
             let message = format!("cannot create {}: {e}", log.display());
             io::Error::new(e.kind(), message)
         })?;
         let (grew, len) = watch::channel(0);
         let cfg = &self.cfg;
-        let owned = self.owned(run.to_string());
+        let tracked = Arc::new(OnceLock::new());
+        let owned = self.owned(run.clone(), tracked.clone());
         let running = spawn(
             submit,
             cfg.setup.as_deref(),
@@ -163,36 +187,65 @@ impl Machine {
             grew,
             owned,
             grace,
-        )
-        .await?;
+        )?;
         let (pid, start) = (running.pid, running.start);
-        eyes.tracker.add_run(run.to_string(), pid, start);
-        eyes.runs.insert(run.to_string(), (pid, start));
+        let mut eyes = self.eyes.blocking_lock();
+        eyes.tracker.add_run(run.clone(), pid, start);
+        eyes.runs.insert(run, (pid, start));
+        eyes.starting = false;
         eyes.save();
-        Ok(Some((running, len)))
+        let _ = tracked.set(());
+        Ok((running, len))
     }
 
     /// Looks each time it is called, so that also what started a moment ago is
-    /// found.
-    fn owned(self: &Arc<Machine>, run: RunId) -> Owned {
+    /// found. Waits until the run is `tracked`: it may end before that.
+    fn owned(self: &Arc<Machine>, run: RunId, tracked: Arc<OnceLock<()>>) -> Owned {
         let machine = self.clone();
         Arc::new(move || {
+            tracked.wait();
             let mut eyes = machine.eyes.blocking_lock();
             machine.look_with(&mut eyes);
             eyes.tracker.owned(&run)
         })
     }
+
+    /// Ends the processes of a run that nobody else takes care of. The run stays
+    /// tracked.
+    pub async fn end(self: &Arc<Machine>, run: &str, grace: Duration) {
+        self.look().await;
+        let saved = self.eyes.lock().await.saved();
+        let mine = saved.into_iter().filter(|saved| saved.run == run).collect();
+        end_processes(mine, grace, |_| {}).await;
+    }
 }
 
 impl Eyes {
+    /// Leaves out what this process has just started and we do not know yet, along
+    /// with its process group.
+    fn leave_out_new_children(&self, procs: &mut Vec<Proc>) {
+        let me = std::process::id() as i32;
+        let known = |p: &Proc| self.runs.values().any(|&main| main == (p.pid, p.start));
+        let new: Vec<i32> = procs
+            .iter()
+            .filter(|p| p.ppid == me && !known(p))
+            .map(|p| p.pid)
+            .collect();
+        procs.retain(|p| !new.contains(&p.pid) && !new.contains(&p.pgid));
+    }
+
     fn save(&mut self) {
+        let runs = self.saved();
+        self.file.save(runs);
+    }
+
+    fn saved(&self) -> Vec<SavedRun> {
         let saved = |(run, &(pid, start)): (&RunId, &(i32, u64))| SavedRun {
             run: run.clone(),
             pid,
             start,
             owned: self.tracker.owned(run),
         };
-        let runs = self.runs.iter().map(saved).collect();
-        self.file.save(runs);
+        self.runs.iter().map(saved).collect()
     }
 }
