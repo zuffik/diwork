@@ -147,14 +147,12 @@ pub fn resolve(
     };
     let global = load_tasks(global)?;
 
-    let selected = |task: &&Task| match &o.id {
-        Some(id) => task.id == *id,
-        None => task.matches.as_ref().is_some_and(|m| m.is_match(command)),
-    };
-    let task = project
-        .iter()
-        .find(selected)
-        .or_else(|| global.iter().find(selected));
+    let tasks = || project.iter().chain(&global);
+    // `--id` picks the task of that name. Without one it is only a label and
+    // the command is matched as usual.
+    let named = o.id.as_ref().and_then(|id| tasks().find(|t| t.id == *id));
+    let task =
+        named.or_else(|| tasks().find(|t| t.matches.as_ref().is_some_and(|m| m.is_match(command))));
 
     let id = match (&o.id, task) {
         (Some(id), _) => id.clone(),
@@ -492,13 +490,26 @@ mod tests {
     }
 
     #[test]
-    fn id_flag_turns_matching_off() {
+    fn unknown_id_is_a_label_and_match_rules_still_apply() {
         let f = Fixture::new().project_file("[tasks.t]\nmatch = \"make\"\nkind = \"build\"\n");
-        let t = f.resolve("make", &id("mine")).unwrap();
+        let t = f.resolve("make", &id("nightly")).unwrap();
+        assert_eq!(
+            (t.id.as_str(), t.kind, t.weight, t.described),
+            ("nightly", Kind::Build, 4, true)
+        );
+        let t = f.resolve("other", &id("nightly")).unwrap();
         assert_eq!(
             (t.id.as_str(), t.kind, t.described),
-            ("mine", Kind::Other, false)
+            ("nightly", Kind::Other, false)
         );
+    }
+
+    #[test]
+    fn a_task_named_by_id_wins_over_a_matching_one() {
+        let f = Fixture::new()
+            .project_file("[tasks.t]\nmatch = \"make\"\nkind = \"build\"\n")
+            .global_file("[tasks.named]\nkind = \"check\"\n");
+        assert_eq!(f.resolve("make", &id("named")).unwrap().kind, Kind::Check);
     }
 
     #[test]
