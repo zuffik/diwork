@@ -113,6 +113,8 @@ async fn follow(
         gap_at: None,
         waiting: None,
         away: None,
+        ended: None,
+        incomplete: false,
         output,
         messages: messages.clone(),
     };
@@ -213,6 +215,8 @@ fn unprinted(
 #[derive(Debug, PartialEq)]
 enum End {
     Over(Box<RunInfo>),
+    /// Over, but not all of its output has arrived.
+    Incomplete(Box<RunInfo>),
     /// The result will not be known here.
     Unknown(String),
 }
@@ -221,6 +225,12 @@ enum End {
 fn verdict(run: &str, end: End, told: Option<c_int>) -> (i32, Option<String>) {
     let (code, message) = match end {
         End::Unknown(why) => (FAILED, Some(why)),
+        End::Incomplete(info) if info.exit_code == Some(0) => {
+            let reason = info.reason.map(|r| format!(": {r}")).unwrap_or_default();
+            let what = "ended with 0, but some of its output is missing";
+            (FAILED, Some(format!("{run} {what}{reason}")))
+        }
+        End::Incomplete(info) => return verdict(run, End::Over(info), told),
         End::Over(info) => {
             let info = *info;
             if let Some(code) = info.exit_code {
@@ -271,6 +281,10 @@ struct Follower {
     waiting: Option<String>,
     /// The runner of the run is not connected.
     away: Option<Away>,
+    /// How the run ended, while its output is still to come.
+    ended: Option<Box<RunInfo>>,
+    /// Some of the output will never arrive.
+    incomplete: bool,
     output: Output,
     messages: Messages,
 }
@@ -391,7 +405,16 @@ impl Follower {
         let runner = &away.runner;
         if away.said {
             let why = format!("no connection to the runner {runner}");
-            return Some(self.gave_up(&why));
+            return Some(match self.ended.take() {
+                Some(info) => {
+                    let minutes = GIVE_UP.as_secs() / 60;
+                    let missing = "some output is missing";
+                    self.messages
+                        .say(format!("{missing}: {why} for {minutes} minutes"));
+                    End::Incomplete(info)
+                }
+                None => self.gave_up(&why),
+            });
         }
         self.messages.say(format!(
             "lost the runner {runner}, waiting for it to come back"
@@ -421,6 +444,7 @@ impl Follower {
                 data_b64,
             } => match STANDARD.decode(data_b64) {
                 Ok(data) if offset == self.next => {
+                    self.runner_is_back();
                     self.output.print(stream, data, room);
                     self.next = next;
                 }
@@ -428,10 +452,17 @@ impl Follower {
             },
             Response::Run(info) => match info.state {
                 RunState::Queued | RunState::Assigned | RunState::Running => self.going(info),
+                // Not the last word: its output waits for the runner.
+                _ if info.runner_offline => {
+                    self.ended = Some(Box::new(info.clone()));
+                    self.going(info);
+                }
+                _ if self.incomplete => return Heard::End(End::Incomplete(Box::new(info))),
                 _ => return Heard::End(End::Over(Box::new(info))),
             },
             // The result still follows.
             Response::Error { code, message } if code == "log" => {
+                self.incomplete = true;
                 self.messages
                     .say(format!("some output is missing: {message}"));
             }
@@ -439,6 +470,15 @@ impl Follower {
             _ => {}
         }
         Heard::Fine
+    }
+
+    fn runner_is_back(&mut self) {
+        if let Some(away) = self.away.take()
+            && away.said
+        {
+            self.messages
+                .say(format!("the runner {} is back", away.runner));
+        }
     }
 
     fn going(&mut self, info: RunInfo) {
@@ -449,11 +489,7 @@ impl Follower {
             self.waiting = info.waiting_for;
         }
         if !info.runner_offline {
-            if let Some(away) = self.away.take_if(|away| away.said) {
-                self.messages
-                    .say(format!("the runner {} is back", away.runner));
-            }
-            self.away = None;
+            self.runner_is_back();
         } else if self.away.is_none() {
             self.away = Some(Away {
                 runner: info.runner.unwrap_or_default(),
@@ -532,6 +568,7 @@ mod tests {
     fn the_verdict_has_the_code_and_what_the_user_does_not_know_yet() {
         use RunState::*;
         let over = |state, code, reason| End::Over(Box::new(info(state, code, reason)));
+        let incomplete = |code, reason| End::Incomplete(Box::new(info(Finished, code, reason)));
         let waited = RunInfo {
             started_at: None,
             ..info(Cancelled, None, Some("too long"))
@@ -576,6 +613,19 @@ mod tests {
                 Some("r-1 was ended: cancelled; 1 left"),
             ),
             (End::Unknown("lost".into()), Some(SIGHUP), 129, Some("lost")),
+            (
+                incomplete(Some(0), None),
+                None,
+                125,
+                Some("r-1 ended with 0, but some of its output is missing"),
+            ),
+            (incomplete(Some(3), Some("log")), None, 3, Some("r-1: log")),
+            (
+                incomplete(None, Some("timeout")),
+                None,
+                125,
+                Some("r-1 was ended: timeout"),
+            ),
         ] {
             let expected = (code, message.map(String::from));
             assert_eq!(verdict("r-1", end, told), expected);
@@ -602,6 +652,8 @@ mod tests {
             gap_at: None,
             waiting: None,
             away: None,
+            ended: None,
+            incomplete: false,
             output: printing.output,
             messages: Messages(messages),
         };
@@ -676,6 +728,51 @@ mod tests {
         let lost = "lost the runner box, waiting for it to come back";
         let back = "the runner box is back";
         assert_eq!(all(played.messages).await, [lost, back, lost, back]);
+    }
+
+    fn ended_while_away(code: i32) -> Response {
+        Response::Run(RunInfo {
+            runner_offline: true,
+            ..info(RunState::Finished, Some(code), None)
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn output_means_that_the_runner_is_back() {
+        let mut played = play();
+        let coordinator = async {
+            let to = &mut played.coordinator;
+            send(to, &ended_while_away(0)).await.unwrap();
+            sleep(Duration::from_secs(9 * 60)).await;
+            // Far longer than anybody waits for a runner.
+            for i in 0..20 {
+                send(to, &log(i, i + 1)).await.unwrap();
+                sleep(Duration::from_secs(60)).await;
+            }
+            send(to, &Response::LogEnd).await.unwrap();
+            let end = Response::Run(info(RunState::Finished, Some(0), None));
+            send(to, &end).await.unwrap();
+        };
+        let (end, ()) = tokio::join!(played.follower.follow(played.conn), coordinator);
+        assert!(matches!(end, End::Over(_)), "{end:?}");
+        let lost = "lost the runner box, waiting for it to come back";
+        assert_eq!(all(played.messages).await, [lost, "the runner box is back"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_known_result_outlives_the_runner_that_has_the_output() {
+        let mut played = play();
+        let to = &mut played.coordinator;
+        send(to, &ended_while_away(3)).await.unwrap();
+        let begin = Instant::now();
+        let end = played.follower.follow(played.conn).await;
+        assert_eq!(begin.elapsed().as_secs(), 600);
+        assert_eq!(verdict("r-1", end, None), (3, None));
+        let said = [
+            "lost the runner box, waiting for it to come back",
+            "some output is missing: no connection to the runner box for 10 minutes",
+        ];
+        assert_eq!(all(played.messages).await, said);
     }
 
     fn log(offset: u64, next: u64) -> Response {

@@ -312,14 +312,18 @@ impl Core {
         let answer = {
             let mut inner = self.lock().map_err(|_| Offline)?;
             let req = inner.id();
-            let link = inner.runners.get(runner).ok_or(Offline)?;
+            let link = inner.runners.get_mut(runner).ok_or(Offline)?;
             let request = ToRunner::ReadLog {
                 req,
                 run: run.into(),
                 offset,
                 max: LOG_READ,
             };
-            link.messages.try_send(request).map_err(|_| Offline)?;
+            if link.messages.try_send(request).is_err() {
+                // It does not read, as in `apply`.
+                link.kick = None;
+                return Err(Offline);
+            }
             let (reply, answer) = oneshot::channel();
             let runner = runner.into();
             inner.reads.insert(req, Read { runner, reply });

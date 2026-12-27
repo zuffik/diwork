@@ -5,13 +5,13 @@ use std::io;
 
 use tokio::io::AsyncWrite;
 use tokio::sync::watch;
-use tokio::time::{Instant, timeout_at};
+use tokio::time::timeout;
 
 use super::core::{Core, Offline, Progress, Stopped};
 use super::model::is_over;
 use super::server::error;
-use crate::proto::{Response, RunState};
-use crate::runner::runlog::len_in_log;
+use crate::proto::{Response, RunInfo, RunState};
+use crate::runner::runlog::{INCOMPLETE, len_in_log};
 use crate::wire::send;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -38,8 +38,10 @@ pub async fn follow(
     // The runner whose log was last read to its end, by its connection. How long
     // a log is after a new connection is not known without asking.
     let mut read_from = None;
-    let mut give_up = None;
     let mut readable = true;
+    // For a runner that is connected. One that is not may take as long as whoever
+    // follows the run has patience.
+    let answers_within = core.restart_grace().map_err(closed)?;
     loop {
         let now = progress.borrow_and_update().clone();
         let over = is_over(now.info.state);
@@ -55,7 +57,20 @@ pub async fn follow(
         };
         let news = over || now.len > next || read_from != Some(now.generation);
         if let Some(runner) = runner.filter(|_| news) {
-            match core.read_log(run, runner, next).await {
+            let read = core.read_log(run, runner, next);
+            let Ok(read) = timeout(answers_within, read).await else {
+                if over || mode == Mode::Now {
+                    let message = format!("{runner} does not send it");
+                    send(w, &error("log", message)).await?;
+                    if mode != Mode::Attach {
+                        return Ok(());
+                    }
+                    readable = false;
+                }
+                // Asked again otherwise.
+                continue;
+            };
+            match read {
                 Ok(chunk) => {
                     if let Some(message) = chunk.error {
                         // A run that ended before it started has no log.
@@ -83,6 +98,9 @@ pub async fn follow(
                         };
                         send(w, &piece).await?;
                         next = end;
+                        // Output says that the runner is back, also when its state
+                        // here is older. If it leaves again, that is news.
+                        shown = shown.filter(|info: &RunInfo| !info.runner_offline);
                     }
                     if !whole {
                         continue;
@@ -97,27 +115,29 @@ pub async fn follow(
                 // all of that has been read.
                 Err(Offline) if over && read_from == Some(now.generation) && now.len <= next => {}
                 Err(Offline) if over => {
-                    // It may be back in a second. But the result is known and
-                    // must not wait forever.
-                    let limit = match give_up {
-                        Some(limit) => limit,
-                        None => Instant::now() + core.restart_grace().map_err(closed)?,
+                    // The result, but not yet the end.
+                    let info = RunInfo {
+                        runner_offline: true,
+                        ..now.info
                     };
-                    give_up = Some(limit);
-                    match timeout_at(limit, progress.changed()).await {
-                        Ok(changed) => changed.map_err(|_| closed(Stopped))?,
-                        Err(_) => {
-                            let message = format!("{runner} is not connected, output is missing");
-                            send(w, &error("log", message)).await?;
-                            readable = false;
-                        }
+                    if shown.as_ref() != Some(&info) {
+                        send(w, &Response::Run(info.clone())).await?;
+                        shown = Some(info);
                     }
+                    progress.changed().await.map_err(|_| closed(Stopped))?;
                     continue;
                 }
                 Err(Offline) => {}
             }
         }
         if over || mode == Mode::Now {
+            if readable && over && is_incomplete(&now.info) {
+                let message = "not all of it could be stored";
+                send(w, &error("log", message)).await?;
+                if mode != Mode::Attach {
+                    return Ok(());
+                }
+            }
             send(w, &Response::LogEnd).await?;
             if mode == Mode::Attach {
                 send(w, &Response::Run(now.info)).await?;
@@ -126,6 +146,12 @@ pub async fn follow(
         }
         progress.changed().await.map_err(|_| closed(Stopped))?;
     }
+}
+
+/// Whether the runner could not store all of the output.
+fn is_incomplete(info: &RunInfo) -> bool {
+    let mut reasons = info.reason.iter().flat_map(|r| r.split("; "));
+    reasons.any(|r| r.starts_with(INCOMPLETE))
 }
 
 pub fn closed(_: Stopped) -> io::Error {

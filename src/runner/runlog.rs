@@ -11,6 +11,8 @@ use base64::engine::general_purpose::STANDARD;
 
 use crate::proto::{LogRecord, Stream};
 
+/// Begins the reason of a run whose output could not all be written.
+pub const INCOMPLETE: &str = "its log is not complete";
 /// The most output in one record, before it is encoded.
 pub const MAX_RECORD: usize = 64 * 1024;
 

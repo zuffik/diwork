@@ -420,6 +420,20 @@ fn a_run_without_a_code_is_125_and_says_why() {
     cancelled.end().failed_with("cancelled");
 }
 
+#[test]
+fn missing_output_never_looks_like_success() {
+    let place = Place::running();
+    for (code, expected) in [(0, 125), (3, 3)] {
+        let command = format!("echo x; rm \"$DIWORK_STATE_DIR\"/logs/*; exit {code}");
+        let ended = place.run(&command).end();
+        assert_eq!(ended.code, Some(expected), "{ended:?}");
+        let message = "diwork: some output is missing: ";
+        assert!(ended.err().contains(message), "{ended:?}");
+        let explained = ended.err().contains("ended with 0, but");
+        assert_eq!(explained, code == 0, "{ended:?}");
+    }
+}
+
 // --- services that end ---------------------------------------------------
 
 #[test]

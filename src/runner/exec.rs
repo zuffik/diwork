@@ -18,7 +18,7 @@ use tokio::time::{Instant, sleep, timeout};
 
 use crate::proto::{Stream, Submit};
 use crate::runner::procs;
-use crate::runner::runlog::{LogWriter, MAX_RECORD};
+use crate::runner::runlog::{INCOMPLETE, LogWriter, MAX_RECORD};
 
 /// The open files a command may have, if the system allows that many. A service
 /// started by launchd gets 256, which is too few for a build.
@@ -482,7 +482,7 @@ impl Log {
             Ok(len) => {
                 grew.send_replace(len);
             }
-            Err(e) => self.failure = Some(format!("its log is not complete: {e}")),
+            Err(e) => self.failure = Some(format!("{INCOMPLETE}: {e}")),
         }
     }
 }

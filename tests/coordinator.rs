@@ -1992,6 +1992,88 @@ async fn who_follows_a_run_hears_that_its_runner_is_away_and_back() {
     assert!(!info(dir.path(), &run).await.runner_offline);
 }
 
+/// Shorter than a moment.
+fn impatient() -> Timing {
+    Timing {
+        restart_grace: MOMENT / 3,
+        ..fast()
+    }
+}
+
+#[tokio::test]
+async fn output_of_an_ended_run_waits_for_its_runner_as_long_as_it_takes() {
+    let dir = state_dir();
+    let log = dir.path().join("test.log");
+    let _coordinator = Coordinator::start_with(dir.path(), impatient()).await;
+    let mut first = box_with_8(dir.path()).await;
+    let (mut client, run) = submitted(dir.path(), owned(submit("app", 1))).await;
+    first.start().await;
+    first.started(&run).await;
+    let request: ToRunner = first.recv().await;
+    assert!(matches!(request, ToRunner::ReadLog { .. }));
+    first.finished(&run, Some(3), None).await;
+    until_state(dir.path(), &run, RunState::Finished).await;
+    drop(first);
+    // The result is known. That it is not the last word is known as well.
+    let ended = client.run_in(RunState::Finished).await;
+    assert_eq!((ended.exit_code, ended.runner_offline), (Some(3), true));
+    client.silent().await;
+
+    let mut writer = LogWriter::create(&log).unwrap();
+    writer.append(Stream::Out, b"late").unwrap();
+    let mut second = box_with_8(dir.path()).await;
+    answer_read(&mut second, &log).await;
+    let (pieces, _) = output(&mut client, 0).await;
+    assert_eq!(pieces, [(Stream::Out, b"late".to_vec())]);
+    let last = client.run_in(RunState::Finished).await;
+    assert_eq!((last.exit_code, last.runner_offline), (Some(3), false));
+}
+
+#[tokio::test]
+async fn a_connected_runner_that_does_not_send_the_output_is_not_waited_for() {
+    let dir = state_dir();
+    let _coordinator = Coordinator::start_with(dir.path(), impatient()).await;
+    let mut runner = box_with_8(dir.path()).await;
+    let (mut client, run) = submitted(dir.path(), owned(submit("app", 1))).await;
+    runner.start().await;
+    runner.started(&run).await;
+    client.run_in(RunState::Running).await;
+    // While it is running, the output may still come.
+    client.silent().await;
+    runner.finished(&run, Some(0), None).await;
+    let answer: Response = client.recv().await;
+    assert!(matches!(answer, Response::Error { code, .. } if code == "log"));
+    assert_eq!(client.recv::<Response>().await, Response::LogEnd);
+    client.run_in(RunState::Finished).await;
+}
+
+#[tokio::test]
+async fn a_log_that_could_not_be_written_whole_is_said_to_miss_output() {
+    let dir = state_dir();
+    let log = dir.path().join("test.log");
+    let _coordinator = Coordinator::start(dir.path()).await;
+    let mut runner = box_with_8(dir.path()).await;
+    let (mut client, run) = submitted(dir.path(), owned(submit("app", 1))).await;
+    runner.start().await;
+    runner.started(&run).await;
+    let mut writer = LogWriter::create(&log).unwrap();
+    writer.append(Stream::Out, b"some").unwrap();
+    answer_read(&mut runner, &log).await;
+    let reason = "1 of its processes could not be ended; its log is not complete: disk full";
+    runner.finished(&run, Some(0), Some(reason)).await;
+    answer_read(&mut runner, &log).await;
+    let mut codes = Vec::new();
+    loop {
+        match client.recv().await {
+            Response::Error { code, .. } => codes.push(code),
+            Response::LogEnd => break,
+            _ => {}
+        }
+    }
+    assert_eq!(codes, ["log"]);
+    client.run_in(RunState::Finished).await;
+}
+
 #[tokio::test]
 async fn output_that_was_read_to_its_end_is_not_waited_for() {
     let dir = state_dir();

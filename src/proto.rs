@@ -52,8 +52,9 @@ pub enum Request {
     Why(Box<Submit>),
     /// Follows a run to its end: `Run` whenever it changes, its output from
     /// `offset`, then `LogEnd` and the final `Run`. An `Error` with the code
-    /// `log` in between means that output is missing. The same follows
-    /// `Accepted` after a `Submit` without `detach`.
+    /// `log` in between means that output is missing. A `Run` that has ended but
+    /// has `runner_offline` is not the final one: the rest of the output waits for
+    /// the runner. The same follows `Accepted` after a `Submit` without `detach`.
     Attach {
         run: RunId,
         /// The run is cancelled when this connection closes, unless it is detached.
@@ -154,7 +155,7 @@ pub struct RunInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runner: Option<String>,
     /// The runner that has the run is not connected, so nothing is known about how
-    /// it goes. Left out when false.
+    /// it goes, or its output cannot be read. Left out when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub runner_offline: bool,
     pub weight: u32,
