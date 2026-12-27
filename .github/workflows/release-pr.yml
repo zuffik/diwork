@@ -9,6 +9,10 @@ on:
 
 permissions: {}
 
+defaults:
+  run:
+    shell: bash # with pipefail, which the default does not have
+
 concurrency:
   group: release-pr
   cancel-in-progress: false
@@ -23,11 +27,29 @@ jobs:
       contents: write # the branch of the pull request
       pull-requests: write # opens and updates it
     steps:
+      # The conditions of jobs and steps take `TRUE` for `true`. This does not.
+      - name: Look at the switch
+        id: switch
+        env:
+          RELEASES_ENABLED: ${{ vars.RELEASES_ENABLED }}
+        run: |
+          if [ "$RELEASES_ENABLED" = true ]; then
+            echo "on=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::RELEASES_ENABLED is not exactly \`true\`: nothing happens."
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.switch.outputs.on == 'true'
         with:
           fetch-depth: 0 # the changelog comes from the commits
           persist-credentials: false
+      - name: Refuse pull requests that only look like the release
+        if: steps.switch.outputs.on == 'true'
+        run: .github/scripts/refuse-foreign-prs.sh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - uses: release-plz/action@657f8e1af14ddd2a742c9aa156dcf4074329f273 # v0.5.150
+        if: steps.switch.outputs.on == 'true'
         with:
           command: release-pr
         env:

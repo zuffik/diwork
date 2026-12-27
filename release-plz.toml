@@ -1,7 +1,7 @@
 # release-plz prepares the pull request with the next version and CHANGELOG.md. It releases
 # nothing: that is done by .github/workflows/release.yml after the merge.
 [workspace]
-# release.yml recognises the pull request by this.
+# .github/scripts recognise the pull request by this.
 pr_branch_prefix = "release-plz-"
 pr_name = "release: diwork {{ version }}"
 # Only these make a new version. Documentation, tests and the like wait for the next one.

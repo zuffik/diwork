@@ -20,7 +20,7 @@ For whoever owns the repository. Nothing here is needed to use diwork.
    the commits. Without a `feat`, a `fix` or a `!` since the last release there is none.
 3. GitHub holds back the checks of a pull request that a workflow has opened. Press
    **Approve workflows to run** in it.
-4. Read the pull request and merge it. **The merge is the release.**
+4. [Check the pull request](#before-you-merge) and merge it. **The merge is the release.**
 5. [release.yml](../.github/workflows/release.yml) runs all checks again, builds the packages,
    and then creates the tag and the GitHub release. After that it publishes to crates.io and
    pushes the formula to the Homebrew tap.
@@ -32,7 +32,24 @@ For whoever owns the repository. Nothing here is needed to use diwork.
 | with `!` | 0.1.0 → 0.2.0 | 1.0.0 → 2.0.0 |
 
 To choose another version or other words in the changelog, edit the branch of the pull
-request just before the merge. The next push to `main` writes it anew.
+request just before the merge. The next push to `main` closes a pull request that somebody has
+edited, and opens a new one without those changes.
+
+### Before you merge
+
+Anybody can open a pull request with the same title from a fork. Merge only if all of this
+holds:
+
+- The author is `github-actions[bot]`.
+- The branch is `release-plz-…` in `zuffik/diwork`: the line under the title says "from
+  `release-plz-…`", without another owner before the name.
+- **Files changed** lists only `Cargo.toml`, `Cargo.lock` and `CHANGELOG.md`, and otherwise only
+  what you have changed there in `README.md` yourself.
+
+release-plz recognises its pull request only by the name of the branch, and would take one from
+a fork for its own. So `Release pull request` fails while such a one is open. Do not merge it,
+close it, and run the workflow again. `Release` releases nothing from a fork, and nothing if a
+branch `release-plz-…` changed other files.
 
 What the parts do:
 
@@ -47,7 +64,8 @@ What the parts do:
 ## What starts a release, and what does not
 
 Every job that opens the pull request, releases or publishes runs only if the repository
-variable `RELEASES_ENABLED` is exactly `true`. Without the variable:
+variable `RELEASES_ENABLED` is `true`. GitHub also starts the first job for `TRUE`, but its first
+step takes only exactly `true`, and nothing else happens without it. Without the variable:
 
 | Event | What happens |
 |---|---|
@@ -58,7 +76,7 @@ variable `RELEASES_ENABLED` is exactly `true`. Without the variable:
 | **Re-run jobs** on an old run | the jobs are skipped |
 
 With the variable, a push to `main` still releases only if its last commit is the merge of a
-pull request from a branch `release-plz-…` of this repository. A tag pushed by hand still
+pull request from a branch `release-plz-…` or `release-fix-…` of this repository. A tag pushed by hand still
 starts nothing. If it has the name of the next version, the release stops with an error
 before anything is published.
 
@@ -114,10 +132,13 @@ allows that only for a crate that exists, so the first version is published by h
 
 1. Actions → Release pull request → Run workflow. The pull request is for the version that
    `Cargo.toml` already has, 0.1.0, and fills `CHANGELOG.md` from all commits so far, also with
-   fixes of things that nobody outside has seen. Shorten it as you like.
-2. Merge it. The GitHub release and the Homebrew formula are made. The job `crates.io` fails
+   fixes of things that nobody outside has seen.
+2. In the branch of this pull request, and as the last thing before the merge, shorten the
+   changelog as you like and change the [README](#the-readme-of-the-first-release). crates.io and
+   the archive show the README as it is at the merge.
+3. Merge it. The GitHub release and the Homebrew formula are made. The job `crates.io` fails
    and says that the first version has to be published by hand.
-3. On crates.io: Account Settings → API Tokens → New Token, with the scope `publish-new`, only
+4. On crates.io: Account Settings → API Tokens → New Token, with the scope `publish-new`, only
    for the crate `diwork`, and the shortest time. Then:
 
    ```sh
@@ -130,25 +151,71 @@ allows that only for a crate that exists, so the first version is published by h
    ```
 
    Revoke the token on the same page.
-4. On crates.io: `diwork` → Settings → Trusted Publishing → Add → GitHub. Repository owner
+5. On crates.io: `diwork` → Settings → Trusted Publishing → Add → GitHub. Repository owner
    `zuffik`, repository name `diwork`, workflow filename `release.yml`, environment `release`.
    Also turn on that new versions need trusted publishing, so that no token can publish.
-5. In the failed run: Re-run failed jobs. It finds the version on crates.io and ends well.
-6. Try `brew install zuffik/tap/diwork` and `cargo install diwork`, and change the chapter
-   "Installing" of the README, which calls both planned.
+6. In the failed run, within 30 days: Re-run failed jobs. It finds the version on crates.io and
+   ends well.
+7. Try `brew install zuffik/tap/diwork` and `cargo install diwork`.
 
-Until step 3 is done, `Release pull request` fails with a message that the package is not in
+Until step 4 is done, `Release pull request` fails with a message that the package is not in
 the registry.
+
+### The README of the first release
+
+Only the chapter "Installing" speaks of releases. Its beginning, up to the warning about setting
+up the machine, becomes:
+
+> diwork runs on macOS. On a Mac with Apple silicon, install it with [Homebrew](https://brew.sh):
+> `brew install zuffik/tap/diwork`. On any Mac you can build it with
+> [Rust](https://www.rust-lang.org/tools/install) 1.89 or newer and the command line tools of
+> Xcode (`xcode-select --install`): `cargo install diwork`.
+
+- Of the commands below it, only `diwork coordinator install` and `diwork runner install` remain.
+- The services run the program where Homebrew or cargo has put it. That it is copied to
+  `~/.local/bin/diwork` holds only for a build directory, and so does the hint about `PATH`.
+- To update: `brew upgrade diwork` or `cargo install diwork`, and then the same two commands. To
+  remove it: the two `uninstall` commands first, then `brew uninstall diwork` or
+  `cargo uninstall diwork`.
+- The last sentence becomes: "Linux and a `.deb` package are planned, but do not exist yet."
 
 ## When something fails
 
-- **A check, or the build:** nothing is released yet. If it was chance, use Re-run failed jobs.
-  Otherwise fix it on a branch with a name like `release-plz-fix-build` in this repository and
-  merge its pull request: that merge releases as well.
-- **`GitHub release`:** delete a draft that it may have left, then Re-run failed jobs.
-- **`crates.io` or `Homebrew`:** Re-run failed jobs. What is done already is not done twice.
+Use **Re-run failed jobs**, not *Re-run all jobs*, unless it says so below: once the tag exists, a
+run from the start stops. GitHub allows a re-run only for 30 days. After that, a new version is
+the way out.
 
-Use *failed* jobs, not *all* jobs: once the tag exists, a run from the start stops.
+- **`Release` is green after the merge, but "nothing to release":** GitHub did not know the
+  pull request of the commit yet, although the job asks for 15 seconds. Use Re-run all jobs.
+  After an ordinary push this message is right.
+- **"does not say which pull request":** GitHub gave an error or an empty answer. Re-run failed
+  jobs.
+- **"also changed …":** the pull request changed files that do not belong to a release. Nothing is
+  released. Look at them. If they are right, merge any small change from a branch
+  `release-fix-…`, see the next point.
+- **A check, or the build:** nothing is released yet. If it was chance, use Re-run failed jobs.
+  Otherwise fix it on a branch with a name like `release-fix-build` in this repository and
+  merge its pull request. That merge releases the version in `Cargo.toml`, whatever files it
+  changes, so nobody but you should have such a branch.
+- **`GitHub release`, "Resource not accessible by integration" or "Not Found":** a workflow may not
+  make a tag on a commit when files in `.github/workflows` have changed, for example when it is
+  run again after such a change on `main`. Make the tag yourself. The commit is in the run:
+
+  ```sh
+  git fetch origin
+  git tag v0.2.0 COMMIT
+  git push origin v0.2.0
+  ```
+
+  Then Re-run failed jobs. If it is refused still, download the `package-…` artifacts of the run,
+  make the release for this tag on the GitHub website with all files in them, and use Re-run
+  failed jobs once more: it goes on if every file is there with the right checksum.
+- **`GitHub release`, any other error:** delete a draft that it may have left, then Re-run failed
+  jobs. If the release was published before the job failed, the job notices and goes on.
+- **`GitHub release`, "missing or different":** delete the release on GitHub, but not the tag, then
+  Re-run failed jobs.
+- **`crates.io` or `Homebrew`:** Re-run failed jobs. What is done already is not done twice, and an
+  older formula never replaces a newer one.
 
 ## Undoing a bad release
 
@@ -156,9 +223,11 @@ A published version cannot be replaced, neither on crates.io nor for those who h
 way out is nearly always a new version with a `fix: `. Until it is there:
 
 1. **Homebrew:** revert the commit in `homebrew-tap` with `git revert` and push it. New
-   installations get the version before.
-2. **crates.io:** `cargo yank --version 0.2.0 diwork`, or the button on the page of the version.
-   `cargo install diwork` then takes another one. `--undo` takes it back.
+   installations get the version before. For the first release there is none: the revert removes
+   the formula, and `brew install` finds nothing until the next version.
+2. **crates.io:** the button **Yank** on the page of the version. `cargo install diwork` then takes
+   the version before, and fails if there is none. The same button takes it back. `cargo yank`
+   does the same, but needs a login with a token that has the scope `yank`.
 3. **GitHub:** edit the release, write on top what is wrong, and tick **Set as a pre-release**,
    so that it is not the latest one. Do not delete the release or its files while the formula
    points to them, and never move the tag.
