@@ -370,3 +370,100 @@ fn a_nested_call_keeps_its_directory_over_a_restart_of_the_coordinator() {
     let ended = client.end();
     assert_eq!((ended.code, ended.out()), (Some(0), "0\n"), "{ended:?}");
 }
+
+/// Writes a line for each SIGTERM and then cleans up for a second. What bash says about
+/// it would end it when the runner has crashed.
+const COUNTER: &str = "exec 2>/dev/null; trap 'echo got >>count' TERM; touch ready; \
+                       until [ -e count ]; do sleep 0.05; done; \
+                       for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do \
+                       sleep 0.05; done; touch cleaned; exit 3";
+
+/// Runs COUNTER so many levels deep, lets `end` end it and counts the signals. Once
+/// as the command itself, and once as a child that outlives it.
+fn each_signal_comes_once(timeout: &str, end: impl Fn(&Place)) {
+    for levels in 0..=2 {
+        for inner in ["exec bash counter", "bash counter & wait"] {
+            let place = Place::running();
+            std::fs::write(place.work("counter"), COUNTER).unwrap();
+            std::fs::write(place.work("level0"), inner).unwrap();
+            for level in 1..=levels {
+                // The last client that started is in `client`, the first in `client1`.
+                let script = format!(
+                    "\"$diwork\" . '. ./level{}' & echo $! >client{level}; wait $!; wait",
+                    level - 1
+                );
+                std::fs::write(place.work(&format!("level{level}")), script).unwrap();
+            }
+            let mut command = place.diwork();
+            command.args(["--timeout", timeout, "work"]);
+            command.arg(format!(". ./level{levels}"));
+            let client = Client::start(command_with_binary(command));
+            appears(place.work("ready"));
+            end(&place);
+            appears(place.work("cleaned"));
+            let count = std::fs::read_to_string(place.work("count")).unwrap();
+            assert_eq!(count, "got\n", "{levels} levels, {inner}");
+            drop(client);
+        }
+    }
+}
+
+fn command_with_binary(mut command: std::process::Command) -> std::process::Command {
+    command.env("diwork", binary());
+    command
+}
+
+#[test]
+fn a_cancel_signals_each_process_once() {
+    each_signal_comes_once("20s", |place| {
+        let run = place.until_state("running")["run"].clone();
+        let ended = place.client(["cancel", run.as_str().unwrap()]).end();
+        assert_eq!(ended.code, Some(0), "{ended:?}");
+    });
+}
+
+#[test]
+fn the_time_limit_of_the_outer_run_signals_each_process_once() {
+    each_signal_comes_once("2s", |_| {});
+}
+
+#[test]
+fn the_end_of_the_runner_signals_each_process_once() {
+    each_signal_comes_once("20s", |place| {
+        place.end("runner", SIGTERM);
+    });
+}
+
+#[test]
+fn the_runner_after_a_crash_signals_each_process_once() {
+    each_signal_comes_once("20s", |place| {
+        // It has to have noted the processes.
+        std::thread::sleep(Duration::from_secs(3));
+        place.end("runner", SIGKILL);
+        place.start("runner");
+        assert!(!place.path("state/scopes").exists());
+    });
+}
+
+#[test]
+fn a_signal_to_one_nested_client_reaches_each_process_below_it_once() {
+    // The outermost one, and the innermost one.
+    for level in ["client1", "client2"] {
+        each_signal_comes_once("20s", |place| {
+            let deepest = ["client2", "client1"].map(|c| place.work(c).exists());
+            match deepest {
+                [false, false] => {
+                    place.until_state("running");
+                    let run = place.runs()[0]["run"].as_str().unwrap().to_string();
+                    place.client(["cancel", &run]).end();
+                }
+                [false, true] => {
+                    unsafe { libc::kill(place.process("client1").0, SIGTERM) };
+                }
+                _ => {
+                    unsafe { libc::kill(place.process(level).0, SIGTERM) };
+                }
+            }
+        });
+    }
+}

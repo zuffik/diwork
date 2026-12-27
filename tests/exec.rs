@@ -105,6 +105,7 @@ impl Run {
             nice: self.nice,
             shared: &self.shared,
             grace: self.grace,
+            scope: None,
         };
         let running = spawn(&self.submit, &settings, Output::Log(log, grew), owned)?;
         self.started.push((running.pid, running.start));

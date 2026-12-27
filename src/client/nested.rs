@@ -19,6 +19,7 @@ use crate::config::RunnerConfig;
 use crate::proto::{Request, Response, RunInfo, Submit};
 use crate::runner::exec::{Exit, Known, Output, Owned, Settings, spawn};
 use crate::runner::external::Tracker;
+use crate::runner::scope::{SCOPE_VARIABLE, Scope};
 use crate::runner::{GRACE, RUN_VARIABLE, procs};
 
 /// How often to look which processes belong to the command, as the runner does.
@@ -96,6 +97,7 @@ pub async fn run(
             nice: 0,
             shared: &machine.shared,
             grace: GRACE,
+            scope: Scope::inside(submit.env.get(SCOPE_VARIABLE).map(String::as_str)),
         };
         let running = spawn(&submit, &settings, Output::Inherited, owned.clone());
         let running = running.context("the command could not be started")?;
@@ -113,6 +115,7 @@ pub async fn run(
             exit = &mut running.done => break exit.context("internal error: the command was lost")?,
             signal = signals.next() => if told.is_none() {
                 told = Some(signal);
+                // Whether the processes still have to get a signal is found out there.
                 // Fails when it is already being ended.
                 let _ = running.kill.try_send(CANCELLED.into());
             },
