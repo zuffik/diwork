@@ -1506,6 +1506,45 @@ async fn socket_is_0600_and_env_is_absent_from_snapshot_events_and_db_after_star
 }
 
 #[tokio::test]
+async fn a_reader_of_the_database_holds_up_nobody() {
+    let dir = state_dir();
+    let _coordinator = Coordinator::start(dir.path()).await;
+    let secret = Submit {
+        env: BTreeMap::from([("TOKEN".into(), SECRET.into())]),
+        ..submit("app", 1)
+    };
+    let (_c, run) = submitted(dir.path(), secret).await;
+    let reader = rusqlite::Connection::open(dir.path().join("diwork.db")).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let count = "SELECT count(*) FROM env";
+    let envs: i64 = reader.query_row(count, [], |r| r.get(0)).unwrap();
+    assert_eq!(envs, 1);
+
+    // The environment goes, but the reader still needs the old pages.
+    let mut runner = box_with_8(dir.path()).await;
+    runner.start().await;
+    runner.started(&run).await;
+    until_state(dir.path(), &run, RunState::Running).await;
+    let begun = tokio::time::Instant::now();
+    for i in 0..10 {
+        submitted(dir.path(), submit(&format!("p{i}"), 8)).await;
+        status(dir.path()).await;
+    }
+    // One wait of a second for each of them would take far longer.
+    let took = begun.elapsed();
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    assert!(!files_with(dir.path(), SECRET).is_empty());
+
+    reader.execute_batch("COMMIT").unwrap();
+    let gone = async {
+        while !files_with(dir.path(), SECRET).is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(PATIENCE, gone).await.unwrap();
+}
+
+#[tokio::test]
 async fn an_unreadable_request_gets_one_error_without_its_content() {
     let dir = state_dir();
     let _coordinator = Coordinator::start(dir.path()).await;

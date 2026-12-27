@@ -18,7 +18,7 @@ use super::model::{Env, RunRecord, RunnerRecord};
 
 const SCHEMA_VERSION: i64 = 1;
 const PAGE: usize = 4096;
-/// Someone else may be looking into the database. Everything waits meanwhile.
+/// How long a write waits for another program that writes. Readers are no obstacle.
 const BUSY: Duration = Duration::from_secs(1);
 
 pub struct Store {
@@ -170,10 +170,15 @@ impl Store {
     /// someone else reads the database just now, the next call does it.
     pub fn scrub(&mut self) -> anyhow::Result<()> {
         if self.scrub {
-            let busy: i64 = self
+            // Never waits: a long reader would hold up everything, every time.
+            self.db.busy_timeout(Duration::ZERO)?;
+            let busy = self
                 .db
-                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
-            self.scrub = busy != 0;
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                    r.get::<_, i64>(0)
+                });
+            self.db.busy_timeout(BUSY)?;
+            self.scrub = busy? != 0;
         }
         Ok(())
     }
