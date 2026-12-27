@@ -29,9 +29,12 @@ pub fn is_older(a: &str, b: &str) -> bool {
     a != b && key(a) < key(b)
 }
 
+/// The numbers, whether it is a release, and the parts after `-` if it is not.
+type Key<'a> = ([u64; 3], bool, Vec<(Option<u64>, &'a str)>);
+
 /// Something that is ordered as versions are. A version before a release, like
 /// `1.0.0-rc.2`, comes before that release.
-fn key(version: &str) -> Option<([u64; 3], bool, Vec<(Option<u64>, &str)>)> {
+fn key(version: &str) -> Option<Key<'_>> {
     let version = version.split('+').next()?;
     let (numbers, before) = match version.split_once('-') {
         Some((numbers, before)) => (numbers, Some(before)),
