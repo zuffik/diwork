@@ -8,8 +8,8 @@ fail() {
     exit 1
 }
 
-# Right after a merge GitHub may not know the pull request yet. For a commit that was pushed
-# without one, the answer stays empty.
+# Right after a merge GitHub may not know the pull request yet, or not that it is merged. For
+# a commit that was pushed without one, the answer stays empty.
 pulls=
 for attempt in 1 2 3 4; do
     if [ "$attempt" -gt 1 ]; then sleep 5; fi
@@ -17,9 +17,17 @@ for attempt in 1 2 3 4; do
     if answer=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls"); then
         pulls=$(jq -ce arrays <<<"$answer") || pulls=
     fi
-    if [ -n "$pulls" ] && [ "$pulls" != "[]" ]; then break; fi
+    # An empty text is no input for jq, and -e makes that a failure too.
+    if jq -e --arg repo "$GITHUB_REPOSITORY" '
+        length > 0 and all(.merged_at != null or .head.repo.full_name != $repo
+            or (.head.ref | startswith("release-plz-") or startswith("release-fix-") | not))
+        ' <<<"$pulls" >/dev/null; then break; fi
 done
 if [ -z "$pulls" ]; then fail "GitHub does not say which pull request this commit is from."; fi
+
+version=$(cargo metadata --no-deps --format-version 1 | jq -er '.packages[0].version')
+code=0
+git ls-remote --exit-code origin "refs/tags/v$version" || code=$?
 
 # A fork can use the same name for a branch, so the repository is compared as well.
 pull=$(jq -r --arg repo "$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" '
@@ -29,6 +37,9 @@ pull=$(jq -r --arg repo "$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" '
     | select(. != null) | "\(.number) \(.head.ref)"' <<<"$pulls")
 if [ -z "$pull" ]; then
     echo "This commit is not the merge of a release pull request: nothing to release."
+    if [ "$code" = 2 ]; then
+        echo "::warning::There is no tag v$version yet. If this was the merge of a release, see docs/releasing.md."
+    fi
     exit 0
 fi
 number=${pull%% *}
@@ -47,9 +58,6 @@ if [[ $branch == release-plz-* ]]; then
     fi
 fi
 
-version=$(cargo metadata --no-deps --format-version 1 | jq -er '.packages[0].version')
-code=0
-git ls-remote --exit-code origin "refs/tags/v$version" || code=$?
 case $code in
 0) fail "There is a tag v$version already." ;;
 2) ;; # no such tag

@@ -35,6 +35,16 @@ To choose another version or other words in the changelog, edit the branch of th
 request just before the merge. The next push to `main` closes a pull request that somebody has
 edited, and opens a new one without those changes.
 
+What the parts do:
+
+| Tool | For |
+|---|---|
+| release-plz | only the pull request. It never publishes or makes tags here |
+| dist | the archives and their checksums. Its own workflow is not used: it starts with a tag, and has no switch like `RELEASES_ENABLED` |
+| cargo-about | `THIRD-PARTY-LICENSES.md`, which is in every package but not in the repository. A crate with a licence that is not in `about.toml` stops the build |
+| `packaging/homebrew/diwork.rb.in` | the formula. The one that dist generates cannot say which commands come next |
+| cargo-deb | the `.deb` packages, see [Linux](#linux) |
+
 ### Before you merge
 
 Anybody can open a pull request with the same title from a fork. Merge only if all of this
@@ -51,16 +61,6 @@ a fork for its own. So `Release pull request` fails while such a one is open. Do
 close it, and run the workflow again. `Release` releases nothing from a fork, and nothing if a
 branch `release-plz-…` changed other files.
 
-What the parts do:
-
-| Tool | For |
-|---|---|
-| release-plz | only the pull request. It never publishes or makes tags here |
-| dist | the archives and their checksums. Its own workflow is not used: it starts with a tag, and has no switch like `RELEASES_ENABLED` |
-| cargo-about | `THIRD-PARTY-LICENSES.md`, which is in every package but not in the repository. A crate with a licence that is not in `about.toml` stops the build |
-| `packaging/homebrew/diwork.rb.in` | the formula. The one that dist generates cannot say which commands come next |
-| cargo-deb | the `.deb` packages, see [Linux](#linux) |
-
 ## What starts a release, and what does not
 
 Every job that opens the pull request, releases or publishes runs only if the repository
@@ -76,9 +76,9 @@ step takes only exactly `true`, and nothing else happens without it. Without the
 | **Re-run jobs** on an old run | the jobs are skipped |
 
 With the variable, a push to `main` still releases only if its last commit is the merge of a
-pull request from a branch `release-plz-…` or `release-fix-…` of this repository. A tag pushed by hand still
-starts nothing. If it has the name of the next version, the release stops with an error
-before anything is published.
+pull request from a branch `release-plz-…` or `release-fix-…` of this repository. A tag
+pushed by hand still starts nothing. If it has the name of the next version, the release stops
+with an error before anything is published.
 
 `Cargo.toml` has no `publish = false`, because release-plz and `cargo publish` would refuse to
 work with it. The variable protects against the workflows. `cargo publish` on your own machine
@@ -87,6 +87,9 @@ is protected only by the fact that it needs a login to crates.io.
 ## Setting it up once
 
 Do the variable last.
+
+crates.io needs an account before the first `cargo publish`: log in there with GitHub, and enter and
+confirm an email address under Account Settings.
 
 **1. The tap.** Create the public repository `zuffik/homebrew-tap` on GitHub, with a README, so
 that it has a branch.
@@ -187,7 +190,8 @@ the way out.
 
 - **`Release` is green after the merge, but "nothing to release":** GitHub did not know the
   pull request of the commit yet, although the job asks for 15 seconds. Use Re-run all jobs.
-  After an ordinary push this message is right.
+  After an ordinary push this message is right. The warning that the version has no tag yet
+  comes with every push before the first release, and later only if a release is unfinished.
 - **"does not say which pull request":** GitHub gave an error or an empty answer. Re-run failed
   jobs.
 - **"also changed …":** the pull request changed files that do not belong to a release. Nothing is
@@ -197,6 +201,14 @@ the way out.
   Otherwise fix it on a branch with a name like `release-fix-build` in this repository and
   merge its pull request. That merge releases the version in `Cargo.toml`, whatever files it
   changes, so nobody but you should have such a branch.
+- **"There is a tag v… already":** harmless if that version is released: somebody has used Re-run
+  all jobs, or merged a branch `release-fix-…` although the version was out. If there is no
+  release with this tag on GitHub and the version is neither on crates.io nor in the tap, the tag
+  is a stray one. Only then may you delete it, with `git push origin --delete v0.2.0`, and use
+  Re-run failed jobs.
+- **`GitHub release`, "The tag v… is on another commit":** never harmless, as this commit is not
+  released. If the other commit was never released, checked as above, delete the tag and use
+  Re-run failed jobs. If it was, leave the tag alone and make a new version.
 - **`GitHub release`, "Resource not accessible by integration" or "Not Found":** a workflow may not
   make a tag on a commit when files in `.github/workflows` have changed, for example when it is
   run again after such a change on `main`. Make the tag yourself. The commit is in the run:
@@ -215,7 +227,8 @@ the way out.
 - **`GitHub release`, "missing or different":** delete the release on GitHub, but not the tag, then
   Re-run failed jobs.
 - **`crates.io` or `Homebrew`:** Re-run failed jobs. What is done already is not done twice, and an
-  older formula never replaces a newer one.
+  older formula never replaces a newer one. Pre-releases like 1.0.0-rc.1 are not supported there:
+  the comparison takes them for newer than 1.0.0.
 
 ## Undoing a bad release
 
