@@ -1344,6 +1344,29 @@ async fn run_unknown_to_a_returning_runner_is_lost() {
 }
 
 #[tokio::test]
+async fn a_cancelled_run_unknown_to_a_returning_runner_is_cancelled() {
+    let dir = state_dir();
+    let _coordinator = Coordinator::start(dir.path()).await;
+    let mut first = box_with_8(dir.path()).await;
+    let (_client, run) = submitted(dir.path(), submit("app", 8)).await;
+    first.start().await;
+    first.started(&run).await;
+    until_state(dir.path(), &run, RunState::Running).await;
+    let cancel = Request::Cancel { run: run.clone() };
+    assert_eq!(ask(dir.path(), cancel).await, Response::Ok);
+    // It crashes before it could say that the run has ended.
+    drop(first);
+    let _second = box_with_8(dir.path()).await;
+    let ended = until(dir.path(), |now| {
+        let run = now.runs.iter().find(|r| r.run == run).unwrap();
+        !matches!(run.state, RunState::Assigned | RunState::Running)
+    })
+    .await;
+    assert_eq!(ended.runs[0].state, RunState::Cancelled);
+    assert_eq!(ended.runs[0].reason.as_deref(), Some("cancelled"));
+}
+
+#[tokio::test]
 async fn a_state_that_cannot_be_stored_ends_the_coordinator() {
     let dir = state_dir();
     let coordinator = Coordinator::start(dir.path()).await;

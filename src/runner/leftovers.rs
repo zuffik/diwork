@@ -10,8 +10,10 @@ use libc::{SIGKILL, SIGTERM, c_int};
 use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, sleep};
 
-use crate::proto::{FinishedRun, RunId};
+use crate::proto::RunId;
 use crate::runner::exec::{KILL_PATIENCE, LOOK_EVERY, is_same, may_signal};
+use crate::runner::external::Tracker;
+use crate::runner::procs;
 use crate::runner::trouble::Trouble;
 
 /// A run and its processes: nothing of its command or environment.
@@ -92,54 +94,74 @@ fn write(path: &Path, runs: &[SavedRun]) -> std::io::Result<()> {
     std::fs::rename(&temporary, path)
 }
 
-/// Ends what is left of runs whose runner crashed and says how they ended. Only
-/// a process that has both the pid and the start time of a known one gets a
-/// signal.
-pub async fn end_leftovers(runs: &[SavedRun], grace: Duration) -> Vec<FinishedRun> {
+/// Ends what is left of the runs in the file, whose runner crashed.
+pub async fn end_leftovers(file: &mut RunsFile, grace: Duration) {
+    let runs = file.load();
+    // Kept up to date meanwhile: once a process has ended, its children could no
+    // longer be told from others, should this be interrupted.
+    end_processes(runs, grace, |runs| file.save(runs)).await;
+}
+
+/// Ends the known processes of `runs` and all that they started. Processes that
+/// were not seen to belong to one of the runs get no signal. `found` hears what
+/// belongs to them before each signal.
+pub async fn end_processes(
+    mut runs: Vec<SavedRun>,
+    grace: Duration,
+    mut found: impl FnMut(Vec<SavedRun>),
+) {
+    let mut tracker = Tracker::new(Vec::new());
+    for run in &mut runs {
+        run.owned.push((run.pid, run.start));
+        // The children of this process or of the first one are not all ours.
+        run.owned.retain(|(pid, _)| may_signal(*pid));
+        tracker.resume_run(run.run.clone(), run.pid, run.start, &run.owned);
+    }
     let begin = Instant::now();
-    signal(runs, SIGTERM);
-    while runs.iter().any(|run| count(run) > 0) {
+    let mut termed = false;
+    while !runs.is_empty() {
+        let procs = tokio::task::spawn_blocking(procs::all).await;
+        let procs = procs.ok().flatten();
+        if let Some(procs) = &procs {
+            tracker.update(procs, std::time::Instant::now());
+        }
+        for run in &mut runs {
+            run.owned = tracker.owned(&run.run);
+            run.owned.retain(|&(pid, start)| is_same(pid, start));
+        }
+        let left = runs.iter().any(|run| !run.owned.is_empty());
+        if procs.is_some() && !left {
+            return;
+        }
         if begin.elapsed() >= grace + KILL_PATIENCE {
             break;
         }
+        found(runs.clone());
         if begin.elapsed() >= grace {
-            signal(runs, SIGKILL);
+            signal(&runs, SIGKILL);
+        } else if procs.is_some() && !termed {
+            // Only now that all are known: those that lose their parent could not
+            // be found any more. What starts later may be cleaning up, so it gets
+            // no SIGTERM.
+            termed = true;
+            signal(&runs, SIGTERM);
         }
         sleep(LOOK_EVERY).await;
     }
-    let ended = |run: &SavedRun| {
-        let mut reason = "runner restarted".to_string();
-        let left = count(run);
-        if left > 0 {
-            reason += &format!("; {left} of its processes could not be ended");
+    for SavedRun { run, owned, .. } in &runs {
+        match owned.len() {
+            0 => eprintln!("diwork: {run}: it is not known whether all its processes ended"),
+            n => eprintln!("diwork: {run}: {n} of its processes could not be ended"),
         }
-        FinishedRun {
-            run: run.run.clone(),
-            exit_code: None,
-            reason: Some(reason),
-            // Nobody saw when it ended.
-            duration_s: 0.0,
-        }
-    };
-    runs.iter().map(ended).collect()
-}
-
-/// The processes of a run that are still there.
-fn left(run: &SavedRun) -> impl Iterator<Item = i32> {
-    let main = (run.pid, run.start);
-    let others = run.owned.iter().copied().filter(move |p| *p != main);
-    let all = std::iter::once(main).chain(others);
-    all.filter(|&(pid, start)| may_signal(pid) && is_same(pid, start))
-        .map(|(pid, _)| pid)
-}
-
-fn count(run: &SavedRun) -> usize {
-    left(run).count()
+    }
 }
 
 fn signal(runs: &[SavedRun], signal: c_int) {
-    for pid in runs.iter().flat_map(left) {
-        unsafe { libc::kill(pid, signal) };
+    for &(pid, start) in runs.iter().flat_map(|run| &run.owned) {
+        // The last look is right before the signal.
+        if may_signal(pid) && is_same(pid, start) {
+            unsafe { libc::kill(pid, signal) };
+        }
     }
 }
 

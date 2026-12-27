@@ -47,6 +47,9 @@ struct Run {
     start: u64,
     /// Whether the process group `pid` is known to still be the one the run made.
     holds_group: bool,
+    /// Nobody has looked since the runner before this one crashed, so only a
+    /// known process in the group shows that it is still the same group.
+    after_a_pause: bool,
     /// One per rule, in the same order.
     busy_since: Vec<Option<Instant>>,
 }
@@ -74,9 +77,23 @@ impl Tracker {
                 pid,
                 start,
                 holds_group: pid > 1,
+                after_a_pause: false,
                 busy_since: vec![None; self.rules.len()],
             },
         );
+    }
+
+    /// Goes on tracking a run that was tracked before a pause of any length, with
+    /// the processes known then. Those that got a pid of theirs since do not
+    /// count.
+    pub fn resume_run(&mut self, run: RunId, pid: i32, start: u64, owned: &[(i32, u64)]) {
+        self.add_run(run.clone(), pid, start);
+        for &(pid, start) in owned {
+            self.owned.insert(pid, (start, run.clone()));
+        }
+        if let Some(run) = self.runs.get_mut(&run) {
+            run.after_a_pause = true;
+        }
     }
 
     /// Stops tracking a run. What is left of it counts as external from now on.
@@ -142,6 +159,10 @@ impl Tracker {
         self.owned.retain(|pid, (start, _)| alive(*pid, *start));
 
         for (id, run) in &mut self.runs {
+            if std::mem::take(&mut run.after_a_pause) {
+                let known = |p: &Proc| self.owned.get(&p.pid).is_some_and(|(_, r)| r == id);
+                run.holds_group &= procs.iter().any(|p| p.pgid == run.pid && known(p));
+            }
             if alive(run.pid, run.start) {
                 // Again, in case the last snapshot was older than the run.
                 self.owned.insert(run.pid, (run.start, id.clone()));
@@ -482,6 +503,47 @@ mod tests {
         let mut foreign = proc(105, 1, "server");
         foreign.pgid = 100;
         tracker.update(&[foreign], now + secs(4));
+        assert!(owned_pids(&tracker).is_empty());
+    }
+
+    /// A run whose main process was 100, resumed with these known processes.
+    fn resumed(owned: &[(i32, u64)]) -> Tracker {
+        let mut tracker = Tracker::new(vec![]);
+        tracker.resume_run("r".into(), 100, 100_000, owned);
+        tracker
+    }
+
+    #[test]
+    fn after_a_pause_children_and_the_group_of_known_processes_are_found() {
+        let mut tracker = resumed(&[(100, 100_000), (105, 105_000), (106, 106_000)]);
+        let in_group = |pid: i32, ppid: i32| Proc {
+            pgid: 100,
+            ..proc(pid, ppid, "sh")
+        };
+        // The main process has ended, 110 started and lost its parent, 111 left
+        // the group and 106 is somebody else by now.
+        let mut other = proc(106, 1, "sh");
+        other.start += 1;
+        let child_of_other = proc(112, 106, "sh");
+        let procs = [in_group(105, 1), in_group(110, 1), proc(111, 105, "sh")];
+        let procs = [&procs[..], &[other, child_of_other]].concat();
+        let now = Instant::now();
+        tracker.update(&procs, now);
+        assert_eq!(owned_pids(&tracker), [105, 110, 111]);
+        // From now on somebody looks, so it is still the same group.
+        tracker.update(&[in_group(113, 1)], now + secs(1));
+        assert_eq!(owned_pids(&tracker), [113]);
+    }
+
+    #[test]
+    fn after_a_pause_a_group_without_a_known_process_is_foreign() {
+        let mut tracker = resumed(&[(100, 100_000), (105, 105_000)]);
+        let mut foreign = proc(110, 1, "sh");
+        foreign.pgid = 100;
+        let now = Instant::now();
+        tracker.update(&[foreign.clone(), proc(105, 1, "sh")], now);
+        assert_eq!(owned_pids(&tracker), [105]);
+        tracker.update(&[foreign], now + secs(1));
         assert!(owned_pids(&tracker).is_empty());
     }
 

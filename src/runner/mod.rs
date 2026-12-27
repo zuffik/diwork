@@ -121,13 +121,13 @@ pub async fn serve_until(
     };
 
     let mut stop = pin!(stop);
-    let file = RunsFile::new(state_dir.join("runs.json"));
-    let leftovers = file.load();
-    let ended = tokio::select! {
-        ended = end_leftovers(&leftovers, GRACE) => ended,
+    let mut file = RunsFile::new(state_dir.join("runs.json"));
+    tokio::select! {
+        // The coordinator will miss them in the hello and call them lost.
+        _ = end_leftovers(&mut file, GRACE) => {}
         // The file stays, so the next one goes on with it.
         _ = &mut stop => return Ok(()),
-    };
+    }
 
     let cfg = Arc::new(cfg);
     let machine = Arc::new(Machine::new(cfg.clone(), procs, health, file));
@@ -145,7 +145,7 @@ pub async fn serve_until(
         pending: VecDeque::new(),
         starting: None,
         active: BTreeMap::new(),
-        finished: ended.into_iter().map(Finished::new).collect(),
+        finished: Vec::new(),
         link: None,
         retry_at: Instant::now(),
         last_state: None,
@@ -212,15 +212,6 @@ struct ActiveRun {
 struct Finished {
     run: FinishedRun,
     first_sent: Option<Instant>,
-}
-
-impl Finished {
-    fn new(run: FinishedRun) -> Finished {
-        Finished {
-            run,
-            first_sent: None,
-        }
-    }
 }
 
 enum Event {

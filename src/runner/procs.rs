@@ -100,6 +100,21 @@ pub fn start_time(pid: i32) -> Option<u64> {
     os::start_time(pid)
 }
 
+/// What `SystemProcs` sees, without arguments and CPU use. None when the system
+/// does not say.
+pub fn all() -> Option<Vec<Proc>> {
+    let proc = |p: RawProc| Proc {
+        pid: p.pid,
+        ppid: p.ppid,
+        pgid: p.pgid,
+        start: p.start,
+        exe: p.exe,
+        args: String::new(),
+        cpu_cores: 0.0,
+    };
+    Some(os::list()?.into_iter().map(proc).collect())
+}
+
 /// The running processes of this user in a process group: pid and start time.
 /// None when the system does not say.
 pub fn group(pgid: i32) -> Option<Vec<(i32, u64)>> {

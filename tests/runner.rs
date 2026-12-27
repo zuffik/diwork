@@ -731,14 +731,45 @@ async fn restart_kills_leftovers_of_its_previous_runs() {
     std::thread::spawn(move || unsafe { libc::waitpid(main.0, std::ptr::null_mut(), 0) });
 
     let _runner = place.again(|| place.runner(config(), system())).await;
-    let ended = place.until_state(&run, RunState::Cancelled).await;
+    let ended = place.until_state(&run, RunState::Lost).await;
     let state = other.try_wait();
     other.kill().unwrap();
     other.wait().unwrap();
-    assert_eq!(ended.reason.as_deref(), Some("runner restarted"));
+    assert_eq!(ended.reason.as_deref(), Some("box came back without it"));
     assert_eq!(ended.exit_code, None);
     gone(main).await;
     gone(child).await;
+    assert_eq!(state.unwrap(), None);
+}
+
+#[tokio::test]
+async fn what_a_run_started_after_the_crash_is_ended_too() {
+    let place = Place::new().await;
+    let _coordinator = place.coordinator().await;
+    let runner = place.runner(config(), system());
+    let command = format!("echo $$ > main; {WAIT_FOR_GO}; sleep 60 & echo $! > late; wait");
+    let run = place.submitted(place.submit("app", &command)).await;
+    let main = place.process("main").await;
+    place.until_state(&run, RunState::Running).await;
+    runner.crash().await;
+    place.touch("go");
+    let late = place.process("late").await;
+    let saved = std::fs::read_to_string(place.state().join("runs.json")).unwrap();
+    assert!(!saved.contains(&format!("[{},", late.0)), "{saved}");
+    let mut unrelated = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    std::thread::spawn(move || unsafe { libc::waitpid(main.0, std::ptr::null_mut(), 0) });
+
+    let _runner = place.again(|| place.runner(config(), system())).await;
+    place.until_state(&run, RunState::Lost).await;
+    let state = unrelated.try_wait();
+    unrelated.kill().unwrap();
+    unrelated.wait().unwrap();
+    let late_is_left = alive(late);
+    assert!(!late_is_left);
+    gone(main).await;
     assert_eq!(state.unwrap(), None);
 }
 

@@ -255,8 +255,11 @@ impl State {
         for i in 0..self.runs.len() {
             let run = &self.runs[i];
             if run.is_active_on(&name) && !hello.active.contains(&run.record.run) {
-                let reason = format!("{name} came back without it");
-                self.end(i, RunState::Lost, Some(reason), now);
+                let (state, reason) = match &run.record.cancel {
+                    Some(reason) => (RunState::Cancelled, reason.clone()),
+                    None => (RunState::Lost, format!("{name} came back without it")),
+                };
+                self.end(i, state, Some(reason), now);
             }
         }
     }
