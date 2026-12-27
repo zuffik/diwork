@@ -118,6 +118,7 @@ diwork --detach . "make"            # prints the id of the run and returns
 diwork status                       # what runs, and why something waits
 diwork logs -f r-91bc               # the output of a run
 diwork cancel r-91bc
+diwork --version                    # the version of this program
 ```
 
 A command may call `diwork` itself: the inner command then runs inside the outer run, without

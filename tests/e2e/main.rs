@@ -16,7 +16,7 @@ use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt;
 use std::time::{Duration, Instant};
 
-use harness::{Client, MOMENT, Place, alive, binary, canonical, ends, eventually};
+use harness::{Client, MOMENT, Place, alive, binary, canonical, ends, eventually, runner_toml};
 use libc::{SIGHUP, SIGINT, SIGKILL, SIGTERM};
 use serde_json::{Value, json};
 
@@ -460,8 +460,8 @@ fn missing_output_never_looks_like_success() {
 #[test]
 fn a_full_log_is_said_and_never_looks_like_success() {
     let place = Place::new();
-    let config = "name = \"box\"\nslots = 8\nmax_log = \"1MB\"\n";
-    std::fs::write(place.path("config/runner.toml"), config).unwrap();
+    let config = "max_log = \"1MB\"\n";
+    std::fs::write(place.path("config/runner.toml"), runner_toml(config)).unwrap();
     place.start("coordinator");
     place.start("runner");
     for (code, expected) in [(0, 125), (3, 3)] {

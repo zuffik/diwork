@@ -405,8 +405,9 @@ diwork: running inside r-91bc02aa, no slots of its own
   `diwork` ends with 125 and names it instead of waiting.
 - After an update, `diwork` also ends with 125 in another directory, until the coordinator
   is restarted with the new version.
-- If the coordinator does not run, the inner `diwork` waits up to 30 seconds for it, as it
-  may just be restarting during an update. Then it ends with 125.
+- If the coordinator does not run, the inner `diwork` waits about 30 seconds for it, as it
+  may just be restarting during an update. Then it ends with 125. The same holds if the
+  coordinator runs but does not answer.
 - Between commands inside of the same outer run there is no protection, neither by the
   directory nor by a lock: the outer run holds both for all of them.
 - The processes of the inner command belong to the outer run, and end with it at the

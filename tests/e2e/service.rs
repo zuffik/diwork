@@ -25,7 +25,7 @@ use libc::{SIGINT, SIGKILL, SIGTERM};
 use serde_json::{Value, json};
 
 use super::WAIT_FOR_GO;
-use super::harness::{Client, Place, binary, eventually, send_signal, wait};
+use super::harness::{Client, Place, binary, eventually, runner_toml, send_signal, wait};
 
 /// What the fake takes at least to end a service after `bootout` has returned.
 const LINGERS: Duration = Duration::from_millis(300);
@@ -1423,8 +1423,8 @@ fn another_coordinator_in_runner_toml_is_replaced_only_when_asked() {
     let launchd = Launchd::new(&place);
     launchd.install(Coordinator).unwrap();
     let config = place.path("config/runner.toml");
-    let text = "name = \"box\"\nslots = 8\ncoordinator = \"x:1\" # mine\n";
-    std::fs::write(&config, text).unwrap();
+    let text = runner_toml("coordinator = \"x:1\" # mine\n");
+    std::fs::write(&config, &text).unwrap();
     let error = launchd.install_runner(None, false).unwrap_err();
     assert!(error.contains("x:1") && error.contains("--coordinator local"));
     assert_eq!(launchd.changes(), NOTHING);

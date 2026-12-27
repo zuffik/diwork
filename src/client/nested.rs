@@ -24,6 +24,9 @@ use crate::runner::{GRACE, RUN_VARIABLE, procs};
 
 /// How often to look which processes belong to the command, as the runner does.
 const LOOK_EVERY: Duration = Duration::from_secs(2);
+/// How long to say goodbye when the command was never started. If the outer run is being
+/// cancelled, the script around this needs the rest of `GRACE` to clean up.
+const HEARD_EARLY_WITHIN: Duration = Duration::from_secs(1);
 /// How often to look at the end before something counts as left, and how long to wait
 /// in between.
 const LOOKS_AT_END: u32 = 6;
@@ -87,8 +90,7 @@ pub async fn run(
         let entered = tokio::select! {
             biased;
             signal = signals.next() => {
-                // It may have heard it all the same.
-                place.leave(socket).await;
+                place.leave_early(socket, &mut signals).await;
                 return Ok(128 + signal);
             }
             entered = place.enter(&mut conn, socket, false) => entered,
@@ -97,8 +99,7 @@ pub async fn run(
             Ok(None) => {}
             Ok(Some(why)) => bail!(why),
             Err(e) => {
-                // As above.
-                place.leave(socket).await;
+                place.leave_early(socket, &mut signals).await;
                 return Err(e);
             }
         }
@@ -108,7 +109,7 @@ pub async fn run(
     let result = command(&submit, outer, machine, &mut signals, &mut in_use).await;
     // What is left there ends with the outer run, and nobody says so before.
     if let Some(place) = place.filter(|_| !in_use) {
-        place.leave(socket).await;
+        place.leave(socket, HEARD_WITHIN).await;
     }
     result
 }
@@ -231,8 +232,18 @@ impl Place<'_> {
         })
     }
 
+    /// Before the command was started. The coordinator may have heard of it all the same.
+    /// Another signal ends this at once.
+    async fn leave_early(&self, socket: &Path, signals: &mut Signals) {
+        tokio::select! {
+            biased;
+            _ = signals.next() => {}
+            () = self.leave(socket, HEARD_EARLY_WITHIN) => {}
+        }
+    }
+
     /// The coordinator may just be restarting, so it is told until it hears it.
-    async fn leave(&self, socket: &Path) {
+    async fn leave(&self, socket: &Path, within: Duration) {
         let request = Request::NestEnd {
             run: self.outer.run.clone(),
             id: self.id.clone(),
@@ -247,10 +258,10 @@ impl Place<'_> {
                 sleep(RETRY).await;
             }
         };
-        if timeout(HEARD_WITHIN, heard).await.is_err() {
+        if timeout(within, heard).await.is_err() {
             let (dir, run) = (self.submit.dir.display(), &self.outer.run);
             say(&format!(
-                "cannot reach the coordinator, {dir} stays in use until {run} ends"
+                "cannot reach the coordinator, {dir} may stay in use until {run} ends"
             ));
         }
     }

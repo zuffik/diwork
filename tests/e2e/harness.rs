@@ -41,6 +41,13 @@ pub fn binary() -> &'static Path {
     })
 }
 
+/// The settings of the runner of a test, with more of them after the usual ones. The load
+/// that it sees is 0 already, because of `DIWORK_TEST_PROCS`. The limit makes sure that no
+/// run waits because the machine is busy, should that ever change.
+pub fn runner_toml(more: &str) -> String {
+    format!("name = \"box\"\nslots = 8\nmax_load_per_core = 1000.0\n{more}")
+}
+
 /// The directories and services of one test. Ends every process when dropped.
 pub struct Place {
     dir: tempfile::TempDir,
@@ -61,10 +68,9 @@ impl Place {
         for dir in ["work", "config", "state", "home"] {
             std::fs::create_dir(place.path(dir)).unwrap();
         }
-        let config = "name = \"box\"\nslots = 8\n\
-                      [[external]]\nname = \"editor\"\nprocess = [\"Editor\"]\n\
+        let config = "[[external]]\nname = \"editor\"\nprocess = [\"Editor\"]\n\
                       slots = 3\nblock_from = 4\n";
-        std::fs::write(place.path("config/runner.toml"), config).unwrap();
+        std::fs::write(place.path("config/runner.toml"), runner_toml(config)).unwrap();
         place.processes(json!([]));
         place
     }
