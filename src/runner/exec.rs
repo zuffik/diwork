@@ -459,6 +459,9 @@ async fn copy(out: &mut Pipe, err: &mut Pipe, log: &mut Log) {
             data = out.read(), if out_open => log.record(Stream::Out, data),
             data = err.read(), if err_open => log.record(Stream::Err, data),
         }
+        // A command that never pauses would keep this thread from looking at its
+        // sockets, for seconds and longer.
+        tokio::task::yield_now().await;
     }
 }
 

@@ -1117,6 +1117,52 @@ async fn a_runtime_with_a_single_thread_is_enough() {
 }
 
 #[tokio::test]
+async fn a_flood_of_output_does_not_keep_a_single_thread_from_the_coordinator() {
+    let place = Place::new().await;
+    let listener = place.listen();
+    let (stop, stopping) = oneshot::channel::<()>();
+    let dir = place.state();
+    let procs = Box::new(system());
+    // A thread of its own, so that only the runner has to share one.
+    let runner = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let serve = serve_until(config(), &dir, procs, Box::new(CalmHealth), async {
+            let _ = stopping.await;
+        });
+        runtime.block_on(serve)
+    });
+    let (mut peer, ..) = joined(&listener).await;
+    peer.give("r-1", &place.submit("app", "echo $$ > pid; exec yes"))
+        .await;
+    peer.started("r-1").await;
+    let command = place.process("pid").await;
+    let begin = Instant::now();
+    for req in 1..=5 {
+        let read = ToRunner::ReadLog {
+            req,
+            run: "r-1".into(),
+            offset: 0,
+            max: 256 * 1024,
+        };
+        peer.send(&read).await;
+        assert!(matches!(peer.news().await, FromRunner::LogChunk { req: r, .. } if r == req));
+    }
+    let kill = ToRunner::Kill {
+        run: "r-1".into(),
+        reason: "cancelled".into(),
+    };
+    peer.send(&kill).await;
+    assert_eq!(peer.finished("r-1").await.1, Some("cancelled".into()));
+    assert!(begin.elapsed() < Duration::from_secs(5));
+    gone(command).await;
+    drop(stop);
+    runner.join().unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn an_end_that_was_never_sent_is_sent_before_the_runner_ends() {
     let place = Place::new().await;
     let listener = place.listen();

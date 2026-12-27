@@ -93,6 +93,9 @@ pub async fn follow(
                     let message = format!("{runner}, which has the output, is not connected");
                     return send(w, &error("runner_offline", message)).await;
                 }
+                // It said how long the log is before it said that the run ended, and
+                // all of that has been read.
+                Err(Offline) if over && read_from == Some(now.generation) && now.len <= next => {}
                 Err(Offline) if over => {
                     // It may be back in a second. But the result is known and
                     // must not wait forever.

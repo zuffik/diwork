@@ -1972,6 +1972,28 @@ async fn output_continues_when_the_runner_is_back() {
 }
 
 #[tokio::test]
+async fn output_that_was_read_to_its_end_is_not_waited_for() {
+    let dir = state_dir();
+    let log = dir.path().join("test.log");
+    let _coordinator = Coordinator::start_with(dir.path(), Timing::default()).await;
+    let mut runner = box_with_8(dir.path()).await;
+    let (mut client, run) = submitted(dir.path(), owned(submit("app", 1))).await;
+    runner.start().await;
+    runner.started(&run).await;
+    let mut writer = LogWriter::create(&log).unwrap();
+    writer.append(Stream::Out, b"all").unwrap();
+    answer_read(&mut runner, &log).await;
+    // It ends the run and then itself, without answering anything more.
+    runner.finished(&run, None, Some("stopped")).await;
+    drop(runner);
+    let begin = tokio::time::Instant::now();
+    let (pieces, _) = output(&mut client, 0).await;
+    assert_eq!(pieces, [(Stream::Out, b"all".to_vec())]);
+    client.run_in(RunState::Cancelled).await;
+    assert!(begin.elapsed() < Duration::from_secs(5));
+}
+
+#[tokio::test]
 async fn a_client_that_stops_reading_holds_up_nobody() {
     let dir = state_dir();
     let log = dir.path().join("test.log");
