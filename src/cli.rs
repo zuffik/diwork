@@ -1,0 +1,296 @@
+//! The arguments, and what each command starts.
+
+use std::ffi::{OsStr, OsString};
+use std::path::PathBuf;
+use std::process::exit;
+use std::time::Duration;
+
+use anyhow::{Context, bail, ensure};
+
+use crate::client::{self, say};
+use crate::config::{Kind, Overrides, load_runner, parse_duration};
+use crate::{coordinator, paths, runner};
+
+/// The exit code for errors of diwork itself.
+pub const FAILED: i32 = 125;
+
+const USAGE: &str = "\
+Runs a command in a directory as soon as there is room for it.
+
+usage: diwork [options] <dir> \"command\"
+
+  --id NAME          the task of that name in diwork.toml, or just a label
+  --kind KIND        test, e2e, build, check or other
+  --weight N         how many slots it takes
+  --needs A,B        what the runner must have
+  --on RUNNER        run only there
+  --lock NAME        never at the same time as others with this lock
+  --timeout TIME     end it after this long, like 90s, 30m or 2h (60m)
+  --max-wait TIME    give up when it has not started within this time
+  --detach           print the id of the run and do not wait for it
+  --force            start it without regard to slots, load and other programs
+  --why              only show where it would start, or why it would not
+";
+
+/// One command to run, as given.
+#[derive(Debug, Default, PartialEq)]
+pub struct RunArgs {
+    pub dir: PathBuf,
+    pub command: String,
+    pub overrides: Overrides,
+    pub max_wait: Option<Duration>,
+    pub detach: bool,
+    pub force: bool,
+    pub why: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum Action {
+    Help,
+    Coordinator,
+    Runner,
+    Run(RunArgs),
+}
+
+/// Never returns: a runtime that is dropped would wait for threads that hang.
+pub fn main() -> ! {
+    let action = parse(std::env::args_os().skip(1).collect());
+    let code = action.and_then(|action| match action {
+        Action::Help => {
+            // Nobody is left to tell when this fails.
+            let _ = std::io::Write::write_all(&mut std::io::stdout(), USAGE.as_bytes());
+            Ok(0)
+        }
+        Action::Coordinator => {
+            let state = paths::state_dir()?;
+            until_done(async { coordinator::serve(&state).await.map(|()| 0) })
+        }
+        Action::Runner => {
+            let state = paths::state_dir()?;
+            let cfg = load_runner(&paths::config_dir()?.join("runner.toml"))?;
+            until_done(async {
+                let (procs, health) = runner::sources(&cfg);
+                runner::serve(cfg, &state, procs, health).await.map(|()| 0)
+            })
+        }
+        Action::Run(args) => {
+            let (request, socket) = client::prepare(args)?;
+            until_done(client::run::run(request, socket))
+        }
+    });
+    exit(code.unwrap_or_else(|e| {
+        say(&format!("{e:#}"));
+        FAILED
+    }))
+}
+
+/// Ends the process with the exit code, or returns the error.
+fn until_done(work: impl Future<Output = anyhow::Result<i32>>) -> anyhow::Result<i32> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let done = runtime.block_on(work);
+    // Not dropped, see `main`.
+    runtime.shutdown_background();
+    done
+}
+
+fn parse(args: Vec<OsString>) -> anyhow::Result<Action> {
+    let mut args = args.into_iter();
+    let Some(first) = args.next() else {
+        bail!("expected <dir> \"command\", see diwork --help");
+    };
+    // A subcommand wins over a directory of the same name.
+    if first == "daemon" {
+        let service = args.next();
+        let service = service.as_deref().and_then(OsStr::to_str);
+        return match (service, args.next()) {
+            (Some("coordinator"), None) => Ok(Action::Coordinator),
+            (Some("runner"), None) => Ok(Action::Runner),
+            _ => bail!("expected coordinator or runner after daemon"),
+        };
+    }
+    parse_run(std::iter::once(first).chain(args))
+}
+
+fn parse_run(mut args: impl Iterator<Item = OsString>) -> anyhow::Result<Action> {
+    let mut run = RunArgs::default();
+    let dir = loop {
+        let Some(arg) = args.next() else {
+            bail!("expected <dir> \"command\", see diwork --help");
+        };
+        let option = arg.to_str().filter(|a| a.starts_with('-'));
+        let Some(option) = option else { break arg };
+        let (name, given) = match option.split_once('=') {
+            Some((name, value)) => (name, Some(value.to_string())),
+            None => (option, None),
+        };
+        let has_value = given.is_some();
+        let mut value = || {
+            let value = match given.clone() {
+                Some(value) => value,
+                None => text(
+                    args.next()
+                        .with_context(|| format!("{name} needs a value"))?,
+                )?,
+            };
+            ensure!(!value.is_empty(), "{name} needs a value");
+            anyhow::Ok(value)
+        };
+        let o = &mut run.overrides;
+        match name {
+            "--id" => o.id = Some(value()?),
+            "--kind" => o.kind = Some(kind(&value()?)?),
+            "--weight" => {
+                let weight = value()?.parse().ok().filter(|w| *w > 0);
+                o.weight = Some(weight.context("--weight must be a number, at least 1")?);
+            }
+            "--needs" => {
+                let value = value()?;
+                let names = value.split(',').map(str::trim).filter(|n| !n.is_empty());
+                o.needs.extend(names.map(String::from));
+                ensure!(!o.needs.is_empty(), "--needs needs a value");
+            }
+            "--on" => o.on = Some(value()?),
+            "--lock" => o.locks.push(value()?),
+            "--timeout" => o.timeout = Some(duration(name, &value()?)?),
+            "--max-wait" => run.max_wait = Some(duration(name, &value()?)?),
+            "--output" | "--env" => {
+                bail!("{name} is not supported yet, it comes with remote runners")
+            }
+            "--help" | "-h" => return Ok(Action::Help),
+            "--detach" | "--force" | "--why" => {
+                ensure!(!has_value, "{name} takes no value");
+                match name {
+                    "--detach" => run.detach = true,
+                    "--force" => run.force = true,
+                    _ => run.why = true,
+                }
+            }
+            _ => bail!("unknown option {name}, see diwork --help"),
+        }
+    };
+    run.dir = dir.into();
+    let command = args.next();
+    run.command = text(command.context("expected <dir> \"command\", see diwork --help")?)?;
+    ensure!(!run.command.trim().is_empty(), "the command is empty");
+    ensure!(
+        !run.command.starts_with('-'),
+        "options go before the directory, not after it: {}",
+        run.command
+    );
+    ensure!(
+        args.next().is_none(),
+        "the command must be a single argument, in quotes"
+    );
+    Ok(Action::Run(run))
+}
+
+fn text(arg: OsString) -> anyhow::Result<String> {
+    arg.into_string()
+        .map_err(|arg| anyhow::anyhow!("not valid UTF-8: {}", arg.display()))
+}
+
+fn duration(option: &str, value: &str) -> anyhow::Result<Duration> {
+    let duration = parse_duration(value).with_context(|| option.to_string())?;
+    ensure!(!duration.is_zero(), "{option} must be above 0");
+    Ok(duration)
+}
+
+fn kind(name: &str) -> anyhow::Result<Kind> {
+    Ok(match name {
+        "test" => Kind::Test,
+        "e2e" => Kind::E2e,
+        "build" => Kind::Build,
+        "check" => Kind::Check,
+        "other" => Kind::Other,
+        _ => bail!("--kind must be test, e2e, build, check or other, not {name}"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parsed(args: &[&str]) -> anyhow::Result<Action> {
+        parse(args.iter().map(OsString::from).collect())
+    }
+
+    fn refused(args: &[&str]) -> String {
+        format!("{:#}", parsed(args).unwrap_err())
+    }
+
+    #[test]
+    fn every_option_is_understood() {
+        let args = [
+            "--id",
+            "unit",
+            "--kind=e2e",
+            "--weight",
+            "3",
+            "--needs",
+            "a,b",
+            "--needs",
+            "c",
+            "--on",
+            "box",
+            "--lock",
+            "x",
+            "--lock=y",
+            "--timeout",
+            "30m",
+            "--max-wait",
+            "2h",
+            "--detach",
+            "--force",
+            "--why",
+            "dir",
+            "make -j",
+        ];
+        let expected = RunArgs {
+            dir: "dir".into(),
+            command: "make -j".into(),
+            overrides: Overrides {
+                id: Some("unit".into()),
+                kind: Some(Kind::E2e),
+                weight: Some(3),
+                needs: vec!["a".into(), "b".into(), "c".into()],
+                on: Some("box".into()),
+                locks: vec!["x".into(), "y".into()],
+                timeout: Some(Duration::from_secs(30 * 60)),
+            },
+            max_wait: Some(Duration::from_secs(2 * 60 * 60)),
+            detach: true,
+            force: true,
+            why: true,
+        };
+        assert_eq!(parsed(&args).unwrap(), Action::Run(expected));
+    }
+
+    #[test]
+    fn a_wrong_value_names_its_option() {
+        for (args, message) in [
+            (vec!["--kind", "x"], "--kind must be"),
+            (vec!["--weight", "many"], "--weight must be"),
+            (vec!["--timeout", "5"], "--timeout: `5` is not a duration"),
+            (vec!["--lock"], "--lock needs a value"),
+            (vec!["--id="], "--id needs a value"),
+            (vec!["--needs", ","], "--needs needs a value"),
+            (vec!["--why=x"], "--why takes no value"),
+        ] {
+            let error = refused(&args);
+            assert!(error.starts_with(message), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_option_after_the_directory_is_not_taken_for_the_command() {
+        assert!(refused(&["dir", "--detach", "true"]).contains("before the directory"));
+    }
+
+    #[test]
+    fn help_is_there() {
+        assert_eq!(parsed(&["--help"]).unwrap(), Action::Help);
+        assert_eq!(parsed(&["-h"]).unwrap(), Action::Help);
+    }
+}

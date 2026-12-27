@@ -164,6 +164,10 @@ pub fn resolve(
     global: &Path,
 ) -> anyhow::Result<TaskSpec> {
     ensure!(o.weight != Some(0), "--weight must be at least 1");
+    ensure!(
+        o.timeout != Some(Duration::ZERO),
+        "--timeout must be above 0"
+    );
     let project = match project_file(dir)? {
         Some(path) => load_tasks(&path)?,
         None => Vec::new(),
@@ -228,16 +232,17 @@ fn project_file(dir: &Path) -> anyhow::Result<Option<PathBuf>> {
     let dir = dir
         .canonicalize()
         .with_context(|| dir.display().to_string())?;
-    // `.git` is a directory, or a file in a worktree.
-    let root = dir
-        .ancestors()
-        .find(|a| a.join(".git").exists())
-        .unwrap_or(&dir);
+    let root = git_root(&dir).unwrap_or(&dir);
     Ok(dir
         .ancestors()
         .take_while(|a| a.starts_with(root))
         .map(|a| a.join(PROJECT_FILE))
         .find(|p| p.exists()))
+}
+
+/// The nearest directory with a `.git`, which is a file in a worktree.
+pub fn git_root(dir: &Path) -> Option<&Path> {
+    dir.ancestors().find(|a| a.join(".git").exists())
 }
 
 /// The tasks of a file in the order of writing. A missing file has none.
