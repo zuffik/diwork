@@ -4,6 +4,7 @@ use std::io;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde_json::error::Category;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Longest line accepted, without its newline.
@@ -23,7 +24,13 @@ pub enum WireError {
     /// A line over `MAX_LINE`. The connection cannot be used any further.
     TooLong,
     /// A line that is not the expected message. The next one can still be read.
-    Invalid(serde_json::Error),
+    /// Holds nothing of the line, which may carry environment values.
+    Invalid {
+        category: Category,
+        line: usize,
+        /// 0 when the position is not known, like `line`.
+        column: usize,
+    },
 }
 
 impl std::fmt::Display for WireError {
@@ -31,7 +38,14 @@ impl std::fmt::Display for WireError {
         match self {
             WireError::Io(e) => write!(f, "connection failed: {e}"),
             WireError::TooLong => write!(f, "message longer than {MAX_LINE} bytes"),
-            WireError::Invalid(e) => write!(f, "invalid message: {e}"),
+            WireError::Invalid {
+                category,
+                line,
+                column,
+            } => write!(
+                f,
+                "invalid message: {category:?} error at line {line} column {column}"
+            ),
         }
     }
 }
@@ -91,13 +105,18 @@ impl<R: AsyncBufRead + Unpin> Lines<R> {
         let message = serde_json::from_slice(&self.line);
         // Not `clear`: a large message must not keep its memory.
         self.line = Vec::new();
-        message.map(Some).map_err(WireError::Invalid)
+        message.map(Some).map_err(|e| WireError::Invalid {
+            category: e.classify(),
+            line: e.line(),
+            column: e.column(),
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::ClientRequest;
     use serde_json::{Value, json};
     use tokio::io::{AsyncWriteExt, BufReader};
 
@@ -127,9 +146,46 @@ mod tests {
         let mut lines = Lines::new(&b"not json\n1\n"[..]);
         assert!(matches!(
             lines.next::<Value>().await,
-            Err(WireError::Invalid(_))
+            Err(WireError::Invalid { .. })
         ));
         assert_eq!(lines.next::<u32>().await.unwrap(), Some(1));
+    }
+
+    /// Reads `line` as a request and returns everything the error can show.
+    async fn shown_error(line: &str) -> String {
+        let mut lines = Lines::new(line.as_bytes());
+        let error = lines.next::<ClientRequest>().await.unwrap_err();
+        assert!(std::error::Error::source(&error).is_none());
+        format!("{error} | {error:?} | {error:#?}")
+    }
+
+    fn submit_line(env: &str) -> String {
+        format!(
+            r#"{{"type":"submit","origin":"box","dir":"/work/app","project":"app","command":"make","task":{{"id":"app","kind":"build","weight":4,"weight_on":{{}},"needs":[],"prefer":[],"on":null,"locks":[],"timeout":{{"secs":60,"nanos":0}},"keep_children":false,"described":true}},"env":{env},"detach":false,"force":false}}"#
+        )
+    }
+
+    #[tokio::test]
+    async fn an_error_shows_nothing_of_the_message() {
+        let good = submit_line(r#"{"TOKEN":"s3cr3t-value"}"#);
+        let mut lines = Lines::new(good.as_bytes());
+        assert!(lines.next::<ClientRequest>().await.unwrap().is_some());
+
+        for (line, secret, category) in [
+            (submit_line(r#""TOKEN=s3cr3t-value""#), "s3cr3t", "Data"),
+            (submit_line(r#"{"TOKEN":918273645}"#), "918273645", "Data"),
+            (
+                good[..good.find("value").unwrap()].to_string(),
+                "s3cr3t",
+                "Eof",
+            ),
+        ] {
+            let shown = shown_error(&line).await;
+            assert!(!shown.contains(secret), "{shown}");
+            assert!(!shown.contains("TOKEN"), "{shown}");
+            assert!(shown.contains(category), "{shown}");
+            assert!(shown.contains("column"), "{shown}");
+        }
     }
 
     #[tokio::test]

@@ -230,6 +230,12 @@ pub struct RunEvent {
     pub exit_code: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_s: Option<f64>,
+    /// Why a queued run has not started. `run.queued` is sent again when it changes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting_for: Option<String>,
+    /// Why a run was cancelled, lost or ended without an exit code.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -497,6 +503,8 @@ mod tests {
             weight: 4,
             exit_code: Some(0),
             duration_s: Some(253.1),
+            waiting_for: None,
+            reason: None,
         }
     }
 
@@ -617,6 +625,35 @@ mod tests {
         assert_eq!(line.matches("\"type\"").count(), 1, "{line}");
         assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), spec);
         assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), response);
+    }
+
+    #[test]
+    fn run_events_say_why_only_when_there_is_a_why() {
+        let event = |run| {
+            serde_json::to_value(Event {
+                seq: 1,
+                ts: "2026-01-01T00:00:00Z".into(),
+                body: EventBody::RunQueued(run),
+            })
+            .unwrap()
+        };
+        let without = event(run_event());
+        assert!(without.get("waiting_for").is_none(), "{without}");
+        assert!(without.get("reason").is_none(), "{without}");
+
+        let run = RunEvent {
+            waiting_for: Some("box: 1 free slot of 4 needed".into()),
+            reason: Some("time limit".into()),
+            ..run_event()
+        };
+        let with = event(run.clone());
+        assert_eq!(with["waiting_for"], "box: 1 free slot of 4 needed");
+        assert_eq!(with["reason"], "time limit");
+        round_trip(Response::Event(Event {
+            seq: 1,
+            ts: "2026-01-01T00:00:00Z".into(),
+            body: EventBody::RunQueued(run),
+        }));
     }
 
     #[test]
