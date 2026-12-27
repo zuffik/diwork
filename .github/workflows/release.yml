@@ -1,0 +1,175 @@
+# Releases the version in Cargo.toml when the pull request of release-pr.yml is merged.
+#
+# There is no other way to start it: a tag starts nothing, and there is no manual start. The
+# tag is made here, together with the GitHub release. No job runs unless the repository
+# variable RELEASES_ENABLED is `true`.
+#
+# crates.io knows this file by its name, see docs/releasing.md before you rename it.
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+# No `concurrency`: it would cancel a waiting release when more commits are pushed.
+jobs:
+  plan:
+    name: Is this a release?
+    if: vars.RELEASES_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read # finds the one of this commit
+    outputs:
+      release: ${{ steps.plan.outputs.release }}
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Look for the merged release pull request
+        id: plan
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # A fork can use the same name for a branch, so the repository is compared as well.
+          number=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" |
+            jq -r --arg repo "$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" '
+              [.[] | select(.merged_at != null and .merge_commit_sha == $sha
+                and .base.ref == "main" and .head.repo.full_name == $repo
+                and (.head.ref | startswith("release-plz-")))][0].number // empty')
+          if [ -z "$number" ]; then
+            echo "This commit is not the merge of a release pull request: nothing to release."
+            exit 0
+          fi
+
+          version=$(cargo metadata --no-deps --format-version 1 | jq -er '.packages[0].version')
+          code=0
+          git ls-remote --exit-code origin "refs/tags/v$version" || code=$?
+          case $code in
+            0) echo "::error::There is a tag v$version already, see docs/releasing.md."; exit 1 ;;
+            2) ;; # no such tag
+            *) exit "$code" ;;
+          esac
+
+          echo "Releasing $version from pull request #$number."
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "release=true" >> "$GITHUB_OUTPUT"
+
+  checks:
+    name: Checks
+    needs: plan
+    if: vars.RELEASES_ENABLED == 'true' && needs.plan.outputs.release == 'true'
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  github-release:
+    name: GitHub release
+    needs: [plan, checks]
+    if: vars.RELEASES_ENABLED == 'true' && needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # the tag and the release
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: package-*
+          path: files
+          merge-multiple: true
+      - name: Take the notes from CHANGELOG.md
+        run: |
+          awk -v start="## [$VERSION]" '
+            index($0, "## [") == 1 { on = index($0, start) == 1; next }
+            on' CHANGELOG.md > notes.md
+          grep -q '[^[:space:]]' notes.md
+      - name: Create the tag and the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          (cd files && sha256sum -c -- *.sha256)
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "v$VERSION" --notes-file notes.md files/*
+
+  crates-io:
+    name: crates.io
+    needs: [plan, github-release]
+    if: vars.RELEASES_ENABLED == 'true' && needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: read
+      id-token: write # proves to crates.io that this workflow is asking
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Look at what is published
+        id: published
+        run: |
+          code=$(curl -sS --retry 3 -o index.txt -w '%{http_code}' https://index.crates.io/di/wo/diwork)
+          case $code in
+            200) ;;
+            404)
+              echo "::error::The first version has to be published by hand, see docs/releasing.md. Then run this job again."
+              exit 1 ;;
+            *) echo "::error::index.crates.io answered $code"; exit 1 ;;
+          esac
+          if jq -es --arg version "$VERSION" 'any(.vers == $version)' index.txt; then
+            echo "$VERSION is on crates.io already."
+            echo "done=true" >> "$GITHUB_OUTPUT"
+          fi
+          rm index.txt
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+        if: steps.published.outputs.done != 'true'
+      - name: Publish
+        if: steps.published.outputs.done != 'true'
+        # `cargo package` in ci.yml has built it. Here no foreign code runs beside the token.
+        run: cargo publish --locked --no-verify
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  homebrew:
+    name: Homebrew
+    needs: [plan, github-release]
+    if: vars.RELEASES_ENABLED == 'true' && needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release
+    permissions: {}
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: zuffik/homebrew-tap
+          ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          persist-credentials: true # for the push below
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: formula
+          path: Formula
+      - name: Push the formula
+        run: |
+          git add Formula/diwork.rb
+          if git diff --cached --quiet; then
+            echo "The tap has this formula already."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "diwork $VERSION"
+          git push

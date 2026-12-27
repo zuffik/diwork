@@ -1,0 +1,21 @@
+# release-plz prepares the pull request with the next version and CHANGELOG.md. It releases
+# nothing: that is done by .github/workflows/release.yml after the merge.
+[workspace]
+# release.yml recognises the pull request by this.
+pr_branch_prefix = "release-plz-"
+pr_name = "release: diwork {{ version }}"
+# Only these make a new version. Documentation, tests and the like wait for the next one.
+release_commits = '^(feat|fix)(\([^)]*\))?: |^[a-z]+(\([^)]*\))?!: '
+# Below 1.0.0: `fix` 0.1.0 -> 0.1.1, `feat` and breaking changes 0.1.0 -> 0.2.0.
+features_always_increment_minor = true
+# The library exists only for the program and its tests, nobody else is promised its API.
+semver_check = false
+
+[changelog]
+sort_commits = "newest"
+protect_breaking_commits = true
+commit_parsers = [
+    { message = "^feat", group = "Added" },
+    { message = "^fix", group = "Fixed" },
+    { message = "^.*", skip = true },
+]

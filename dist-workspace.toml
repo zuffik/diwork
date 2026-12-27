@@ -1,0 +1,22 @@
+# dist (https://axodotdev.github.io/cargo-dist) builds the archives and their checksums.
+# The workflows are written by hand and not by `dist generate`, see docs/releasing.md.
+[workspace]
+members = ["cargo:."]
+
+[dist]
+# The same version as in .github/scripts/install-tools.sh.
+cargo-dist-version = "0.34.0"
+# Which of these are built is decided in .github/workflows/ci.yml.
+targets = ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+# `cargo about` writes THIRD-PARTY-LICENSES.md before the build.
+auto-includes = false
+include = [
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE-APACHE",
+    "LICENSE-MIT",
+    "THIRD-PARTY-LICENSES.md",
+    "docs/",
+]
+# GitHub adds the source to every release by itself.
+source-tarball = false

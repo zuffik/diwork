@@ -1,0 +1,33 @@
+class Diwork < Formula
+  desc "Queue builds and other commands on your own machines, in slots"
+  homepage "https://github.com/zuffik/diwork"
+  url "https://github.com/zuffik/diwork/releases/download/v@VERSION@/diwork-aarch64-apple-darwin.tar.xz"
+  sha256 "@SHA256@"
+  license any_of: ["MIT", "Apache-2.0"]
+
+  depends_on arch: :arm64
+  depends_on :macos
+
+  def install
+    bin.install "diwork"
+    # Homebrew itself keeps the README, the changelog and the two licences.
+    doc.install "THIRD-PARTY-LICENSES.md", "docs"
+  end
+
+  def caveats
+    <<~EOS
+      Nothing runs yet. Install the two services, first the coordinator:
+        diwork coordinator install
+        diwork runner install
+      Run both again after every update.
+
+      Before you uninstall diwork with Homebrew, remove them:
+        diwork runner uninstall
+        diwork coordinator uninstall
+    EOS
+  end
+
+  test do
+    assert_match "diwork runner install", shell_output("#{bin}/diwork --help")
+  end
+end

@@ -2,10 +2,24 @@
 name = "diwork"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.89"
 description = "Queue builds and other commands on your own machines, in slots"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/zuffik/diwork"
-publish = false
+readme = "README.md"
+keywords = ["build", "queue", "scheduler", "launchd", "cli"]
+categories = ["command-line-utilities", "development-tools::build-utils"]
+# What only this repository needs. The tests are in the package and read the rest of docs.
+exclude = [
+    "/.github",
+    "/.superpowers",
+    "/about.hbs",
+    "/about.toml",
+    "/dist-workspace.toml",
+    "/docs/releasing.md",
+    "/packaging",
+    "/release-plz.toml",
+]
 
 [dependencies]
 anyhow = "1.0.105"
@@ -30,3 +44,30 @@ tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "test-uti
 # Otherwise the tests spend their time on the hash of a large program.
 [profile.dev.package.sha2]
 opt-level = 3
+
+# What the released binaries are built with, see docs/releasing.md.
+[profile.dist]
+inherits = "release"
+lto = "thin"
+
+# The .deb. It has no maintainer scripts and no units: it installs files and starts nothing.
+[package.metadata.deb]
+maintainer = "The diwork contributors <zuffik@users.noreply.github.com>"
+copyright = "2026, the diwork contributors"
+section = "utils"
+priority = "optional"
+depends = "$auto"
+extended-description = """\
+diwork gives a machine a number of slots. Every command takes some of them, and a \
+command that does not fit waits until it does. Programs that somebody opens without \
+diwork can count too."""
+assets = [
+    ["target/release/diwork", "usr/bin/", "755"],
+    ["README.md", "usr/share/doc/diwork/", "644"],
+    ["CHANGELOG.md", "usr/share/doc/diwork/", "644"],
+    ["LICENSE-APACHE", "usr/share/doc/diwork/", "644"],
+    ["LICENSE-MIT", "usr/share/doc/diwork/", "644"],
+    ["THIRD-PARTY-LICENSES.md", "usr/share/doc/diwork/", "644"],
+    ["docs/api.md", "usr/share/doc/diwork/docs/", "644"],
+    ["docs/configuration.md", "usr/share/doc/diwork/docs/", "644"],
+]

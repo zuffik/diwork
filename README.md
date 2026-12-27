@@ -39,8 +39,8 @@ slots starts beside the editor. The build starts by itself after the editor is c
 
 ## Installing
 
-diwork runs on macOS. There are no releases yet, so you build it from source. You need a
-current stable [Rust](https://www.rust-lang.org/tools/install) and the command line tools
+diwork runs on macOS. There are no releases yet, so you build it from source. You need
+[Rust](https://www.rust-lang.org/tools/install) 1.89 or newer and the command line tools
 of Xcode (`xcode-select --install`).
 
 > **diwork does not set up your machine.** Compilers, SDKs, Node, Docker, logins and

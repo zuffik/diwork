@@ -1,0 +1,16 @@
+# Third-party licences
+
+The diwork program contains the crates below, under these licences. SQLite, which
+libsqlite3-sys brings along, is in the public domain.
+{{#each licenses}}
+
+## {{{name}}}
+
+{{#each used_by}}
+- {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}} ({{{crate.repository}}}){{/if}}
+{{/each}}
+
+```text
+{{{text}}}
+```
+{{/each}}
