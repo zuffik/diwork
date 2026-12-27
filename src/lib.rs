@@ -3,4 +3,5 @@
 pub mod config;
 pub mod paths;
 pub mod proto;
+pub mod scheduler;
 pub mod wire;
