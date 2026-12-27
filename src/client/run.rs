@@ -1,12 +1,11 @@
 //! Submits a command and stands in for it: its output, its exit code and its end
 //! when the client is told to end.
 
-use std::fs::File;
+use std::cell::Cell;
 use std::future::{pending, poll_fn};
 use std::io::{self, ErrorKind, Write};
-use std::os::fd::{AsFd, AsRawFd};
 use std::path::{Path, PathBuf};
-use std::pin::{Pin, pin};
+use std::pin::Pin;
 use std::ptr::null;
 use std::task::Poll;
 use std::time::Duration;
@@ -16,12 +15,13 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use libc::{SIGHUP, SIGINT, SIGPIPE, SIGTERM, c_int};
 use tokio::signal::unix::{Signal, SignalKind, signal};
-use tokio::sync::{mpsc, oneshot};
-use tokio::time::{Instant, sleep, timeout};
+use tokio::sync::oneshot;
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 
+use super::print::{self, Messages, Output, Printing, Room};
 use super::{Conn, say};
 use crate::cli::FAILED;
-use crate::proto::{Request, Response, RunId, RunInfo, RunState, Stream};
+use crate::proto::{Request, Response, RunId, RunInfo, RunState};
 
 /// How long the client tries to get back to the coordinator. Time asleep does not
 /// count.
@@ -31,7 +31,10 @@ const RETRY: Duration = Duration::from_millis(250);
 /// How long the client, told to end, tries to say so to the coordinator. Without
 /// having heard it, that one cancels the run when the client does not come back.
 const HEARD_WITHIN: Duration = Duration::from_secs(10);
-/// A restart of the coordinator is over before this, so nobody has to know.
+/// How long the client stays after it was told to end. Longer than a runner takes
+/// to end a command that does not want to: 10 s, and 5 s more.
+const LEAVE_WITHIN: Duration = Duration::from_secs(20);
+/// A restart of the coordinator or the runner is over before this, so nobody has to know.
 const QUIET: Duration = Duration::from_secs(5);
 
 /// Runs what was asked for and returns the exit code of the client.
@@ -90,88 +93,119 @@ fn refusal(answer: Response) -> String {
     }
 }
 
-/// Stays until the run has ended, or until told to leave.
+/// Stays until the run has ended and its output is printed, or until told to leave.
 async fn follow(
     run: RunId,
     conn: Conn,
     socket: PathBuf,
     mut signals: Signals,
 ) -> anyhow::Result<i32> {
-    let (output, mut printed) = printer()?;
+    let Printing {
+        output,
+        mut output_done,
+        messages,
+        messages_done,
+    } = print::start()?;
     let follower = Follower {
         run: run.clone(),
         socket: socket.clone(),
         next: 0,
         waiting: None,
-        output: output.clone(),
+        away: None,
+        output,
+        messages: messages.clone(),
     };
+    let over = Cell::new(false);
+    let mut work = Box::pin(async {
+        let end = tokio::select! {
+            biased;
+            broken = &mut output_done => return Err(broken),
+            end = follower.follow(conn) => end,
+        };
+        over.set(true);
+        match output_done.await {
+            Ok(Ok(())) => Ok(end),
+            broken => Err(broken),
+        }
+    });
     // The first signal that came. It decides the exit code.
     let mut told = None;
-    let end = {
-        let mut following = pin!(follower.follow(conn));
-        let mut unheard: Pin<Box<dyn Future<Output = ()>>> = Box::pin(pending());
-        loop {
-            tokio::select! {
-                biased;
-                signal = signals.next() => {
-                    if told.replace(signal).is_some() {
-                        // The run is cancelled in any case, as the connection closes.
-                        return Ok(128 + signal);
-                    }
-                    if signal == SIGINT {
-                        let message = "ending the command, Ctrl+C again leaves at once";
-                        // Skipped when the terminal does not keep up anyway.
-                        let _ = output.try_send(Output::Message(message.into()));
-                    }
+    let mut unheard: Pin<Box<dyn Future<Output = ()>>> = Box::pin(pending());
+    let mut too_long: Pin<Box<dyn Future<Output = ()>>> = Box::pin(pending());
+    let (code, message) = loop {
+        tokio::select! {
+            biased;
+            signal = signals.next() => {
+                if told.replace(signal).is_some() {
+                    // The run is cancelled in any case, as the connection closes.
+                    return Ok(128 + signal);
+                }
+                if signal == SIGINT {
+                    messages.say(match over.get() {
+                        true => "printing the rest of the output, Ctrl+C again leaves at once",
+                        false => "ending the command, Ctrl+C again leaves at once",
+                    });
+                }
+                if !over.get() {
                     unheard = Box::pin(cancel(&socket, &run));
                 }
-                broken = &mut printed => return Ok(unprinted(broken, told)),
-                end = &mut following => break end,
-                _ = &mut unheard => {
+                too_long = Box::pin(sleep(LEAVE_WITHIN));
+            }
+            done = &mut work => break match done {
+                Ok(end) => verdict(&run, end, told),
+                Err(broken) => unprinted(broken, told),
+            },
+            _ = &mut unheard => {
+                unheard = Box::pin(pending());
+                if !over.get() {
                     let why = format!("cannot reach the coordinator, {run} may still be going");
-                    break End::Unknown(why);
+                    break verdict(&run, End::Unknown(why), told);
                 }
+            }
+            _ = &mut too_long => {
+                let why = match over.get() {
+                    true => "not all of the output was printed".into(),
+                    false => format!("{run} has not ended yet and may still be going"),
+                };
+                break verdict(&run, End::Unknown(why), told);
             }
         }
     };
 
-    let (code, message) = verdict(&run, end, told);
-    let finish = async {
-        if let Some(message) = message {
-            // Fails only when the printer has failed, which it tells itself.
-            let _ = output.send(Output::Message(message)).await;
-        }
-        drop(output);
-        printed.await
+    // It has senders of messages too.
+    drop(work);
+    if let Some(message) = message {
+        messages.say(message);
+    }
+    drop(messages);
+    let said = async {
+        // Whoever has told the client to end does not wait for a reader.
+        let limit = told.map_or(Duration::MAX, |_| Duration::from_secs(1));
+        let _ = timeout(limit, messages_done).await;
     };
     tokio::select! {
         biased;
         signal = signals.next() => Ok(128 + signal),
-        printed = finish => match printed {
-            Ok(Ok(())) => Ok(code),
-            broken => Ok(unprinted(broken, told)),
-        },
+        _ = said => Ok(code),
     }
 }
 
-/// The exit code when the output cannot be written.
+/// The exit code when the output cannot be written, and what to say about it.
 fn unprinted(
     broken: Result<io::Result<()>, oneshot::error::RecvError>,
     told: Option<c_int>,
-) -> i32 {
-    let signal = match broken {
+) -> (i32, Option<String>) {
+    let (signal, message) = match broken {
         // Nobody reads any more. That is how a command ends then.
-        Ok(Err(e)) if e.kind() == ErrorKind::BrokenPipe => Some(SIGPIPE),
-        Ok(Err(e)) => {
-            say(&format!("cannot write the output: {e}"));
-            None
-        }
-        _ => {
-            say("internal error: the output stopped");
-            None
-        }
+        Ok(Err(e)) if e.kind() == ErrorKind::BrokenPipe => (Some(SIGPIPE), None),
+        Ok(Err(e)) => (None, Some(format!("cannot write the output: {e}"))),
+        _ => (
+            None,
+            Some("internal error: the output has stopped".to_string()),
+        ),
     };
-    told.or(signal).map_or(FAILED, |signal| 128 + signal)
+    let code = told.or(signal).map_or(FAILED, |signal| 128 + signal);
+    (code, message)
 }
 
 /// Why there is nothing more to follow.
@@ -232,31 +266,63 @@ struct Follower {
     next: u64,
     /// Why the run waits, as last printed.
     waiting: Option<String>,
-    output: mpsc::Sender<Output>,
+    /// The runner of the run is not connected.
+    away: Option<Away>,
+    output: Output,
+    messages: Messages,
+}
+
+struct Away {
+    runner: String,
+    since: Instant,
+    said: bool,
 }
 
 impl Follower {
     async fn follow(mut self, mut conn: Conn) -> End {
         loop {
-            let message = match conn.next().await {
-                Some(message) => message,
-                None => match timeout(GIVE_UP, self.come_back()).await {
-                    Ok((new, message)) => {
-                        conn = new;
-                        message
-                    }
-                    Err(_) => {
-                        return End::Unknown(format!(
-                            "no connection to the coordinator for {} minutes, {} may still be going",
-                            GIVE_UP.as_secs() / 60,
-                            self.run
-                        ));
-                    }
-                },
+            let begin = Instant::now();
+            // Also notices a lost connection while nothing is read from it, because
+            // the output waits for its reader.
+            let room = tokio::select! {
+                biased;
+                room = self.output.room() => Some(room),
+                _ = conn.closed() => None,
             };
-            if let Some(end) = self.heard(message).await {
+            self.heard_nothing_for(begin.elapsed());
+            let message = match &room {
+                Some(_) => tokio::select! {
+                    message = conn.next() => message,
+                    _ = self.runner_due() => match self.runner_still_away() {
+                        Some(end) => return end,
+                        None => continue,
+                    },
+                },
+                None => None,
+            };
+            let received = match message {
+                Some(message) => (message, room),
+                None => {
+                    let begin = Instant::now();
+                    // The old connection stays until the new one owns the run.
+                    let Ok((new, message)) = timeout(GIVE_UP, self.come_back()).await else {
+                        return self.gave_up("no connection to the coordinator");
+                    };
+                    conn = new;
+                    self.heard_nothing_for(begin.elapsed());
+                    (message, None)
+                }
+            };
+            if let Some(end) = self.heard(received) {
                 return end;
             }
+        }
+    }
+
+    /// The runner may have been back meanwhile, so that time does not count.
+    fn heard_nothing_for(&mut self, time: Duration) {
+        if let Some(away) = &mut self.away {
+            away.since += time;
         }
     }
 
@@ -277,14 +343,48 @@ impl Follower {
             }
             if !said && begin.elapsed() >= QUIET {
                 said = true;
-                let message = "lost the coordinator, waiting for it to come back";
-                self.print(Output::Message(message.into())).await;
+                self.messages
+                    .say("lost the coordinator, waiting for it to come back");
             }
             sleep(RETRY).await;
         }
     }
 
-    async fn heard(&mut self, message: Response) -> Option<End> {
+    /// Returns when there is something to do about a runner that is away.
+    async fn runner_due(&self) {
+        match &self.away {
+            Some(away) => {
+                let after = if away.said { GIVE_UP } else { QUIET };
+                sleep_until(away.since + after).await
+            }
+            None => pending().await,
+        }
+    }
+
+    fn runner_still_away(&mut self) -> Option<End> {
+        let away = self.away.as_mut()?;
+        let runner = &away.runner;
+        if away.said {
+            let why = format!("no connection to the runner {runner}");
+            return Some(self.gave_up(&why));
+        }
+        self.messages.say(format!(
+            "lost the runner {runner}, waiting for it to come back"
+        ));
+        away.said = true;
+        None
+    }
+
+    fn gave_up(&self, why: &str) -> End {
+        let minutes = GIVE_UP.as_secs() / 60;
+        let run = &self.run;
+        End::Unknown(format!(
+            "{why} for {minutes} minutes, {run} may still be going"
+        ))
+    }
+
+    /// Never waits: the connection must not be left alone.
+    fn heard(&mut self, (message, room): (Response, Option<Room>)) -> Option<End> {
         match message {
             Response::Log {
                 next,
@@ -292,28 +392,20 @@ impl Follower {
                 data_b64,
                 ..
             } => {
-                let output = match STANDARD.decode(data_b64) {
-                    Ok(data) => Output::Data(stream, data),
-                    Err(_) => Output::Message("a piece of the output is damaged".into()),
-                };
-                self.print(output).await;
+                match STANDARD.decode(data_b64) {
+                    Ok(data) => self.output.print(stream, data, room),
+                    Err(_) => self.messages.say("a piece of the output is damaged"),
+                }
                 self.next = next;
             }
             Response::Run(info) => match info.state {
-                RunState::Queued | RunState::Assigned | RunState::Running => {
-                    if info.waiting_for.is_some() && info.waiting_for != self.waiting {
-                        let reason = info.waiting_for.as_deref().unwrap_or_default();
-                        self.print(Output::Message(format!("waiting: {reason}")))
-                            .await;
-                        self.waiting = info.waiting_for;
-                    }
-                }
+                RunState::Queued | RunState::Assigned | RunState::Running => self.going(info),
                 _ => return Some(End::Over(Box::new(info))),
             },
             // The result still follows.
             Response::Error { code, message } if code == "log" => {
-                let message = format!("some output is missing: {message}");
-                self.print(Output::Message(message)).await;
+                self.messages
+                    .say(format!("some output is missing: {message}"));
             }
             Response::Error { message, .. } => return Some(End::Unknown(message)),
             _ => {}
@@ -321,82 +413,27 @@ impl Follower {
         None
     }
 
-    async fn print(&self, output: Output) {
-        if self.output.send(output).await.is_err() {
-            // The printer has failed. Whoever waits for it ends all this.
-            pending().await
+    fn going(&mut self, info: RunInfo) {
+        if let Some(reason) = &info.waiting_for
+            && info.waiting_for != self.waiting
+        {
+            self.messages.say(format!("waiting: {reason}"));
+            self.waiting = info.waiting_for;
+        }
+        if !info.runner_offline {
+            if let Some(away) = self.away.take_if(|away| away.said) {
+                self.messages
+                    .say(format!("the runner {} is back", away.runner));
+            }
+            self.away = None;
+        } else if self.away.is_none() {
+            self.away = Some(Away {
+                runner: info.runner.unwrap_or_default(),
+                since: Instant::now(),
+                said: false,
+            });
         }
     }
-}
-
-#[derive(Debug, PartialEq)]
-enum Output {
-    Data(Stream, Vec<u8>),
-    /// Of diwork itself.
-    Message(String),
-}
-
-/// Prints on a thread of its own, or a pipe that nobody reads would keep the
-/// client from hearing signals. Tells when it has failed, or when everything is
-/// printed and nothing more can come.
-fn printer() -> io::Result<(mpsc::Sender<Output>, oneshot::Receiver<io::Result<()>>)> {
-    // Without the buffers of the standard library.
-    let mut out = File::from(io::stdout().as_fd().try_clone_to_owned()?);
-    let mut err = File::from(io::stderr().as_fd().try_clone_to_owned()?);
-    let (sender, outputs) = mpsc::channel(16);
-    let (ended, printed) = oneshot::channel();
-    std::thread::Builder::new().spawn(move || {
-        // Fails only when the client is ending.
-        let _ = ended.send(print(outputs, &mut out, &mut err));
-    })?;
-    Ok((sender, printed))
-}
-
-fn print(
-    mut outputs: mpsc::Receiver<Output>,
-    out: &mut (impl Write + AsRawFd),
-    err: &mut (impl Write + AsRawFd),
-) -> io::Result<()> {
-    // The command has left a line of stderr unfinished.
-    let mut unfinished = false;
-    while let Some(output) = outputs.blocking_recv() {
-        match output {
-            Output::Data(Stream::Out, data) => write(out, &data)?,
-            Output::Data(Stream::Err, data) => {
-                write(err, &data)?;
-                unfinished = data.last().map_or(unfinished, |b| *b != b'\n');
-            }
-            Output::Message(message) => {
-                let start = if unfinished { "\n" } else { "" };
-                write(err, format!("{start}diwork: {message}\n").as_bytes())?;
-                unfinished = false;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Like `write_all`, but also for a pipe that somebody who shares it has made
-/// non-blocking.
-fn write(to: &mut (impl Write + AsRawFd), mut data: &[u8]) -> io::Result<()> {
-    while !data.is_empty() {
-        match to.write(data) {
-            Ok(0) => return Err(ErrorKind::WriteZero.into()),
-            Ok(n) => data = &data[n..],
-            Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                let mut room = libc::pollfd {
-                    fd: to.as_raw_fd(),
-                    events: libc::POLLOUT,
-                    revents: 0,
-                };
-                // Whatever it says, writing again tells what is wrong.
-                unsafe { libc::poll(&mut room, 1, -1) };
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
 }
 
 /// The signals that ask the client to end.
@@ -435,10 +472,11 @@ fn is_ignored(signal: c_int) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Read;
-    use std::os::unix::net::UnixStream;
+    use tokio::net::UnixStream;
+    use tokio::sync::mpsc;
 
     use super::*;
+    use crate::wire::send;
 
     fn info(state: RunState, exit_code: Option<i32>, reason: Option<&str>) -> RunInfo {
         RunInfo {
@@ -455,6 +493,7 @@ mod tests {
             waiting_for: None,
             exit_code,
             duration_s: None,
+            runner_offline: false,
             reason: reason.map(Into::into),
         }
     }
@@ -513,70 +552,119 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn the_client_gives_up_on_the_coordinator_after_10_minutes() {
+    /// A follower with a coordinator to play and the messages it prints.
+    struct Played {
+        follower: Follower,
+        conn: Conn,
+        coordinator: UnixStream,
+        messages: mpsc::UnboundedReceiver<String>,
+        _dir: tempfile::TempDir,
+    }
+
+    fn play() -> Played {
         let dir = tempfile::tempdir().unwrap();
-        let (output, mut outputs) = mpsc::channel(16);
+        let (messages, said) = mpsc::unbounded_channel();
+        let printing = print::start().unwrap();
         let follower = Follower {
             run: "r-1".into(),
             socket: dir.path().join("diwork.sock"),
             next: 0,
             waiting: None,
-            output,
+            away: None,
+            output: printing.output,
+            messages: Messages(messages),
         };
-        let (stream, other) = tokio::net::UnixStream::pair().unwrap();
-        drop(other);
-        let begin = Instant::now();
-        let end = follower.follow(Conn::new(stream)).await;
-        assert_eq!(begin.elapsed().as_secs(), 600);
-        let End::Unknown(why) = end else {
-            panic!("{end:?}")
-        };
-        assert!(why.contains("r-1 may still be going"), "{why}");
-        // Said once.
-        let message = "lost the coordinator, waiting for it to come back";
-        assert_eq!(outputs.recv().await, Some(Output::Message(message.into())));
-        assert_eq!(outputs.recv().await, None);
-    }
-
-    /// What `print` makes of `outputs` on stderr, with a reader that comes late.
-    fn on_stderr(outputs: Vec<Output>) -> Vec<u8> {
-        let (sender, receiver) = mpsc::channel(outputs.len());
-        for output in outputs {
-            sender.try_send(output).unwrap();
+        let (stream, coordinator) = UnixStream::pair().unwrap();
+        Played {
+            follower,
+            conn: Conn::new(stream),
+            coordinator,
+            messages: said,
+            _dir: dir,
         }
-        drop(sender);
-        let (mut out, _out) = UnixStream::pair().unwrap();
-        let (mut err, mut reader) = UnixStream::pair().unwrap();
-        err.set_nonblocking(true).unwrap();
-        let printing = std::thread::spawn(move || print(receiver, &mut out, &mut err));
-        std::thread::sleep(Duration::from_millis(50));
-        let mut read = Vec::new();
-        reader.read_to_end(&mut read).unwrap();
-        printing.join().unwrap().unwrap();
-        read
     }
 
-    #[test]
-    fn messages_start_on_a_line_of_their_own() {
-        let data = |text: &str| Output::Data(Stream::Err, text.into());
-        let message = || Output::Message("x".into());
-        let read = on_stderr(vec![
-            message(),
-            data("a\nb"),
-            message(),
-            message(),
-            data("c\n"),
-            message(),
-        ]);
-        let expected = "diwork: x\na\nb\ndiwork: x\ndiwork: x\nc\ndiwork: x\n";
-        assert_eq!(String::from_utf8(read).unwrap(), expected);
+    async fn all(mut messages: mpsc::UnboundedReceiver<String>) -> Vec<String> {
+        let mut all = Vec::new();
+        while let Some(message) = messages.recv().await {
+            all.push(message);
+        }
+        all
     }
 
-    #[test]
-    fn a_non_blocking_pipe_loses_nothing() {
-        let data: Vec<u8> = (0..1_000_000u32).map(|i| (i % 253) as u8).collect();
-        let read = on_stderr(vec![Output::Data(Stream::Err, data.clone())]);
-        assert!(read == data);
+    fn running(runner_offline: bool) -> Response {
+        Response::Run(RunInfo {
+            runner_offline,
+            ..info(RunState::Running, None, None)
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_client_gives_up_on_the_coordinator_after_10_minutes() {
+        let played = play();
+        drop(played.coordinator);
+        let begin = Instant::now();
+        let end = played.follower.follow(played.conn).await;
+        assert_eq!(begin.elapsed().as_secs(), 600);
+        let why = "no connection to the coordinator for 10 minutes, r-1 may still be going";
+        assert_eq!(end, End::Unknown(why.into()));
+        // Said once.
+        let said = "lost the coordinator, waiting for it to come back";
+        assert_eq!(all(played.messages).await, [said]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_client_gives_up_on_the_runner_after_10_minutes() {
+        let mut played = play();
+        send(&mut played.coordinator, &running(true)).await.unwrap();
+        let begin = Instant::now();
+        let end = played.follower.follow(played.conn).await;
+        assert_eq!(begin.elapsed().as_secs(), 600);
+        let why = "no connection to the runner box for 10 minutes, r-1 may still be going";
+        assert_eq!(end, End::Unknown(why.into()));
+        let said = "lost the runner box, waiting for it to come back";
+        assert_eq!(all(played.messages).await, [said]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_runner_that_comes_back_is_named_only_if_its_absence_was() {
+        let mut played = play();
+        let coordinator = async {
+            let to = &mut played.coordinator;
+            for seconds in [2, 9 * 60, 9 * 60] {
+                send(to, &running(true)).await.unwrap();
+                sleep(Duration::from_secs(seconds)).await;
+                send(to, &running(false)).await.unwrap();
+                sleep(Duration::from_secs(60)).await;
+            }
+            let end = Response::Run(info(RunState::Finished, Some(0), None));
+            send(to, &end).await.unwrap();
+        };
+        let (end, ()) = tokio::join!(played.follower.follow(played.conn), coordinator);
+        assert!(matches!(end, End::Over(_)), "{end:?}");
+        let lost = "lost the runner box, waiting for it to come back";
+        let back = "the runner box is back";
+        assert_eq!(all(played.messages).await, [lost, back, lost, back]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_run_may_wait_as_long_as_it_takes() {
+        let mut played = play();
+        let coordinator = async {
+            let queued = Response::Run(RunInfo {
+                runner: None,
+                started_at: None,
+                waiting_for: Some("box: not connected".into()),
+                ..info(RunState::Queued, None, None)
+            });
+            let to = &mut played.coordinator;
+            send(to, &queued).await.unwrap();
+            sleep(Duration::from_secs(60 * 60)).await;
+            let end = Response::Run(info(RunState::Finished, Some(0), None));
+            send(to, &end).await.unwrap();
+        };
+        let (end, ()) = tokio::join!(played.follower.follow(played.conn), coordinator);
+        assert!(matches!(end, End::Over(_)), "{end:?}");
+        assert_eq!(all(played.messages).await, ["waiting: box: not connected"]);
     }
 }

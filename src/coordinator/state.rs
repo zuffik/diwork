@@ -137,12 +137,19 @@ impl State {
             api: API,
             seq: self.seq,
             runners: self.runners.values().map(runner).collect(),
-            runs: self.runs.iter().map(Run::info).collect(),
+            runs: self.runs.iter().map(|r| self.info_of(r)).collect(),
         }
     }
 
     pub fn info(&self, run: &str) -> Option<RunInfo> {
-        self.find(run).map(|i| self.runs[i].info())
+        self.find(run).map(|i| self.info_of(&self.runs[i]))
+    }
+
+    fn info_of(&self, run: &Run) -> RunInfo {
+        let mut info = run.info();
+        let runner = info.runner.as_ref().and_then(|r| self.runners.get(r));
+        info.runner_offline = is_active(info.state) && !runner.is_some_and(|r| r.online);
+        info
     }
 
     /// What to store about a run, with its environment as long as it has one.

@@ -78,6 +78,10 @@ impl<R: AsyncBufRead + Unpin> Lines<R> {
         }
     }
 
+    pub fn get_ref(&self) -> &R {
+        &self.reader
+    }
+
     /// The next message, or `None` once the other side has closed.
     pub async fn next<T: DeserializeOwned>(&mut self) -> Result<Option<T>, WireError> {
         loop {

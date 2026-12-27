@@ -153,6 +153,10 @@ pub struct RunInfo {
     pub state: RunState,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runner: Option<String>,
+    /// The runner that has the run is not connected, so nothing is known about how
+    /// it goes. Left out when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub runner_offline: bool,
     pub weight: u32,
     /// RFC 3339 in UTC, like every time here.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -514,6 +518,7 @@ mod tests {
             kind: Kind::Build,
             state: RunState::Running,
             runner: Some("box".into()),
+            runner_offline: false,
             weight: 4,
             submitted_at: String::new(),
             started_at: Some("2026-01-01T17:35:50Z".into()),
@@ -629,11 +634,13 @@ mod tests {
         round_trip(runner);
 
         let run = RunInfo {
+            runner_offline: true,
             submitted_at: "2026-01-01T17:35:00Z".into(),
             ..run_info()
         };
         let value = serde_json::to_value(&run).unwrap();
         assert_eq!(value["submitted_at"], "2026-01-01T17:35:00Z");
+        assert_eq!(value["runner_offline"], true);
         round_trip(run);
     }
 

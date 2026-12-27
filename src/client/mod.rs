@@ -2,6 +2,7 @@
 //!
 //! What diwork itself has to say goes to stderr and starts with `diwork: `.
 
+mod print;
 pub mod run;
 
 use std::collections::BTreeMap;
@@ -12,7 +13,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
-use tokio::io::BufReader;
+use tokio::io::{BufReader, Interest};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::time::{sleep, timeout};
@@ -97,6 +98,19 @@ impl Conn {
                 Err(WireError::Invalid { .. }) => {}
                 Err(_) => return None,
             }
+        }
+    }
+
+    /// Returns once the coordinator is gone, even if what it sent before was not
+    /// read yet.
+    pub async fn closed(&self) {
+        let socket = self.lines.get_ref().get_ref();
+        while let Ok(ready) = socket.ready(Interest::READABLE).await {
+            if ready.is_read_closed() {
+                return;
+            }
+            // It is ready all the time, as there is something to read.
+            sleep(Duration::from_millis(250)).await;
         }
     }
 

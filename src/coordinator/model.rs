@@ -119,6 +119,8 @@ impl RunRecord {
             kind: self.submit.task.kind,
             state: self.state,
             runner: self.runner.clone(),
+            // Only the state knows.
+            runner_offline: false,
             weight: self.weight,
             submitted_at: rfc3339(self.submitted),
             started_at: self.started_at.clone(),

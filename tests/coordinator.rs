@@ -1972,6 +1972,27 @@ async fn output_continues_when_the_runner_is_back() {
 }
 
 #[tokio::test]
+async fn who_follows_a_run_hears_that_its_runner_is_away_and_back() {
+    let dir = state_dir();
+    let _coordinator = Coordinator::start(dir.path()).await;
+    let mut first = box_with_8(dir.path()).await;
+    let (mut client, run) = submitted(dir.path(), owned(submit("app", 1))).await;
+    first.start().await;
+    first.started(&run).await;
+    assert!(!client.run_in(RunState::Running).await.runner_offline);
+    drop(first);
+    assert!(client.run_in(RunState::Running).await.runner_offline);
+    assert!(info(dir.path(), &run).await.runner_offline);
+    let hello = RunnerHello {
+        active: vec![run.clone()],
+        ..hello("box", 8)
+    };
+    let _second = runner(dir.path(), hello).await;
+    assert!(!client.run_in(RunState::Running).await.runner_offline);
+    assert!(!info(dir.path(), &run).await.runner_offline);
+}
+
+#[tokio::test]
 async fn output_that_was_read_to_its_end_is_not_waited_for() {
     let dir = state_dir();
     let log = dir.path().join("test.log");

@@ -102,6 +102,11 @@ impl Place {
     }
 
     pub fn start(&self, service: &'static str) {
+        self.start_with(service, &[]);
+    }
+
+    /// With more variables.
+    pub fn start_with(&self, service: &'static str, env: &[(&str, &str)]) {
         let log = File::options()
             .create(true)
             .append(true)
@@ -111,6 +116,7 @@ impl Place {
             .diwork()
             .args(["daemon", service])
             .env("DIWORK_TEST_PROCS", self.path("procs.json"))
+            .envs(env.iter().copied())
             .stdout(log.try_clone().unwrap())
             .stderr(log)
             .spawn()

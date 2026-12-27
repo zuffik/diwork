@@ -363,6 +363,53 @@ fn after_kill_9_of_the_runner_its_run_is_lost_and_nothing_is_left() {
 }
 
 #[test]
+fn a_runner_that_stays_away_is_named_and_a_signal_ends_the_client() {
+    let place = Place::running();
+    let client = place.run("echo $$ >pid; exec sleep 100");
+    place.process("pid");
+    place.until_state("running");
+    place.end("runner", SIGKILL);
+    client.until_err("diwork: lost the runner box, waiting for it to come back\n");
+    let begin = Instant::now();
+    client.signal(SIGTERM);
+    let ended = client.end();
+    assert_eq!(ended.code, Some(128 + SIGTERM));
+    assert!(ended.err().contains("may still be going"), "{ended:?}");
+    let took = begin.elapsed();
+    // Longer than ending a command may take.
+    assert!(took > Duration::from_secs(15) && took < Duration::from_secs(30));
+}
+
+#[test]
+fn a_stalled_reader_does_not_cost_the_run_when_the_coordinator_restarts() {
+    let place = Place::running();
+    let bytes: Vec<u8> = (0..4_000_000u32).map(|i| (i * 7 + i / 251) as u8).collect();
+    std::fs::write(place.work("out.bin"), &bytes).unwrap();
+    let mut command = place.diwork();
+    let script = format!("cat out.bin; touch written; {WAIT_FOR_GO}; printf end; exit 5");
+    command.args(["work", &script]);
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    let client = Client::start_with(command, writer.into());
+    eventually("the output", || {
+        place.work("written").exists().then_some(())
+    });
+    // By now the client has filled everything between it and its reader.
+    std::thread::sleep(MOMENT);
+    place.end("coordinator", SIGKILL);
+    std::thread::sleep(MOMENT);
+    place.start_with("coordinator", &[("DIWORK_TEST_GRACE_S", "3")]);
+    // Long after the time that the client has to come back.
+    std::thread::sleep(Duration::from_secs(6));
+    assert_eq!(place.runs()[0]["state"], "running");
+    place.go();
+    let mut read = Vec::new();
+    reader.read_to_end(&mut read).unwrap();
+    let ended = client.end();
+    assert_eq!((ended.code, ended.err()), (Some(5), ""));
+    assert!(read == [&bytes[..], b"end"].concat(), "{}", read.len());
+}
+
+#[test]
 fn no_coordinator_means_125_and_the_command_does_not_run() {
     let place = Place::new();
     let ended = place.run("touch ran").end();

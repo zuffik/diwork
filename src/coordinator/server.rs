@@ -38,7 +38,20 @@ pub async fn serve(state_dir: &Path) -> anyhow::Result<()> {
             _ = int.recv() => {}
         }
     };
-    serve_until(state_dir, Timing::default(), stop).await
+    serve_until(state_dir, timing()?, stop).await
+}
+
+/// The usual times. For tests, `DIWORK_TEST_GRACE_S` sets how long clients and
+/// runners have to come back after a restart.
+fn timing() -> anyhow::Result<Timing> {
+    let mut timing = Timing::default();
+    if let Some(seconds) = std::env::var_os("DIWORK_TEST_GRACE_S") {
+        let parsed = seconds.to_str().and_then(|s| s.parse().ok());
+        let grace = parsed.context("DIWORK_TEST_GRACE_S is not a number")?;
+        eprintln!("diwork: DIWORK_TEST_GRACE_S is set: clients have {grace} s to come back");
+        timing.restart_grace = Duration::from_secs(grace);
+    }
+    Ok(timing)
 }
 
 /// `serve` with its own times and end, for tests.

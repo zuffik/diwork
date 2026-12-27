@@ -437,6 +437,13 @@ impl Inner {
                     if let Some(e) = run_event(&event.body) {
                         changed.insert(e.run.clone());
                     }
+                    if let EventBody::RunnerOnline(e) | EventBody::RunnerOffline(e) = &event.body {
+                        let on_it = |p: &watch::Sender<Progress>| {
+                            p.borrow().info.runner.as_ref() == Some(&e.runner)
+                        };
+                        let followed = self.followed.iter().filter(|(_, p)| on_it(p));
+                        changed.extend(followed.map(|(run, _)| run.clone()));
+                    }
                     self.publish(Arc::new(event));
                 }
                 Effect::Persist(run) => {
