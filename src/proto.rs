@@ -66,8 +66,8 @@ pub enum Request {
     Status,
     /// Answers with a snapshot and then sends every event. With `since`, the
     /// events after that number come instead of the snapshot if they are still
-    /// known. With `project` or `run`, nothing is sent about the runners. Who
-    /// does not keep up is disconnected.
+    /// known. With `project` or `run`, nothing is sent about the runners except
+    /// `runner.online` and `runner.offline`. Who does not keep up is disconnected.
     Subscribe {
         #[serde(skip_serializing_if = "Option::is_none")]
         since: Option<u64>,

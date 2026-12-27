@@ -9,7 +9,7 @@ use anyhow::{Context, bail, ensure};
 
 use crate::client::{self, say};
 use crate::config::{Kind, Overrides, load_runner, parse_duration};
-use crate::{coordinator, paths, runner};
+use crate::{coordinator, paths, runner, service};
 
 /// The exit code for errors of diwork itself.
 pub const FAILED: i32 = 125;
@@ -38,6 +38,9 @@ diwork wait <run>            wait for the end of a run and take its exit code
 diwork cancel <run>          end a run
 diwork runner list           the machines that run commands
 diwork runner drain <name>   start nothing new there, until: runner resume <name>
+diwork runner install        install or update diwork on this Mac, and start it
+diwork runner uninstall      remove it, but keep its configuration and state
+  --force                    also when that ends what runs now
 ";
 
 /// One command to run, as given.
@@ -65,6 +68,8 @@ enum Action {
     Wait { run: String },
     Runners,
     Drain { runner: String, on: bool },
+    Install { force: bool },
+    Uninstall { force: bool },
 }
 
 /// Never returns: a runtime that is dropped would wait for threads that hang.
@@ -78,10 +83,12 @@ pub fn main() -> ! {
         }
         Action::Coordinator => {
             let state = paths::state_dir()?;
+            service::tidy_log(service::COORDINATOR, &state);
             until_done(async { coordinator::serve(&state).await.map(|()| 0) })
         }
         Action::Runner => {
             let state = paths::state_dir()?;
+            service::tidy_log(service::RUNNER, &state);
             let cfg = load_runner(&paths::config_dir()?.join("runner.toml"))?;
             until_done(async {
                 let (procs, health) = runner::sources(&cfg);
@@ -103,6 +110,8 @@ pub fn main() -> ! {
         Action::Drain { runner, on } => {
             until_done(client::status::drain(runner, on, &client::socket()?))
         }
+        Action::Install { force } => until_done(service::install(force)),
+        Action::Uninstall { force } => until_done(service::uninstall(force)),
     });
     exit(code.unwrap_or_else(|e| {
         if e.is::<client::Closed>() {
@@ -138,7 +147,9 @@ fn parse(args: Vec<OsString>) -> anyhow::Result<Action> {
         Some("logs") => "diwork logs [-f] <run>",
         Some("cancel") => "diwork cancel <run>",
         Some("wait") => "diwork wait <run>",
-        Some("runner") => "diwork runner list, runner drain <name> or runner resume <name>",
+        Some("runner") => {
+            "diwork runner list, drain <name>, resume <name>, install [--force] or uninstall [--force]"
+        }
         _ => return parse_run(std::iter::once(first).chain(args)),
     };
     let args: Vec<String> = std::iter::once(first)
@@ -181,6 +192,10 @@ fn parse_command(args: &[&str]) -> Option<Action> {
             runner: name(runner)?,
             on: false,
         },
+        ["runner", "install"] => Action::Install { force: false },
+        ["runner", "install", "--force"] => Action::Install { force: true },
+        ["runner", "uninstall"] => Action::Uninstall { force: false },
+        ["runner", "uninstall", "--force"] => Action::Uninstall { force: true },
         _ => return None,
     })
 }
@@ -374,6 +389,23 @@ mod tests {
             panic!()
         };
         assert_eq!(run.overrides.id.as_deref(), Some("--x"));
+    }
+
+    #[test]
+    fn install_and_uninstall_take_only_force() {
+        for (args, action) in [
+            (vec!["install"], Action::Install { force: false }),
+            (vec!["install", "--force"], Action::Install { force: true }),
+            (vec!["uninstall"], Action::Uninstall { force: false }),
+            (
+                vec!["uninstall", "--force"],
+                Action::Uninstall { force: true },
+            ),
+        ] {
+            let args: Vec<_> = ["runner"].into_iter().chain(args).collect();
+            assert_eq!(parsed(&args).unwrap(), action);
+        }
+        assert!(refused(&["runner", "install", "box"]).contains("install [--force]"));
     }
 
     #[test]

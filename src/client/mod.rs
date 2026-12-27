@@ -30,6 +30,7 @@ use crate::config::tasks::git_root;
 use crate::config::{load_runner, resolve};
 use crate::paths;
 use crate::proto::{ClientRequest, Request, Response, Snapshot, Submit};
+use crate::service::COORDINATOR;
 use crate::wire::{Lines, WireError, send};
 
 /// How long a coordinator that was just started may take to listen.
@@ -97,7 +98,9 @@ impl Conn {
             }
         };
         let started = timeout(START_WITHIN, started).await.ok().flatten();
-        started.with_context(|| format!("{absent} and could not be started"))
+        started.with_context(|| {
+            format!("{absent} and could not be started. To install it: diwork runner install")
+        })
     }
 
     pub async fn send(&mut self, request: Request) -> io::Result<()> {
@@ -139,7 +142,7 @@ impl Conn {
         self.lines.next_line().await.ok().flatten()
     }
 
-    async fn snapshot(&mut self) -> anyhow::Result<Snapshot> {
+    pub(crate) async fn snapshot(&mut self) -> anyhow::Result<Snapshot> {
         match self.ask(Request::Status).await? {
             Response::Snapshot(snapshot) => Ok(snapshot),
             other => bail!(refusal(other)),
@@ -189,7 +192,7 @@ fn kickstart() -> Command {
     let uid = unsafe { libc::getuid() };
     command
         .arg("kickstart")
-        .arg(format!("gui/{uid}/dev.diwork.coordinator"))
+        .arg(format!("gui/{uid}/{COORDINATOR}"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -220,7 +223,7 @@ pub fn prepare(args: RunArgs) -> anyhow::Result<(Request, PathBuf)> {
         &config.join("config.toml"),
     )?;
     let runner = load_runner(&config.join("runner.toml"))
-        .context("the name of this machine is not known")?;
+        .context("the settings of this machine are missing or wrong, see: diwork runner install")?;
     let (env, skipped) = environment(std::env::vars_os());
     if !skipped.is_empty() {
         let names = skipped.join(", ");

@@ -1,0 +1,143 @@
+# diwork
+
+diwork queues builds, tests and other commands on your own machine.
+
+One build can use the whole machine. Two or three at once, started from several
+terminals, scripts or coding agents, can use up the memory and freeze it. diwork gives
+the machine a number of slots. Every command takes some of them, and a command that does
+not fit waits until it does.
+
+Programs that you open yourself count too. You can say that your editor takes 3 slots,
+and that no large build starts while it is open.
+
+You put `diwork <dir>` in front of a command. Its output, its exit code and Ctrl+C work as
+if you had started it directly, only later if there is no room now.
+
+## Example
+
+An editor is open on a machine with 8 slots, and the tests of a web shop are running.
+Now somebody builds a game:
+
+```console
+$ diwork --kind build ~/work/game "make"
+diwork: waiting: mac: waiting for editor to close
+```
+
+In another terminal:
+
+```console
+$ diwork status
+mac  4/8   editor (outside diwork) 3 · web-shop tests (test, 3s) 1
+waiting    game make (build, 4) · mac: waiting for editor to close
+```
+
+Four slots are free, but the settings of this machine say that nothing with 4 or more
+slots starts beside the editor. The build starts by itself after the editor is closed.
+
+## Installing
+
+diwork runs on macOS. There are no releases yet, so you build it from source. You need a
+current stable [Rust](https://www.rust-lang.org/tools/install) and the command line tools
+of Xcode (`xcode-select --install`).
+
+```sh
+git clone https://github.com/zuffik/diwork
+cd diwork
+cargo build --release
+./target/release/diwork runner install
+```
+
+The last command
+
+- copies the program to `~/.local/bin/diwork`,
+- creates `~/.config/diwork/runner.toml`, unless you have one,
+- starts two services through launchd, now and at every login: the coordinator, which
+  has the queue, and the runner, which runs the commands.
+
+To update, run `git pull` and the last two commands again. An update ends the runs that
+are active, so it refuses to start while there are any, unless you add `--force`.
+`diwork runner uninstall` removes the program and the services, and leaves your
+configuration and the state (`~/.local/state/diwork`).
+
+## First run
+
+```sh
+diwork . "echo hello"               # runs in this directory
+diwork --kind build . "make"        # takes 4 slots
+diwork --why --kind build . "make"  # only says whether it would start now
+diwork --detach . "make"            # prints the id of the run and returns
+diwork status                       # what runs, and why something waits
+diwork logs -f r-91bc               # the output of a run
+diwork cancel r-91bc
+```
+
+`diwork --help` lists all commands and options.
+
+## Configuration
+
+`~/.config/diwork/runner.toml` describes the machine. Run `diwork runner install` after a
+change.
+
+```toml runner
+name = "mac"
+slots = 8
+
+[[external]]
+name = "editor"
+process = ["ExampleEditor"]   # the exact name of its executable file
+slots = 3                     # what it takes while it is open
+block_from = 4                # runs with 4 or more slots wait until it is closed
+```
+
+A project can have a `diwork.toml` that describes its commands, so nobody has to give the
+options each time:
+
+```toml project
+[tasks.app]
+match = "make app*"
+kind = "build"
+timeout = "30m"
+
+[tasks.unit]
+match = "make test*"
+kind = "test"
+```
+
+[docs/configuration.md](docs/configuration.md) has every setting.
+
+## How it decides
+
+- A `test` takes 1 slot, `check` and `e2e` 2, a `build` 4, anything else 1. Options and
+  `diwork.toml` can change that.
+- A run starts when enough slots are free. Smaller runs may overtake a larger one. When
+  the larger one has waited for 5 minutes only for slots, they are held for it.
+- There is one run at a time in a directory.
+- Nothing new starts while macOS reports that memory is low, or while the load is above
+  1.5 for each core.
+- What already runs is never paused. A run is ended after its time limit, 60 minutes by
+  default.
+- `--force` starts a run without regard to slots, memory, load and other programs.
+
+## For other programs
+
+The coordinator listens on a unix socket with JSON messages, one on each line. A program
+can show what runs, follow events, read output, and start or cancel runs.
+[docs/api.md](docs/api.md) describes it, and [examples/watch.rs](examples/watch.rs) is a
+small client.
+
+## Limits
+
+- **macOS only for now.** Other systems are planned.
+- **One machine only for now.** Running commands on other machines is planned. Some
+  settings for it can already be written, but they have no effect.
+- **Slots are a promise, not a limit.** diwork decides when a command starts. It does not
+  restrict how much processor time or memory the command then uses.
+- It cannot hold back what is started without it. It can only count it.
+- **Whoever can open the socket can run commands as you.** By default that is only your
+  own user (and root). There is no other check.
+- The output and history of old runs are not deleted yet. They are in
+  `~/.local/state/diwork`.
+
+## Licence
+
+[MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), whichever you prefer.

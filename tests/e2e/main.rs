@@ -4,6 +4,7 @@
 
 mod commands;
 mod harness;
+mod service;
 
 use std::ffi::OsString;
 use std::hash::{DefaultHasher, Hasher};

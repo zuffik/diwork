@@ -43,7 +43,7 @@ use crate::proto::{
 use crate::scheduler::Active;
 use awake::Awake;
 use health::{CalmHealth, Health, SystemHealth};
-use leftovers::{RunsFile, end_leftovers};
+use leftovers::{RunsFile, SavedRun, end_leftovers};
 use lifecycle::{Event, Settled, Start, follow, not_run, settle};
 use link::{Limits, Link, stopped};
 use machine::Machine;
@@ -81,6 +81,23 @@ pub fn sources(cfg: &RunnerConfig) -> (Box<dyn ProcSource>, Box<dyn Health>) {
     }
 }
 
+/// Whether a runner can work with these settings.
+pub(crate) fn check(cfg: &RunnerConfig) -> anyhow::Result<()> {
+    ensure!(
+        cfg.coordinator == "unix",
+        "`coordinator` must be \"unix\", other machines are not supported yet"
+    );
+    Ok(())
+}
+
+/// The runs with living processes, as the runner has last noted them.
+pub(crate) fn living_runs(state_dir: &Path) -> Vec<SavedRun> {
+    let mut runs = RunsFile::new(state_dir.join("runs.json")).load();
+    let lives = |(pid, start): (i32, u64)| procs::start_time(pid) == Some(start);
+    runs.retain(|r| lives((r.pid, r.start)) || r.owned.iter().copied().any(lives));
+    runs
+}
+
 /// Runs the runner until it is told to end by SIGTERM or SIGINT. Its runs end
 /// with it.
 pub async fn serve(
@@ -109,10 +126,7 @@ pub async fn serve_until(
     health: Box<dyn Health>,
     stop: impl Future<Output = ()>,
 ) -> anyhow::Result<()> {
-    ensure!(
-        cfg.coordinator == "unix",
-        "`coordinator` must be \"unix\", other machines are not supported yet"
-    );
+    check(&cfg)?;
     let logs = state_dir.join("logs");
     for dir in [state_dir, &logs] {
         paths::private_dir(dir).with_context(|| format!("cannot use {}", dir.display()))?;

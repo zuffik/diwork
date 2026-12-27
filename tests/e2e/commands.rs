@@ -447,7 +447,8 @@ fn wrong_arguments_of_a_command_show_how_it_is_used() {
         (&["cancel"], "cancel <run>"),
         (&["wait", "a", "b"], "wait <run>"),
         (&["runner"], "runner list"),
-        (&["runner", "drain"], "runner drain <name>"),
+        (&["runner", "drain"], "drain <name>"),
+        (&["runner", "install", "-x"], "install [--force]"),
     ] {
         place.client(args).end().failed_with(message);
     }

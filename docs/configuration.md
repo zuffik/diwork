@@ -1,0 +1,333 @@
+# Configuration
+
+There are three files, all in [TOML](https://toml.io) and all with their own purpose:
+
+| File | What it describes | When a change takes effect |
+|---|---|---|
+| `~/.config/diwork/runner.toml` | [this machine](#runnertoml) | after `diwork runner install` |
+| `diwork.toml` in a project | [the commands of the project](#diworktoml-and-configtoml) | with the next command |
+| `~/.config/diwork/config.toml` | commands in any project, with the same keys | with the next command |
+
+Only `runner.toml` is required. `diwork runner install` creates it and never changes one
+that exists. Running it again checks the file and restarts the services. It refuses while
+something runs, unless you add `--force`, which ends those runs.
+
+A key that diwork does not know is an error that names the file and the key.
+
+- [`runner.toml`](#runnertoml)
+- [Programs outside of diwork](#programs-outside-of-diwork)
+- [`diwork.toml` and `config.toml`](#diworktoml-and-configtoml)
+- [Which task a command gets](#which-task-a-command-gets)
+- [Environment variables](#environment-variables)
+- [Exit codes](#exit-codes)
+- [In the background and with `nohup`](#in-the-background-and-with-nohup)
+
+## `runner.toml`
+
+```toml runner
+name = "mac"
+slots = 8
+capabilities = ["xcode", "node"]
+nice = 5
+start_on_memory_warning = false
+max_load_per_core = 1.5
+setup = 'export PATH="/opt/example/bin:$PATH"'
+coordinator = "unix"
+priority = 0
+ssh = "user@mac.example"
+
+[env]
+EXAMPLE = "1"
+
+[[external]]
+name = "editor"
+process = ["ExampleEditor"]
+slots = 3
+block_from = 4
+```
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `name` | string | required | The name of this machine in `diwork status` and for `--on` |
+| `slots` | whole number, at least 1 | required | How much may run at once. A new file gets half of the processor cores. **A command that needs more slots than this is refused**: a `build` takes 4, so with fewer slots give builds a smaller `weight` |
+| `capabilities` | list of strings | `[]` | What a task can ask for with `needs`. Any names you like. The system (`macos`) and the processor (`arm64`, `x86_64`) are always added |
+| `nice` | whole number | `0` | How much commands give way to other programs, up to 20. A negative value has no effect without the right to it |
+| `start_on_memory_warning` | true or false | `false` | Whether to start something new while macOS reports that memory is getting low. When it is critically low, nothing starts in any case |
+| `max_load_per_core` | number above 0 | `1.5` | Nothing new starts while the load average of the last minute, divided by the number of cores, is above this |
+| `setup` | string | none | Shell code for `bash`, run before every command in the same shell. If it fails, the command runs all the same |
+| `env` | table of strings | empty | Variables for every command. They win over those of whoever starts it |
+| `external` | list of tables | empty | [Programs outside of diwork](#programs-outside-of-diwork) |
+| `coordinator` | string | `"unix"` | Where the coordinator is. Nothing but `"unix"`, this machine, works yet |
+| `priority` | whole number | `0` | Planned for several machines: the highest is chosen first. No effect with one machine |
+| `ssh` | string | none | Planned for several machines: where files are copied to. No effect yet |
+
+The new file contains `macos` in `capabilities`, and `xcode` if `xcode-select -p` finds
+something. That may also be only the command line tools: remove `xcode` in that case, if
+your tasks need the whole Xcode.
+
+## Programs outside of diwork
+
+An `[[external]]` rule describes a program that takes slots although diwork did not start
+it. diwork looks at the processes of your user every 2 seconds and before each start. It
+never ends or pauses such a program.
+
+```toml external
+# An editor. While it is open, nothing with 4 or more slots starts.
+[[external]]
+name = "editor"
+process = ["ExampleEditor"]
+slots = 3
+block_from = 4
+
+# Builds of a game that somebody starts without diwork.
+[[external]]
+name = "game build"
+process = ["java", "example-compiler"]
+args_contain = "game-builder"
+slots = 4
+
+# Counts only while it works, and each one separately.
+[[external]]
+name = "video export"
+process = ["example-export"]
+slots = 2
+when = "busy"
+per_instance = true
+```
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `name` | string | required | What `diwork status` calls it. Rules with the same name are shown as one, with the slots added up and the lowest `block_from` |
+| `process` | list of strings, at least one | required | File names of executables. Any one of them is enough. Compared exactly, with upper and lower case |
+| `args_contain` | string | none | Only processes whose command line contains this text |
+| `slots` | whole number, at least 1 | required | How many slots it takes |
+| `when` | `"running"` or `"busy"` | `"running"` | `running`: as long as there is such a process. `busy`: only after it and its child processes have used more than half a core for 10 seconds |
+| `per_instance` | true or false | `false` | false: takes the slots once, however many processes there are. true: takes them for each process, except for those started by another one that matches |
+| `block_from` | whole number, at least 1 | none | While the program takes slots, runs that need this many or more wait, even if there is room. Without it the rule only takes slots |
+
+- The slots are free again 15 seconds after the program was last seen, so they do not
+  come and go between the steps of a build.
+- Programs can take more slots than there are. Then nothing new starts, and what runs goes
+  on.
+- Processes that belong to a run do not count as outside programs. But if a run contains
+  processes that match rules, it takes at least the slots of those rules: a build that was
+  submitted as a `test` counts with its real size.
+
+### Finding the name of a process
+
+Start the program, and look for it:
+
+```sh
+ps -axo pid,comm | grep -i editor
+```
+
+The name is the last part of the path, without the directories. `ps` shows the path as it
+was used to start the program, which may be a link with another name. This shows the real
+file for a process, here with the number 1234:
+
+```sh
+lsof -a -p 1234 -d txt -Fn | sed -n 's/^n//p' | head -1
+```
+
+Of `/Applications/Example.app/Contents/MacOS/ExampleEditor`, the name for `process` is
+`ExampleEditor`. A script is run by its interpreter, so its process is for example `java`,
+`node` or `bash`. Use `args_contain` to tell it from others. To see the command lines:
+
+```sh
+ps -axww -o pid,command | grep -i editor
+```
+
+After `diwork runner install`, `diwork status` shows the program while it takes slots.
+
+## `diwork.toml` and `config.toml`
+
+Both have tasks. A task says how to treat a command: how many slots it takes, how long it
+may run and so on. `diwork.toml` belongs to a project, and `config.toml` holds for any
+directory.
+
+diwork uses the nearest `diwork.toml`, from the directory of the command up to the root of
+its git repository. Outside of a repository it looks only in the directory itself.
+
+```toml project
+[tasks.app]
+match = "make app*"
+kind = "build"
+weight = 5
+weight_on = { mac = 4 }
+needs = ["xcode"]
+prefer = ["mac"]
+locks = ["simulator"]
+timeout = "90m"
+keep_children = false
+outputs = ["build/app"]
+
+[tasks.unit]
+match = "make test*"
+kind = "test"
+
+[copy]
+exclude = ["*.pem"]
+prepare = "make deps"
+```
+
+At the top:
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `tasks` | table of tasks | empty | `[tasks.NAME]` for each one. The name is shown by `diwork status`, and `--id NAME` picks the task |
+| `copy` | table | empty | Planned for several machines, see [below](#copy) |
+
+### A task
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `match` | string | none | The commands that the task is for, see [below](#which-task-a-command-gets). Without it the task is used only with `--id` |
+| `kind` | `"test"`, `"e2e"`, `"build"`, `"check"` or `"other"` | `"other"` | What it is. Decides about the slots if there is no `weight`: `test` 1, `e2e` 2, `build` 4, `check` 2, `other` 1 |
+| `weight` | whole number, at least 1 | by `kind` | How many slots it takes |
+| `weight_on` | table of whole numbers, at least 1 | empty | Another weight on machines with these names |
+| `needs` | list of strings | `[]` | `capabilities` that the machine must have. A command that no machine can take is refused |
+| `locks` | list of strings | `[]` | Two runs with a lock of the same name never run at the same time, whatever their directories |
+| `timeout` | string: a number and `s`, `m` or `h` | `"60m"` | The run is ended when the command has run for this long. Waiting does not count |
+| `keep_children` | true or false | `false` | false: processes that the command leaves behind are ended with it. true: they go on, and count as programs outside of diwork |
+| `prefer` | list of strings | `[]` | Names of machines to choose before others. Makes no difference with one machine |
+| `outputs` | list of paths inside of the directory | `[]` | Planned for several machines: what is copied back. No effect yet |
+
+### Copy
+
+Planned for commands that run on another machine. It is checked for mistakes, but has no
+effect yet.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `exclude` | list of strings | `[]` | Files that are not copied |
+| `prepare` | string | none | A command to run in the copy before the first one |
+
+### For all projects
+
+`~/.config/diwork/config.toml` is the place for commands that you use everywhere:
+
+```toml config
+[tasks.make]
+match = "make*"
+kind = "build"
+
+[tasks.lint]
+match = "* lint*"
+kind = "check"
+```
+
+## Which task a command gets
+
+1. With `--id NAME`, the task of that name: first in the project, then in `config.toml`.
+   Its `match` does not matter. If there is no such task, the name is only a label for
+   `diwork status`, and the search goes on.
+2. Otherwise the first task in `diwork.toml` whose `match` fits the command.
+3. Otherwise the first one in `config.toml`.
+4. Otherwise there is no task: the kind is `other`, with 1 slot.
+
+The first one is the first in the order in which they are written, not the one that fits
+best. Write special tasks before general ones.
+
+**A command gets one task, never a mixture.** A matching task of the project hides a
+matching one in `config.toml` completely. For example with these two files:
+
+```toml config
+[tasks.make]
+match = "make*"
+weight = 6
+locks = ["simulator"]
+```
+
+```toml project
+[tasks.app]
+match = "make app*"
+kind = "build"
+```
+
+`make app` takes 4 slots, which is the default of a `build`, and has no lock. Neither
+`weight` nor `locks` come from `config.toml`. `make docs` takes 6 slots and has the lock.
+
+Options win over the task, each for its own setting: `--kind`, `--weight`, `--needs`,
+`--lock` and `--timeout` replace what the task says about it. `--weight` also replaces
+`weight_on`. Note that `--kind` does not change a `weight` that the task has.
+
+`match` must fit the whole command as you wrote it:
+
+| Pattern | Fits |
+|---|---|
+| `*` | any text, also none, also with spaces and `/` |
+| `?` | any one character |
+| `[ab]` | one of these characters |
+| `{test,check}` | one of these texts |
+
+`make*` fits `make` and `make app`, but not `cd app && make`. `*make*` fits all three.
+Upper and lower case are different.
+
+`diwork --why . "make app"` says whether a command could start now and with how many
+slots, without running it.
+
+## Environment variables
+
+These change what diwork itself does. An empty one counts as not set:
+
+| Variable | Meaning |
+|---|---|
+| `DIWORK_CONFIG_DIR` | the directory of `runner.toml` and `config.toml`, instead of `~/.config/diwork`. An absolute path |
+| `DIWORK_STATE_DIR` | the directory of the socket, the database and the logs, instead of `~/.local/state/diwork`. An absolute path |
+
+They are for a second, separate diwork that you start yourself with
+`diwork daemon coordinator` and `diwork daemon runner`. The installed services always use
+the default directories, so `diwork runner install` refuses to work while one of the two
+is set.
+
+A command gets the variables of the terminal in which you called `diwork`, also `PATH`,
+and those from `env` in `runner.toml`, which win. It gets nothing from the environment of
+the services. Variables that are not valid UTF-8 are left out with a message.
+
+## Exit codes
+
+`diwork <dir> "command"` ends with the exit code of the command. These have another
+meaning:
+
+| Code | Meaning |
+|---|---|
+| 125 | diwork itself failed, or it ended the command: wrong options or configuration, no coordinator, the time limit, `--max-wait`, `diwork cancel`, a lost run, or output that is missing although the command ended with 0. A message on stderr begins with `diwork: ` and says which |
+| 128 + n | the command was ended by the signal n, or `diwork` was |
+| 130 | Ctrl+C |
+| 141 | nobody reads the output any more, as with `diwork … \| head -1` |
+
+A command may end with one of these codes by itself. The message on stderr tells the
+difference for 125.
+
+`diwork wait` gives the code of the run in the same way. `diwork logs` ends with 0 when
+the output is complete, whatever the code of the run. The other commands end with 0 or
+125.
+
+## In the background and with `nohup`
+
+A command belongs to the `diwork` that started it. When that one ends, for any reason,
+the command is ended too: SIGTERM first, and SIGKILL after 10 seconds. If it still waits,
+it is taken out of the queue. So:
+
+- **Ctrl+C** ends the command. A second one does not wait for its end.
+- **Closing the terminal** ends the command as well, also after `diwork … &`.
+- **`nohup diwork … &`** goes on when the terminal is closed. Signals that are ignored when
+  `diwork` starts stay ignored.
+- **`diwork --detach …`** is the better way to leave a command alone. It prints the id of
+  the run and ends at once. The run belongs to nobody then: `diwork status` shows it,
+  `diwork logs -f`, `diwork wait` and `diwork cancel` work from any terminal.
+
+The command never has a terminal or an input to read from, also in the foreground. A
+program that asks a question gets the end of the input as the answer.
+
+Processes that the command leaves in the background are ended when it ends, unless its
+task has `keep_children = true`.
+
+A run survives a restart of the coordinator, and `diwork` connects again by itself. A
+run does not survive the end of the runner, for example when you log out.
+
+## Logs
+
+The services write to `coordinator.log` and `runner.log` in the state directory. A log
+that is over 10 MB when its service starts is renamed to end with `.1`, in place of the
+one before. The output of runs is in `logs` there, and is not deleted yet.
