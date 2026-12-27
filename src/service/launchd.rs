@@ -159,7 +159,7 @@ impl Mac<'_> {
     }
 
     pub(super) fn list_of(&self, service: Service) -> PathBuf {
-        self.agents.join(format!("{}.plist", service.label()))
+        list_in(&self.agents, service)
     }
 
     /// Whether there is a process, whoever has started it.
@@ -213,6 +213,10 @@ impl Mac<'_> {
             sleep(LOOK_AGAIN).await;
         }
     }
+}
+
+pub(super) fn list_in(agents: &Path, service: Service) -> PathBuf {
+    agents.join(format!("{}.plist", service.label()))
 }
 
 /// The program in a list that `plist` has made.

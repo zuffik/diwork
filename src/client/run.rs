@@ -19,7 +19,7 @@ use tokio::sync::oneshot;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 use super::print::{self, Messages, Output, Printing, Room};
-use super::{Conn, Incoming, Prepared, QUIET, RETRY, nested, refusal, say};
+use super::{Conn, Incoming, Prepared, QUIET, RETRY, is_nested, nested, refusal, say};
 use crate::cli::FAILED;
 use crate::proto::{Request, Response, RunId, RunInfo, RunState};
 
@@ -41,13 +41,16 @@ pub async fn run(prepared: Prepared) -> anyhow::Result<i32> {
         machine,
     } = prepared;
     // A signal still ends the client by itself: there is nothing to clean up.
-    let mut conn = Conn::open_and_compare(&socket).await?;
+    let mut conn = match is_nested() {
+        true => Conn::open_patiently(&socket).await?,
+        false => Conn::open_and_compare(&socket).await?,
+    };
     if let Request::Submit(submit) | Request::Why(submit) = &request
-        && let Some(outer) = nested::outer(&mut conn, submit, &machine).await?
+        && let Some(outer) = nested::outer(&mut conn, submit, &machine, &socket).await?
     {
         return match request {
             Request::Submit(submit) => nested::run(*submit, &outer, &machine, conn, &socket).await,
-            Request::Why(submit) => nested::why(&submit, &outer, &machine, conn).await,
+            Request::Why(submit) => nested::why(&submit, &outer, &machine, conn, &socket).await,
             _ => unreachable!("checked above"),
         };
     }

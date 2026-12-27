@@ -13,6 +13,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use diwork::config::load_runner;
@@ -60,6 +61,9 @@ struct Launchd<'a> {
     keeps: Cell<bool>,
     /// `bootout` has to kill what no longer answers, as launchd does in the end.
     kills: Cell<bool>,
+    /// `print` fails for this service, and says neither that it is there nor that it
+    /// is not.
+    unclear: Rc<Cell<Option<Service>>>,
     /// The service that somebody has disabled.
     disabled: Cell<Option<Service>>,
     /// Runs this instead of the runner.
@@ -124,6 +128,7 @@ impl<'a> Launchd<'a> {
             refuses: Cell::new(0),
             keeps: Cell::new(false),
             kills: Cell::new(false),
+            unclear: Rc::default(),
             disabled: Cell::new(None),
             instead: Cell::new(None),
             version: Cell::new(None),
@@ -178,6 +183,14 @@ impl<'a> Launchd<'a> {
         match args {
             ["print", "gui/1"] if self.session.get() => reply(0, ""),
             ["print", "gui/1"] => reply(112, "Could not find domain"),
+            ["print", target]
+                if self
+                    .unclear
+                    .get()
+                    .is_some_and(|s| target.ends_with(s.label())) =>
+            {
+                reply(1, "no luck")
+            }
             ["print", target] => match jobs.get(target.strip_prefix("gui/1/").unwrap()) {
                 Some(job) => reply(0, &format!("x = {{\n\tprogram = {}\n}}", job.program)),
                 None => reply(113, "Could not find service"),
@@ -836,6 +849,33 @@ fn an_old_runner_that_cannot_be_restarted_goes_on() {
     assert!(launchd.hook.take().is_some());
     is_left("inside r-around");
 
+    launchd.install(Runner).unwrap();
+    both_run_this_version(&launchd);
+
+    // From the first moment at which a failure would come too late.
+    let unclear = || {
+        let state = launchd.unclear.clone();
+        let fail = Box::new(move || state.set(Some(Runner)));
+        launchd
+            .hook
+            .replace(Some(("starting the coordinator", fail)));
+    };
+    launchd.relaunch(Runner, "0.0.9");
+    launchd.stop_coordinator();
+    unclear();
+    launchd.install(Coordinator).unwrap();
+    is_left("launchctl print gui/1/dev.diwork.runner failed with 1: no luck");
+    launchd.unclear.set(None);
+    launchd.install(Runner).unwrap();
+    both_run_this_version(&launchd);
+    // Not even its list says that there is one.
+    launchd.relaunch(Runner, "0.0.9");
+    std::fs::remove_file(launchd.list(Runner)).unwrap();
+    launchd.stop_coordinator();
+    unclear();
+    launchd.install(Coordinator).unwrap();
+    is_left("launchctl print gui/1/dev.diwork.runner failed with 1: no luck");
+    launchd.unclear.set(None);
     launchd.install(Runner).unwrap();
     both_run_this_version(&launchd);
 }

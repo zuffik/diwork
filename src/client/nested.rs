@@ -12,7 +12,7 @@ use anyhow::{Context, anyhow, bail};
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 
 use super::run::{HEARD_WITHIN, Signals};
-use super::{Conn, RETRY, refusal as refused, say};
+use super::{Conn, RETRY, refusal as refused, say, snapshot_in};
 use crate::cli::FAILED;
 use crate::config::RunnerConfig;
 use crate::proto::{Request, Response, RunInfo, Submit};
@@ -35,6 +35,7 @@ pub async fn outer(
     conn: &mut Conn,
     submit: &Submit,
     machine: &RunnerConfig,
+    socket: &Path,
 ) -> anyhow::Result<Option<RunInfo>> {
     let run = submit.env.get(RUN_VARIABLE).filter(|run| !run.is_empty());
     let Some(run) = run.filter(|_| !submit.detach) else {
@@ -43,7 +44,8 @@ pub async fn outer(
     let is_it = |r: &RunInfo| {
         r.run == *run && r.state.is_active() && r.runner.as_ref() == Some(&machine.name)
     };
-    Ok(conn.snapshot().await?.runs.into_iter().find(is_it))
+    let answer = conn.ask_patiently(socket, Request::Status).await?;
+    Ok(snapshot_in(answer)?.runs.into_iter().find(is_it))
 }
 
 /// Prints what `run` would do.
@@ -52,9 +54,10 @@ pub async fn why(
     outer: &RunInfo,
     machine: &RunnerConfig,
     mut conn: Conn,
+    socket: &Path,
 ) -> anyhow::Result<i32> {
     let refusal = match (refusal(submit, outer, machine), Place::of(submit, outer)?) {
-        (None, Some(place)) => place.enter(&mut conn, true).await?,
+        (None, Some(place)) => place.enter(&mut conn, socket, true).await?,
         (refusal, _) => refusal,
     };
     let (decision, reason) = match refusal {
@@ -81,11 +84,20 @@ pub async fn run(
     let mut signals = Signals::new()?;
     let place = Place::of(&submit, outer)?;
     if let Some(place) = &place {
-        match place.enter(&mut conn, false).await {
+        let entered = tokio::select! {
+            biased;
+            signal = signals.next() => {
+                // It may have heard it all the same.
+                place.leave(socket).await;
+                return Ok(128 + signal);
+            }
+            entered = place.enter(&mut conn, socket, false) => entered,
+        };
+        match entered {
             Ok(None) => {}
             Ok(Some(why)) => bail!(why),
             Err(e) => {
-                // It may have heard it all the same.
+                // As above.
                 place.leave(socket).await;
                 return Err(e);
             }
@@ -197,7 +209,12 @@ impl Place<'_> {
 
     /// Returns why the command must not run there. It does not wait for the directory:
     /// two runs that nest into each other would wait forever. `why`: only asks.
-    async fn enter(&self, conn: &mut Conn, why: bool) -> anyhow::Result<Option<String>> {
+    async fn enter(
+        &self,
+        conn: &mut Conn,
+        socket: &Path,
+        why: bool,
+    ) -> anyhow::Result<Option<String>> {
         let request = Request::Nest {
             run: self.outer.run.clone(),
             id: self.id.clone(),
@@ -205,7 +222,7 @@ impl Place<'_> {
             dir: self.submit.dir.clone(),
             why,
         };
-        Ok(match conn.ask(request).await? {
+        Ok(match conn.ask_patiently(socket, request).await? {
             Response::Ok => None,
             Response::Error { code, .. } if code == "bad_request" => {
                 Some("the coordinator is older than this diwork and must be restarted first".into())

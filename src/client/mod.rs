@@ -17,7 +17,7 @@ use std::fs::File;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
 use tokio::io::{BufReader, Interest};
@@ -33,7 +33,7 @@ use crate::config::{RunnerConfig, load_runner, resolve};
 use crate::paths;
 use crate::proto::{ClientRequest, Request, Response, Snapshot, Submit};
 use crate::runner::RUN_VARIABLE;
-use crate::service::Service;
+use crate::service::{Service, list_if_installed};
 use crate::version::{mismatch, version};
 use crate::wire::{Lines, WireError, send};
 
@@ -45,6 +45,13 @@ const ANSWER_WITHIN: Duration = Duration::from_secs(2);
 const RETRY: Duration = Duration::from_millis(250);
 /// A restart of the coordinator or the runner is over before this, so nobody has to know.
 const QUIET: Duration = Duration::from_secs(5);
+
+/// How long a nested command waits for a coordinator that is being restarted: a failure
+/// would fail the build around it, and the outer run goes on meanwhile. An update ends
+/// the old one, which takes a moment, and then tries `bootstrap` for up to 5 s. launchd
+/// may put off the start by 10 s, and the new one has 5 s to listen. That makes a bit
+/// more than 20 s, and some more are for a machine that is busy.
+const RESTARTS_WITHIN: Duration = Duration::from_secs(30);
 
 /// Prints a message of diwork. Whoever does not listen misses it.
 pub fn say(message: &str) {
@@ -91,12 +98,11 @@ impl Conn {
         if !is_service(std::env::var_os("DIWORK_STATE_DIR").as_deref()) {
             bail!(absent);
         }
-        let mut installed = true;
+        let mut known = true;
         let started = async {
             let kickstart = tokio::task::spawn_blocking(|| kickstart().status()).await;
             if !kickstart.is_ok_and(|status| status.is_ok_and(|s| s.success())) {
-                // launchd does not know it.
-                installed = false;
+                known = false;
                 return None;
             }
             loop {
@@ -109,12 +115,55 @@ impl Conn {
         let started = timeout(START_WITHIN, started).await.ok().flatten();
         started.with_context(|| {
             let log = socket.with_file_name("coordinator.log");
-            not_started(&absent, installed, &log)
+            let launchd = match list_if_installed(Service::Coordinator) {
+                _ if known => Launchd::Knows,
+                Some(list) => Launchd::HasOnly(list),
+                None => Launchd::HasNothing,
+            };
+            not_started(&absent, &launchd, &log)
         })
     }
 
-    /// The same, and compares the versions first. For a command that asks for something
-    /// that does not have them.
+    /// The same for a nested command, which waits for a coordinator that is being restarted.
+    async fn open_patiently(socket: &Path) -> anyhow::Result<Conn> {
+        let begin = Instant::now();
+        let mut told = false;
+        // It may have to be started, but asking launchd once is enough.
+        if let Ok(conn) = Conn::open_or_start(socket).await {
+            return Ok(conn);
+        }
+        loop {
+            match Conn::open(socket).await {
+                Ok(conn) => return Ok(conn),
+                Err(e) if may_be_restarting(&e) && begin.elapsed() < RESTARTS_WITHIN => {}
+                // Says what is wrong by now.
+                Err(_) => return Conn::open_or_start(socket).await,
+            }
+            if begin.elapsed() >= QUIET && !told {
+                told = true;
+                say("waiting for the coordinator, which may just be restarting");
+            }
+            sleep(RETRY).await;
+        }
+    }
+
+    /// Asks again if the coordinator is restarted meanwhile, for a nested command. Only for
+    /// what may be asked twice.
+    async fn ask_patiently(&mut self, socket: &Path, request: Request) -> anyhow::Result<Response> {
+        let begin = Instant::now();
+        loop {
+            match self.ask(request.clone()).await {
+                Err(e) if may_be_restarting(&e) && begin.elapsed() < RESTARTS_WITHIN => {}
+                answer => return Ok(answer?),
+            }
+            // One that closes every connection must not be asked all the time.
+            sleep(RETRY).await;
+            *self = Conn::open_patiently(socket).await?;
+        }
+    }
+
+    /// The same as `open_or_start`, and compares the versions first. For a command that
+    /// asks for something that does not have them.
     pub async fn open_and_compare(socket: &Path) -> anyhow::Result<Conn> {
         let mut conn = Conn::open_or_start(socket).await?;
         if is_nested() {
@@ -169,10 +218,7 @@ impl Conn {
     }
 
     pub(crate) async fn snapshot(&mut self) -> anyhow::Result<Snapshot> {
-        match self.ask(Request::Status).await? {
-            Response::Snapshot(snapshot) => Ok(snapshot),
-            other => bail!(refusal(other)),
-        }
+        snapshot_in(self.ask(Request::Status).await?)
     }
 
     /// Returns once the coordinator is gone, even if what it sent before was not
@@ -192,10 +238,35 @@ impl Conn {
     /// error, as no other will come.
     pub async fn ask(&mut self, request: Request) -> io::Result<Response> {
         self.send(request).await?;
-        let closed = || io::Error::other("the coordinator closed the connection");
+        let closed = "the coordinator closed the connection";
+        let closed = || io::Error::new(ErrorKind::UnexpectedEof, closed);
         let line = self.next_line().await.ok_or_else(closed)?;
-        let unreadable = |_| io::Error::other("the answer of the coordinator cannot be read");
-        serde_json::from_slice(&line).map_err(unreadable)
+        serde_json::from_slice(&line).map_err(|e| match e.is_eof() {
+            // Half an answer.
+            true => closed(),
+            false => io::Error::other("the answer of the coordinator cannot be read"),
+        })
+    }
+}
+
+/// Whether the connection failed as it does while the coordinator is restarted.
+fn may_be_restarting(e: &io::Error) -> bool {
+    use ErrorKind::*;
+    let kinds = [
+        NotFound,
+        ConnectionRefused,
+        ConnectionReset,
+        BrokenPipe,
+        NotConnected,
+        UnexpectedEof,
+    ];
+    kinds.contains(&e.kind())
+}
+
+fn snapshot_in(answer: Response) -> anyhow::Result<Snapshot> {
+    match answer {
+        Response::Snapshot(snapshot) => Ok(snapshot),
+        other => bail!(refusal(other)),
     }
 }
 
@@ -207,13 +278,31 @@ fn refusal(answer: Response) -> String {
     }
 }
 
-/// Why there is no coordinator although launchd was asked for it. `installed`: launchd
-/// knows it.
-fn not_started(absent: &str, installed: bool, log: &Path) -> String {
-    if !installed {
-        return format!(
-            "{absent} and could not be started. To install it: diwork coordinator install"
-        );
+/// What launchd has of the coordinator.
+enum Launchd {
+    Knows,
+    /// It is installed, but launchd was told to forget it, as in the middle of an update.
+    HasOnly(PathBuf),
+    HasNothing,
+}
+
+/// Why there is no coordinator although launchd was asked for it.
+fn not_started(absent: &str, launchd: &Launchd, log: &Path) -> String {
+    match launchd {
+        Launchd::Knows => {}
+        Launchd::HasOnly(list) => {
+            let uid = unsafe { libc::getuid() };
+            return format!(
+                "{absent}. It is installed, but launchd does not have it now, as during an \
+                 update. If there is none: launchctl bootstrap gui/{uid} '{}'",
+                list.display()
+            );
+        }
+        Launchd::HasNothing => {
+            return format!(
+                "{absent} and could not be started. To install it: diwork coordinator install"
+            );
+        }
     }
     let absent = format!("{absent} and did not start");
     match last_line(log) {
@@ -392,7 +481,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("coordinator.log");
         let shown = log.display();
-        let message = || not_started("it is not running", true, &log);
+        let message = || not_started("it is not running", &Launchd::Knows, &log);
         assert_eq!(
             message(),
             format!("it is not running and did not start, see {shown}")
@@ -405,10 +494,16 @@ mod tests {
             format!("it is not running and did not start. The last line of {shown}: {last}")
         );
         // Whatever an earlier installation has left there.
-        let message = not_started("it is not running", false, &log);
+        let message = not_started("it is not running", &Launchd::HasNothing, &log);
         let expected = "it is not running and could not be started. \
                         To install it: diwork coordinator install";
         assert_eq!(message, expected);
+        // An update is not over, or somebody has unloaded it.
+        let list = Launchd::HasOnly("/u/x.plist".into());
+        let message = not_started("it is not running", &list, &log);
+        assert!(!message.contains("diwork coordinator install"), "{message}");
+        assert!(message.contains("It is installed"), "{message}");
+        assert!(message.ends_with(" '/u/x.plist'"), "{message}");
     }
 
     #[test]

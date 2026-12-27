@@ -36,6 +36,8 @@ pub use log::tidy_log;
 pub use ui::{Plain, Terminal, Ui};
 
 const BINARY: &str = "diwork";
+/// Where launchd looks for property lists, in the home directory.
+const AGENTS: &str = "Library/LaunchAgents";
 const ONLINE_WITHIN: Duration = Duration::from_secs(10);
 /// The first call after an update of Xcode is slow.
 const XCODEBUILD_WITHIN: Duration = Duration::from_secs(20);
@@ -125,7 +127,7 @@ async fn here(act: impl AsyncFnOnce(&Mac<'_>) -> anyhow::Result<()>) -> anyhow::
     let mac = Mac {
         exe: std::env::current_exe().context("cannot find this program")?,
         bin: home.join(".local/bin"),
-        agents: home.join("Library/LaunchAgents"),
+        agents: home.join(AGENTS),
         config: paths::config_dir()?,
         state: paths::state_dir()?,
         domain: format!("gui/{}", unsafe { libc::getuid() }),
@@ -147,6 +149,13 @@ async fn here(act: impl AsyncFnOnce(&Mac<'_>) -> anyhow::Result<()>) -> anyhow::
             e.downcast_ref::<Cancelled>().map_or(FAILED, |c| c.0)
         }
     })
+}
+
+/// The property list of a service that is installed on this machine, also if launchd does
+/// not know it for now.
+pub fn list_if_installed(service: Service) -> Option<PathBuf> {
+    let list = launchd::list_in(&home().ok()?.join(AGENTS), service);
+    list.exists().then_some(list)
 }
 
 /// What to do when the shell would not find a program in `bin`.
