@@ -2,7 +2,7 @@
 //! when the client is told to end.
 
 use std::cell::Cell;
-use std::future::{pending, poll_fn};
+use std::future::{pending, poll_fn, ready};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -19,7 +19,7 @@ use tokio::sync::oneshot;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 use super::print::{self, Messages, Output, Printing, Room};
-use super::{Conn, say};
+use super::{Conn, Incoming, say};
 use crate::cli::FAILED;
 use crate::proto::{Request, Response, RunId, RunInfo, RunState};
 
@@ -110,6 +110,7 @@ async fn follow(
         run: run.clone(),
         socket: socket.clone(),
         next: 0,
+        gap_at: None,
         waiting: None,
         away: None,
         output,
@@ -264,12 +265,21 @@ struct Follower {
     socket: PathBuf,
     /// Where the output goes on that has not arrived yet.
     next: u64,
+    /// Where output was missing, and was asked for again.
+    gap_at: Option<u64>,
     /// Why the run waits, as last printed.
     waiting: Option<String>,
     /// The runner of the run is not connected.
     away: Option<Away>,
     output: Output,
     messages: Messages,
+}
+
+enum Heard {
+    Fine,
+    /// Something did not arrive that comes after `next`.
+    Gap,
+    End(End),
 }
 
 struct Away {
@@ -280,12 +290,15 @@ struct Away {
 
 impl Follower {
     async fn follow(mut self, mut conn: Conn) -> End {
+        // The connection is of no use any more.
+        let mut lost = false;
         loop {
             let begin = Instant::now();
             // Also notices a lost connection while nothing is read from it, because
             // the output waits for its reader.
             let room = tokio::select! {
                 biased;
+                _ = ready(()), if lost => None,
                 room = self.output.room() => Some(room),
                 _ = conn.closed() => None,
             };
@@ -309,12 +322,22 @@ impl Follower {
                         return self.gave_up("no connection to the coordinator");
                     };
                     conn = new;
+                    lost = false;
                     self.heard_nothing_for(begin.elapsed());
                     (message, None)
                 }
             };
-            if let Some(end) = self.heard(received) {
-                return end;
+            match self.heard(received) {
+                Heard::Fine => {}
+                Heard::End(end) => return end,
+                Heard::Gap if self.gap_at == Some(self.next) => {
+                    let run = &self.run;
+                    return End::Unknown(format!("some of the output of {run} is missing"));
+                }
+                Heard::Gap => {
+                    self.gap_at = Some(self.next);
+                    lost = true;
+                }
             }
         }
     }
@@ -327,7 +350,7 @@ impl Follower {
     }
 
     /// Connects again. Counts only once something has arrived.
-    async fn come_back(&self) -> (Conn, Response) {
+    async fn come_back(&self) -> (Conn, Incoming) {
         let begin = Instant::now();
         let mut said = false;
         loop {
@@ -337,7 +360,9 @@ impl Follower {
                     owner: true,
                     offset: self.next,
                 };
-                if let Ok(message) = conn.ask(attach).await {
+                if conn.send(attach).await.is_ok()
+                    && let Some(message) = conn.next().await
+                {
                     return (conn, message);
                 }
             }
@@ -384,33 +409,36 @@ impl Follower {
     }
 
     /// Never waits: the connection must not be left alone.
-    fn heard(&mut self, (message, room): (Response, Option<Room>)) -> Option<End> {
+    fn heard(&mut self, (message, room): (Incoming, Option<Room>)) -> Heard {
+        let Ok(message) = message else {
+            return Heard::Gap;
+        };
         match message {
             Response::Log {
+                offset,
                 next,
                 stream,
                 data_b64,
-                ..
-            } => {
-                match STANDARD.decode(data_b64) {
-                    Ok(data) => self.output.print(stream, data, room),
-                    Err(_) => self.messages.say("a piece of the output is damaged"),
+            } => match STANDARD.decode(data_b64) {
+                Ok(data) if offset == self.next => {
+                    self.output.print(stream, data, room);
+                    self.next = next;
                 }
-                self.next = next;
-            }
+                _ => return Heard::Gap,
+            },
             Response::Run(info) => match info.state {
                 RunState::Queued | RunState::Assigned | RunState::Running => self.going(info),
-                _ => return Some(End::Over(Box::new(info))),
+                _ => return Heard::End(End::Over(Box::new(info))),
             },
             // The result still follows.
             Response::Error { code, message } if code == "log" => {
                 self.messages
                     .say(format!("some output is missing: {message}"));
             }
-            Response::Error { message, .. } => return Some(End::Unknown(message)),
+            Response::Error { message, .. } => return Heard::End(End::Unknown(message)),
             _ => {}
         }
-        None
+        Heard::Fine
     }
 
     fn going(&mut self, info: RunInfo) {
@@ -472,11 +500,13 @@ fn is_ignored(signal: c_int) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use tokio::net::UnixStream;
+    use tokio::io::{AsyncWriteExt, BufReader};
+    use tokio::net::{UnixListener, UnixStream};
     use tokio::sync::mpsc;
 
     use super::*;
-    use crate::wire::send;
+    use crate::proto::{ClientRequest, Stream};
+    use crate::wire::{Lines, send};
 
     fn info(state: RunState, exit_code: Option<i32>, reason: Option<&str>) -> RunInfo {
         RunInfo {
@@ -569,6 +599,7 @@ mod tests {
             run: "r-1".into(),
             socket: dir.path().join("diwork.sock"),
             next: 0,
+            gap_at: None,
             waiting: None,
             away: None,
             output: printing.output,
@@ -645,6 +676,85 @@ mod tests {
         let lost = "lost the runner box, waiting for it to come back";
         let back = "the runner box is back";
         assert_eq!(all(played.messages).await, [lost, back, lost, back]);
+    }
+
+    fn log(offset: u64, next: u64) -> Response {
+        Response::Log {
+            offset,
+            next,
+            stream: Stream::Out,
+            data_b64: String::new(),
+        }
+    }
+
+    /// Sends `first`, then on each new connection what `later` has for it. Returns
+    /// how it ended and the offsets that were asked for.
+    async fn after(first: &[&str], later: Vec<Vec<Response>>) -> (End, Vec<u64>) {
+        let mut played = play();
+        let listener = UnixListener::bind(&played.follower.socket).unwrap();
+        for line in first {
+            let line = format!("{line}\n");
+            played.coordinator.write_all(line.as_bytes()).await.unwrap();
+        }
+        let mut asked = Vec::new();
+        let coordinator = async {
+            for messages in later {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut lines = Lines::new(BufReader::new(&mut stream));
+                let request: ClientRequest = lines.next().await.unwrap().unwrap();
+                let Request::Attach { offset, owner, .. } = request.request else {
+                    panic!("{request:?}")
+                };
+                assert!(owner);
+                asked.push(offset);
+                for message in messages {
+                    send(&mut stream, &message).await.unwrap();
+                }
+                // Stays open.
+                std::mem::forget(stream);
+            }
+            pending().await
+        };
+        let following = played.follower.follow(played.conn);
+        let end = tokio::select! {
+            end = timeout(Duration::from_secs(10), following) => end.unwrap(),
+            () = coordinator => unreachable!(),
+        };
+        (end, asked)
+    }
+
+    #[tokio::test]
+    async fn output_that_did_not_arrive_is_asked_for_again() {
+        let json = |message: &Response| serde_json::to_string(message).unwrap();
+        let (one, gap) = (json(&log(0, 10)), json(&log(20, 30)));
+        let bad_data = one.replace("\"data_b64\":\"\"", "\"data_b64\":\"?\"");
+        let bad_log = gap.replace("\"next\":30", "\"next\":\"x\"");
+        for (first, offset) in [
+            (vec![&*one, &*gap], 10),
+            (vec![&*one, &*bad_log], 10),
+            (vec![&*one, "{nonsense}"], 10),
+            (vec![&*bad_data], 0),
+        ] {
+            let end = Response::Run(info(RunState::Finished, Some(0), None));
+            let rest = vec![log(offset, 30), Response::LogEnd, end];
+            let (end, asked) = after(&first, vec![rest]).await;
+            assert!(matches!(end, End::Over(_)), "{first:?}: {end:?}");
+            assert_eq!(asked, [offset], "{first:?}");
+            // The second time it is no accident.
+            let (end, asked) = after(&first, vec![vec![log(offset + 7, 30)]]).await;
+            let why = "some of the output of r-1 is missing";
+            assert_eq!(end, End::Unknown(why.into()), "{first:?}");
+            assert_eq!(asked, [offset]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_of_a_later_version_is_ignored() {
+        let end = Response::Run(info(RunState::Finished, Some(0), None));
+        let end = serde_json::to_string(&end).unwrap();
+        let (end, asked) = after(&[r#"{"type":"news","x":1}"#, &end], vec![]).await;
+        assert!(matches!(end, End::Over(_)), "{end:?}");
+        assert!(asked.is_empty());
     }
 
     #[tokio::test(start_paused = true)]

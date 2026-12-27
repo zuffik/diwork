@@ -5,6 +5,7 @@
 mod harness;
 
 use std::ffi::OsString;
+use std::hash::{DefaultHasher, Hasher};
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::net::UnixListener;
@@ -70,7 +71,7 @@ fn a_closed_stdout_ends_the_client_quietly_and_the_command_too() {
     let mut command = place.diwork();
     command.args(["work", "echo $$ >pid; exec yes"]);
     let (mut reader, writer) = std::io::pipe().unwrap();
-    let client = Client::start_with(command, writer.into());
+    let client = Client::start_with_stdout(command, writer.into());
     let command = place.process("pid");
     // Like `head -1`.
     let mut line = [0; 2];
@@ -79,6 +80,62 @@ fn a_closed_stdout_ends_the_client_quietly_and_the_command_too() {
     let ended = client.end();
     assert_eq!((&line, ended.err()), (b"y\n", ""));
     assert_eq!(ended.code, Some(128 + libc::SIGPIPE));
+    ends(command);
+}
+
+#[test]
+fn a_slow_reader_of_a_large_output_gets_all_of_it() {
+    let place = Place::running();
+    let bytes: Vec<u8> = (0..20_000_000u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect();
+    std::fs::write(place.work("out.bin"), &bytes).unwrap();
+    let mut command = place.diwork();
+    command.args(["work", "cat out.bin; exit 3"]);
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    let client = Client::start_with_stdout(command, writer.into());
+    let mut read = Vec::new();
+    let mut piece = vec![0; 64 * 1024];
+    loop {
+        let n = reader.read(&mut piece).unwrap();
+        if n == 0 {
+            break;
+        }
+        read.extend_from_slice(&piece[..n]);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(client.end().code, Some(3));
+    let hash = |data: &[u8]| {
+        let mut hasher = DefaultHasher::new();
+        hasher.write(data);
+        (data.len(), hasher.finish())
+    };
+    assert_eq!(hash(&read), hash(&bytes));
+}
+
+#[test]
+fn a_closed_stderr_concerns_only_a_command_that_writes_to_it() {
+    let place = Place::running();
+    let with_closed_stderr = |command: &str| {
+        let mut diwork = place.diwork();
+        diwork.args(["work", command]);
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        Client::start_with_stderr(diwork, writer.into())
+    };
+    let first = place.run(WAIT_FOR_GO);
+    place.until_state("running");
+    // It has to say what it waits for, and nobody hears it.
+    let waiting = with_closed_stderr("echo out; exit 4");
+    eventually("the second run", || (place.runs().len() == 2).then_some(()));
+    std::thread::sleep(MOMENT);
+    place.go();
+    assert_eq!(first.end().code, Some(0));
+    let ended = waiting.end();
+    assert_eq!((ended.code, ended.out()), (Some(4), "out\n"));
+    let writing = with_closed_stderr("echo $$ >pid; while :; do echo x >&2; sleep 0.05; done");
+    let command = place.process("pid");
+    assert_eq!(writing.end().code, Some(128 + libc::SIGPIPE));
     ends(command);
 }
 
@@ -179,6 +236,86 @@ fn a_second_ctrl_c_leaves_at_once() {
     client.signal(SIGINT);
     assert_eq!(client.end().code, Some(130));
     assert!(begin.elapsed() < Duration::from_secs(5));
+}
+
+/// A client whose command has written more than anybody reads.
+fn stuck(place: &Place) -> (Client, std::io::PipeReader, (i32, u64)) {
+    let mut command = place.diwork();
+    command.args(["work", "echo $$ >pid; exec yes"]);
+    let (reader, writer) = std::io::pipe().unwrap();
+    let client = Client::start_with_stdout(command, writer.into());
+    let process = place.process("pid");
+    std::thread::sleep(MOMENT);
+    (client, reader, process)
+}
+
+#[test]
+fn ctrl_c_works_while_nobody_reads_the_output() {
+    let place = Place::running();
+    let (mut client, _reader, command) = stuck(&place);
+    client.signal(SIGINT);
+    client.until_err("diwork: ending the command, Ctrl+C again leaves at once\n");
+    ends(command);
+    assert!(client.is_running());
+    let begin = Instant::now();
+    client.signal(SIGINT);
+    assert_eq!(client.end().code, Some(130));
+    assert!(begin.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn one_sigterm_is_enough_while_nobody_reads_the_output() {
+    let place = Place::running();
+    let (client, _reader, command) = stuck(&place);
+    let begin = Instant::now();
+    client.signal(SIGTERM);
+    ends(command);
+    assert_eq!(client.end().code, Some(128 + SIGTERM));
+    assert!(begin.elapsed() < Duration::from_secs(30));
+}
+
+#[test]
+fn the_first_ctrl_c_after_the_end_keeps_printing() {
+    let place = Place::running();
+    // Fits in what the client holds, so it knows of the end before it is read.
+    let bytes = vec![b'x'; 400_000];
+    std::fs::write(place.work("out.bin"), &bytes).unwrap();
+    let mut command = place.diwork();
+    command.args(["work", "cat out.bin"]);
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    let mut client = Client::start_with_stdout(command, writer.into());
+    place.until_state("finished");
+    std::thread::sleep(MOMENT);
+    client.signal(SIGINT);
+    client.until_err("diwork: printing the rest of the output, Ctrl+C again leaves at once\n");
+    assert!(client.is_running());
+    let mut read = Vec::new();
+    reader.read_to_end(&mut read).unwrap();
+    assert!(read == bytes, "{}", read.len());
+    assert_eq!(client.end().code, Some(130));
+}
+
+#[test]
+fn a_signal_before_the_answer_ends_the_client() {
+    for (args, message) in [
+        (vec!["work", "true"], ""),
+        (
+            vec!["--detach", "work", "true"],
+            "diwork: it is not known whether the command was queued\n",
+        ),
+    ] {
+        let place = Place::new();
+        let listener = UnixListener::bind(place.path("state/diwork.sock")).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let client = place.client(args);
+        let (stream, _) = eventually("a client", || listener.accept().ok());
+        stream.set_nonblocking(false).unwrap();
+        let mut request = String::new();
+        BufReader::new(&stream).read_line(&mut request).unwrap();
+        client.signal(SIGTERM);
+        let ended = client.end();
+        assert_eq!((ended.code, ended.err()), (Some(128 + SIGTERM), message));
+    }
 }
 
 #[test]
@@ -389,7 +526,7 @@ fn a_stalled_reader_does_not_cost_the_run_when_the_coordinator_restarts() {
     let script = format!("cat out.bin; touch written; {WAIT_FOR_GO}; printf end; exit 5");
     command.args(["work", &script]);
     let (mut reader, writer) = std::io::pipe().unwrap();
-    let client = Client::start_with(command, writer.into());
+    let client = Client::start_with_stdout(command, writer.into());
     eventually("the output", || {
         place.work("written").exists().then_some(())
     });

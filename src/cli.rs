@@ -129,10 +129,16 @@ fn parse_run(mut args: impl Iterator<Item = OsString>) -> anyhow::Result<Action>
         let mut value = || {
             let value = match given.clone() {
                 Some(value) => value,
-                None => text(
-                    args.next()
-                        .with_context(|| format!("{name} needs a value"))?,
-                )?,
+                None => {
+                    let next = args.next();
+                    let value = text(next.with_context(|| format!("{name} needs a value"))?)?;
+                    // More likely a forgotten value than one that looks like this.
+                    ensure!(
+                        !value.starts_with("--"),
+                        "{name} needs a value, not {value}"
+                    );
+                    value
+                }
             };
             ensure!(!value.is_empty(), "{name} needs a value");
             anyhow::Ok(value)
@@ -274,6 +280,8 @@ mod tests {
             (vec!["--weight", "many"], "--weight must be"),
             (vec!["--timeout", "5"], "--timeout: `5` is not a duration"),
             (vec!["--lock"], "--lock needs a value"),
+            (vec!["--id", "--detach"], "--id needs a value, not --detach"),
+            (vec!["--timeout", "--"], "--timeout needs a value, not --"),
             (vec!["--id="], "--id needs a value"),
             (vec!["--needs", ","], "--needs needs a value"),
             (vec!["--why=x"], "--why takes no value"),
@@ -286,6 +294,14 @@ mod tests {
     #[test]
     fn an_option_after_the_directory_is_not_taken_for_the_command() {
         assert!(refused(&["dir", "--detach", "true"]).contains("before the directory"));
+    }
+
+    #[test]
+    fn a_value_may_start_with_dashes_when_it_is_joined() {
+        let Action::Run(run) = parsed(&["--id=--x", "dir", "true"]).unwrap() else {
+            panic!()
+        };
+        assert_eq!(run.overrides.id.as_deref(), Some("--x"));
     }
 
     #[test]

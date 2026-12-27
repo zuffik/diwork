@@ -262,21 +262,26 @@ impl Ended {
 
 impl Client {
     pub fn start(command: Command) -> Client {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
-        let out = File::create(dir.path().join("out")).unwrap();
-        Client::start_in(dir, command, out.into())
+        Client::start_in(command, None, None)
     }
 
     /// With its stdout somewhere else.
-    pub fn start_with(command: Command, out: Stdio) -> Client {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
-        File::create(dir.path().join("out")).unwrap();
-        Client::start_in(dir, command, out)
+    pub fn start_with_stdout(command: Command, out: Stdio) -> Client {
+        Client::start_in(command, Some(out), None)
     }
 
-    pub fn start_in(dir: tempfile::TempDir, mut command: Command, out: Stdio) -> Client {
-        let err = File::create(dir.path().join("err")).unwrap();
-        let child = command.stdout(out).stderr(err).spawn().unwrap();
+    /// With its stderr somewhere else.
+    pub fn start_with_stderr(command: Command, err: Stdio) -> Client {
+        Client::start_in(command, None, Some(err))
+    }
+
+    fn start_in(mut command: Command, out: Option<Stdio>, err: Option<Stdio>) -> Client {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let file = |name| Stdio::from(File::create(dir.path().join(name)).unwrap());
+        let (out_file, err_file) = (file("out"), file("err"));
+        command.stdout(out.unwrap_or(out_file));
+        command.stderr(err.unwrap_or(err_file));
+        let child = command.spawn().unwrap();
         Client { child, dir }
     }
 

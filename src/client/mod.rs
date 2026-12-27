@@ -5,6 +5,8 @@
 mod print;
 pub mod run;
 
+use serde_json::Value;
+use serde_json::error::Category;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, ErrorKind, Write};
@@ -37,6 +39,11 @@ pub struct Conn {
     lines: Lines<BufReader<OwnedReadHalf>>,
     writer: OwnedWriteHalf,
 }
+
+/// One of the messages that matter arrived, but it cannot be read.
+pub struct Damaged;
+
+type Incoming = Result<Response, Damaged>;
 
 impl Conn {
     fn new(stream: UnixStream) -> Conn {
@@ -90,13 +97,28 @@ impl Conn {
 
     /// The next message, or None when the connection is gone. Loses nothing when
     /// dropped early.
-    pub async fn next(&mut self) -> Option<Response> {
+    pub async fn next(&mut self) -> Option<Incoming> {
         loop {
-            match self.lines.next().await {
-                Ok(message) => return message,
-                // Something newer, or half a message before the end.
-                Err(WireError::Invalid { .. }) => {}
-                Err(_) => return None,
+            let value: Value = match self.lines.next().await {
+                Ok(value) => value?,
+                // Half a message before the end.
+                Err(WireError::Invalid {
+                    category: Category::Eof,
+                    ..
+                })
+                | Err(WireError::Io(_)) => return None,
+                Err(_) => return Some(Err(Damaged)),
+            };
+            let kind = value["type"].as_str().map(str::to_string);
+            match serde_json::from_value(value) {
+                Ok(message) => return Some(Ok(message)),
+                Err(_) => match kind.as_deref() {
+                    None | Some("log" | "log_end" | "run" | "error") => {
+                        return Some(Err(Damaged));
+                    }
+                    // Something newer.
+                    Some(_) => {}
+                },
             }
         }
     }
@@ -117,8 +139,11 @@ impl Conn {
     /// Sends a request that has a single answer.
     pub async fn ask(&mut self, request: Request) -> io::Result<Response> {
         self.send(request).await?;
-        let gone = || io::Error::other("the coordinator closed the connection");
-        self.next().await.ok_or_else(gone)
+        match self.next().await {
+            Some(Ok(message)) => Ok(message),
+            Some(Err(Damaged)) => Err(io::Error::other("the answer cannot be read")),
+            None => Err(io::Error::other("the coordinator closed the connection")),
+        }
     }
 }
 
