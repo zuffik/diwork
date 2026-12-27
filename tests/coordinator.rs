@@ -155,6 +155,19 @@ async fn info(dir: &Path, run: &str) -> RunInfo {
     found.unwrap_or_else(|| panic!("{run} is not in the snapshot"))
 }
 
+/// Checks the snapshot until it is as expected.
+async fn until(dir: &Path, expected: impl Fn(&Snapshot) -> bool) -> Snapshot {
+    let started = tokio::time::Instant::now();
+    loop {
+        let now = status(dir).await;
+        if expected(&now) {
+            return now;
+        }
+        assert!(started.elapsed() < PATIENCE, "still at {}", now.seq);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 async fn until_state(dir: &Path, run: &str, state: RunState) -> RunInfo {
     let started = tokio::time::Instant::now();
     loop {
@@ -765,7 +778,8 @@ fn an_impossible_run_is_refused_only_once_the_runners_had_time_to_return() {
     assert_eq!(sim.state_of(&early), RunState::Queued);
     sim.after(59);
     assert_eq!(sim.state_of(&early), RunState::Queued);
-    sim.after(1);
+    // Why it waited was already said, so there is nothing to add but the end.
+    assert_eq!(events(&sim.after(1)), ["run.cancelled"]);
     assert_eq!(sim.state_of(&early), RunState::Cancelled);
     let late = sim.submit(impossible());
     let ended = sim.info(&late);
@@ -960,9 +974,7 @@ async fn since_replays_or_falls_back_to_a_snapshot() {
             .send(&programs(if i % 2 == 0 { 401 } else { 1 }))
             .await;
     }
-    while status(dir.path()).await.seq < now + 1 + 26 * 400 {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    until(dir.path(), |s| s.seq > now + 26 * 400).await;
     for seq in [start.seq, u64::MAX] {
         let answer = ask(dir.path(), since(seq)).await;
         assert!(matches!(answer, Response::Snapshot(_)), "{answer:?}");
@@ -1349,6 +1361,87 @@ async fn a_state_that_cannot_be_stored_ends_the_coordinator() {
     assert!(error.to_string().contains("cannot store"), "{error}");
 }
 
+#[tokio::test]
+async fn a_damaged_run_harms_nobody_else() {
+    let dir = state_dir();
+    let timing = Timing {
+        keep_ended: Duration::ZERO,
+        ..fast()
+    };
+    let coordinator = Coordinator::start_with(dir.path(), timing.clone()).await;
+    let mut runner_1 = box_with_8(dir.path()).await;
+    let (_c, old) = submitted(dir.path(), submit("old", 1)).await;
+    runner_1.start().await;
+    runner_1.finished(&old, Some(0), None).await;
+    until(dir.path(), |s| s.runs.is_empty()).await;
+    let (_c, running) = submitted(dir.path(), submit("running", 8)).await;
+    runner_1.start().await;
+    let secret = Submit {
+        env: BTreeMap::from([("TOKEN".into(), SECRET.into())]),
+        ..submit("no-env", 1)
+    };
+    let (_c, no_env) = submitted(dir.path(), secret).await;
+    let (_c, garbage) = submitted(dir.path(), submit("garbage", 1)).await;
+    let (_c, good) = submitted(dir.path(), submit("good", 1)).await;
+
+    let db = rusqlite::Connection::open(dir.path().join("diwork.db")).unwrap();
+    let change = |sql: &str, run: &str| assert_eq!(db.execute(sql, [run]).unwrap(), 1);
+    let garble = "UPDATE runs SET record = 'not json' WHERE run = ?";
+    change(garble, &old);
+    // One bad row is not a broken database.
+    let mut client = Peer::connect(dir.path()).await;
+    for request in [
+        Request::Cancel { run: old.clone() },
+        Request::Logs {
+            run: old.clone(),
+            offset: 0,
+            follow: true,
+        },
+    ] {
+        match client.request(request).await {
+            Response::Error { code, .. } => assert_eq!(code, "damaged_run"),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(status(dir.path()).await.runs.len(), 4);
+    coordinator.stop().await;
+
+    change(garble, &garbage);
+    change(
+        "UPDATE runs SET record = replace(record, '\"state\"', '\"later\"') WHERE run = ?",
+        &running,
+    );
+    let of_run = "WHERE ord = (SELECT ord FROM runs WHERE run = ?)";
+    change(&format!("UPDATE env SET env = x'00' {of_run}"), &no_env);
+    db.execute("UPDATE runners SET record = '{}'", []).unwrap();
+    drop(db);
+    let coordinator = Coordinator::start(dir.path()).await;
+    let now = status(dir.path()).await;
+    assert!(now.runners.is_empty());
+    let shown: Vec<_> = now.runs.iter().map(|r| (&r.run, r.state)).collect();
+    let lost = RunState::Lost;
+    let expected = [
+        (&running, lost),
+        (&no_env, lost),
+        (&garbage, lost),
+        (&good, RunState::Queued),
+    ];
+    assert_eq!(shown, expected);
+    // What can still be read is kept.
+    assert_eq!(now.runs[0].project, "running");
+    assert_eq!(now.runs[0].runner.as_deref(), Some("box"));
+    for run in &now.runs[..3] {
+        assert!(run.reason.as_ref().unwrap().contains("damaged"), "{run:?}");
+    }
+    let mut runner_2 = box_with_8(dir.path()).await;
+    assert_eq!(runner_2.start().await.0, good);
+    // It is repaired for good.
+    coordinator.stop().await;
+    let _coordinator = Coordinator::start(dir.path()).await;
+    let again = status(dir.path()).await;
+    assert_eq!(again.runs[..3], now.runs[..3]);
+}
+
 // --- who may connect -----------------------------------------------------
 
 #[tokio::test]
@@ -1373,9 +1466,7 @@ async fn old_protocol_runner_is_refused_with_a_clear_message() {
 
     // The status of a runner that was here before says so too.
     drop(box_with_8(dir.path()).await);
-    while status(dir.path()).await.runners[0].online {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    until(dir.path(), |s| !s.runners[0].online).await;
     let mut peer = Peer::connect(dir.path()).await;
     peer.send(&old).await;
     refused(peer.recv().await);
@@ -1637,7 +1728,9 @@ async fn why_shows_the_decision_and_queues_nothing() {
     let why = |weight| Request::Why(Box::new(submit("app", weight)));
     let mut answer = ask(dir.path(), why(8)).await;
     // The first report may still be on its way.
+    let begun = tokio::time::Instant::now();
     while matches!(&answer, Response::Why { runner: None, .. }) {
+        assert!(begun.elapsed() < PATIENCE, "{answer:?}");
         answer = ask(dir.path(), why(8)).await;
     }
     assert!(matches!(answer, Response::Why { runner: Some(r), .. } if r == "box"));
@@ -1790,9 +1883,7 @@ async fn logs_of_a_run_that_left_the_snapshot_are_still_there() {
     writer.append(Stream::Out, b"one").unwrap();
     let end = writer.append(Stream::Err, b"two").unwrap();
     first.finished(&run, Some(0), None).await;
-    while !status(dir.path()).await.runs.is_empty() {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    until(dir.path(), |s| s.runs.is_empty()).await;
     coordinator.stop().await;
     let _coordinator = Coordinator::start(dir.path()).await;
 

@@ -16,7 +16,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
 
-use super::core::{Conn, Core, Filter, First};
+use super::core::{Conn, Core, Filter, First, Missing};
 use super::logs::{Mode, closed, follow};
 use super::state::Timing;
 use super::store::Store;
@@ -80,6 +80,7 @@ async fn accept(
     let mut tick = tokio::time::interval(tick);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut stop = std::pin::pin!(stop);
+    let mut accepting = true;
     loop {
         tokio::select! {
             _ = &mut stop => return Ok(()),
@@ -87,11 +88,15 @@ async fn accept(
             Some(_) = connections.join_next() => {}
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
+                    accepting = true;
                     connections.spawn(connection(core.clone(), stream));
                 }
                 Err(e) => {
-                    // Most likely too many open files, which passes.
-                    eprintln!("diwork: cannot accept a connection: {e}");
+                    // Most likely too many open files, which passes. Said once,
+                    // as it is tried again ten times a second.
+                    if std::mem::replace(&mut accepting, false) {
+                        eprintln!("diwork: cannot accept connections: {e}");
+                    }
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             },
@@ -181,9 +186,9 @@ async fn converse(conn: &Conn, lines: &mut Reader, w: &mut OwnedWriteHalf) -> io
                 }
             },
             Request::Cancel { run } => match core.cancel(&run).map_err(closed)? {
-                Some(true) => Response::Ok,
-                Some(false) => error("run_ended", format!("{run} has already ended")),
-                None => unknown_run(&run),
+                Ok(true) => Response::Ok,
+                Ok(false) => error("run_ended", format!("{run} has already ended")),
+                Err(why) => missing(&run, why),
             },
             Request::Drain { runner, on } => {
                 let message = format!("there is no runner {runner}");
@@ -302,8 +307,14 @@ fn invalid(submit: &Submit) -> Option<&'static str> {
     None
 }
 
-fn unknown_run(run: &str) -> Response {
-    error("unknown_run", format!("there is no run {run}"))
+fn missing(run: &str, why: Missing) -> Response {
+    match why {
+        Missing::Unknown => error("unknown_run", format!("there is no run {run}")),
+        Missing::Damaged => {
+            let message = format!("what is stored about {run} is damaged");
+            error("damaged_run", message)
+        }
+    }
 }
 
 /// Does `work` as long as the client is there and silent. An error means that
@@ -326,8 +337,8 @@ async fn stream_run(
     mode: Mode,
 ) -> io::Result<()> {
     match core.follow(run).map_err(closed)? {
-        Some(progress) => follow(core, w, run, progress, offset, mode).await,
-        None => send(w, &unknown_run(run)).await,
+        Ok(progress) => follow(core, w, run, progress, offset, mode).await,
+        Err(why) => send(w, &missing(run, why)).await,
     }
 }
 

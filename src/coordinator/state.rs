@@ -404,7 +404,9 @@ impl State {
             match outcome {
                 Outcome::Assign { runner, weight } => self.assign(i, runner, weight, now),
                 Outcome::Reject { reason } if now >= self.reject_from => {
-                    self.announce(i, None, now);
+                    if self.runs[i].announced.is_none() {
+                        self.announce(i, None, now);
+                    }
                     let reason = impossible(&reason);
                     self.end(i, RunState::Cancelled, Some(reason), now);
                 }

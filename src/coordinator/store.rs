@@ -5,16 +5,22 @@
 //! may be left in the files. SQLite overwrites what is deleted (`secure_delete`),
 //! and the write-ahead log, which still holds it, is emptied right after.
 
+use std::collections::BTreeSet;
 use std::fs::{OpenOptions, Permissions};
 use std::io::ErrorKind;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
+use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
 
 use super::model::{Env, RunRecord, RunnerRecord};
+use crate::config::{Kind, TaskSpec};
+use crate::proto::{RunId, RunState, Submit};
 
 const SCHEMA_VERSION: i64 = 1;
 const PAGE: usize = 4096;
@@ -83,27 +89,65 @@ impl Store {
         Ok(store)
     }
 
-    /// Everything but the runs that ended before `ended_after`.
-    pub fn load(&self, ended_after: SystemTime) -> anyhow::Result<Saved> {
+    /// Everything but the runs that ended before `ended_after`. A run that cannot
+    /// be read, or cannot start without its unreadable environment, is lost.
+    pub fn load(&mut self, ended_after: SystemTime, now: SystemTime) -> anyhow::Result<Saved> {
+        let (saved, lost) = self.read(ended_after, now)?;
+        let lost = saved.runs.iter().filter(|r| lost.contains(&r.0.order));
+        let lost: Vec<_> = lost.map(|r| (&r.0, None)).collect();
+        if !lost.is_empty() {
+            self.save(saved.seq, &lost, &[])?;
+        }
+        Ok(saved)
+    }
+
+    /// Also returns the `order` of the runs that turned out to be lost.
+    fn read(
+        &self,
+        ended_after: SystemTime,
+        now: SystemTime,
+    ) -> anyhow::Result<(Saved, BTreeSet<u64>)> {
         let mut runs = Vec::new();
+        let mut lost = BTreeSet::new();
         let mut query = self.db.prepare(
-            "SELECT record, env FROM runs LEFT JOIN env USING (ord)
+            "SELECT record, env, ord, run, ended_ms IS NULL FROM runs LEFT JOIN env USING (ord)
              WHERE ended_ms IS NULL OR ended_ms > ? ORDER BY ord",
         )?;
         let mut rows = query.query([millis(ended_after)])?;
         while let Some(row) = rows.next()? {
-            let record = serde_json::from_str(row.get_ref(0)?.as_str()?)?;
-            let env = match row.get_ref(1)?.as_blob_or_null()? {
-                Some(blob) => Some(unpack(blob)?),
-                None => None,
+            let json = row.get_ref(0)?;
+            let env = match row.get_ref(1)? {
+                ValueRef::Null => Ok(None),
+                blob => blob
+                    .as_blob()
+                    .map_err(|_| Damaged)
+                    .and_then(unpack)
+                    .map(Some),
             };
-            runs.push((record, env));
+            if let (Ok(record), Ok(env)) = (parse(json), env) {
+                runs.push((record, env));
+                continue;
+            }
+            let (order, run) = (row.get::<_, i64>(2)? as u64, row.get::<_, String>(3)?);
+            eprintln!("diwork: what is stored about {run} is damaged");
+            // One that has ended is only left out.
+            if row.get(4)? {
+                lost.insert(order);
+                runs.push((lost_record(order, run, json, now), None));
+            }
         }
         let mut runners = Vec::new();
-        let mut query = self.db.prepare("SELECT record FROM runners")?;
+        let mut query = self.db.prepare("SELECT record, name FROM runners")?;
         let mut rows = query.query([])?;
         while let Some(row) = rows.next()? {
-            runners.push(serde_json::from_str(row.get_ref(0)?.as_str()?)?);
+            match parse(row.get_ref(0)?) {
+                Ok(record) => runners.push(record),
+                // It introduces itself again when it connects.
+                Err(Damaged) => {
+                    let name: String = row.get(1)?;
+                    eprintln!("diwork: what is stored about runner {name} is damaged");
+                }
+            }
         }
         let seq: Option<i64> = self
             .db
@@ -112,12 +156,13 @@ impl Store {
         let last_order: Option<i64> = self
             .db
             .query_row("SELECT max(ord) FROM runs", [], |r| r.get(0))?;
-        Ok(Saved {
+        let saved = Saved {
             seq: seq.unwrap_or(0) as u64,
             next_order: last_order.unwrap_or(0) as u64 + 1,
             runs,
             runners,
-        })
+        };
+        Ok((saved, lost))
     }
 
     /// Stores all of it or nothing. A run without an environment loses the
@@ -183,13 +228,66 @@ impl Store {
         Ok(())
     }
 
-    pub fn run(&self, run: &str) -> anyhow::Result<Option<RunRecord>> {
-        let record: Option<String> = self
+    /// The outer error is one of the database.
+    pub fn run(&self, run: &str) -> anyhow::Result<Option<Result<RunRecord, Damaged>>> {
+        Ok(self
             .db
             .prepare_cached("SELECT record FROM runs WHERE run = ?")?
-            .query_row([run], |r| r.get(0))
-            .optional()?;
-        Ok(record.map(|r| serde_json::from_str(&r)).transpose()?)
+            .query_row([run], |r| Ok(parse(r.get_ref(0)?)))
+            .optional()?)
+    }
+}
+
+/// The database works, but this row does not make sense. Says nothing of what is
+/// in it.
+#[derive(Debug, PartialEq)]
+pub struct Damaged;
+
+fn parse<T: DeserializeOwned>(json: ValueRef) -> Result<T, Damaged> {
+    let json = json.as_bytes().map_err(|_| Damaged)?;
+    serde_json::from_slice(json).map_err(|_| Damaged)
+}
+
+/// Stands in for a run that cannot be read, with what is left of it.
+fn lost_record(order: u64, run: RunId, json: ValueRef, now: SystemTime) -> RunRecord {
+    let left: Value = parse(json).unwrap_or_default();
+    let submit = serde_json::from_value(left["submit"].clone()).unwrap_or_else(|_| Submit {
+        origin: String::new(),
+        dir: PathBuf::new(),
+        project: String::new(),
+        command: String::new(),
+        task: TaskSpec {
+            id: String::new(),
+            kind: Kind::Other,
+            weight: 1,
+            weight_on: Default::default(),
+            needs: Default::default(),
+            prefer: Vec::new(),
+            on: None,
+            locks: Vec::new(),
+            timeout: Duration::ZERO,
+            keep_children: false,
+            described: false,
+        },
+        env: Env::new(),
+        detach: false,
+        force: false,
+        max_wait_s: None,
+    });
+    RunRecord {
+        order,
+        run,
+        state: RunState::Lost,
+        runner: left["runner"].as_str().map(Into::into),
+        weight: submit.task.weight,
+        submit,
+        submitted: now,
+        started_at: left["started_at"].as_str().map(Into::into),
+        ended: Some(now),
+        exit_code: None,
+        duration_s: None,
+        reason: Some("what was stored about it is damaged".into()),
+        cancel: None,
     }
 }
 
@@ -202,10 +300,9 @@ fn pack(env: &Env) -> anyhow::Result<Vec<u8>> {
     Ok(blob)
 }
 
-fn unpack(blob: &[u8]) -> anyhow::Result<Env> {
-    let json = blob.get(PAGE..).context("a stored environment is cut")?;
-    // The error could quote a value.
-    serde_json::from_slice(json).map_err(|_| anyhow::anyhow!("a stored environment is damaged"))
+fn unpack(blob: &[u8]) -> Result<Env, Damaged> {
+    let json = blob.get(PAGE..).ok_or(Damaged)?;
+    serde_json::from_slice(json).map_err(|_| Damaged)
 }
 
 fn millis(t: SystemTime) -> i64 {
@@ -216,8 +313,6 @@ fn millis(t: SystemTime) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Kind, TaskSpec};
-    use crate::proto::{RunState, Submit};
 
     fn record(order: u64, state: RunState) -> RunRecord {
         RunRecord {
@@ -268,7 +363,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db");
         let mut store = Store::open(&path).unwrap();
-        let empty = store.load(UNIX_EPOCH).unwrap();
+        let empty = store.load(UNIX_EPOCH, UNIX_EPOCH).unwrap();
         assert_eq!((empty.seq, empty.next_order), (0, 1));
         let waiting = record(1, RunState::Queued);
         let ended = RunRecord {
@@ -282,15 +377,19 @@ mod tests {
             .unwrap();
         drop(store);
 
-        let store = Store::open(&path).unwrap();
-        let all = store.load(UNIX_EPOCH + Duration::from_secs(99)).unwrap();
+        let mut store = Store::open(&path).unwrap();
+        let all = store
+            .load(UNIX_EPOCH + Duration::from_secs(99), UNIX_EPOCH)
+            .unwrap();
         assert_eq!((all.seq, all.next_order), (7, 3));
         let expected = [(waiting.clone(), Some(secret)), (ended.clone(), None)];
         assert_eq!(all.runs, expected);
-        let recent = store.load(UNIX_EPOCH + Duration::from_secs(100)).unwrap();
+        let recent = store
+            .load(UNIX_EPOCH + Duration::from_secs(100), UNIX_EPOCH)
+            .unwrap();
         assert_eq!(recent.runs.len(), 1);
         assert_eq!(recent.next_order, 3);
-        assert_eq!(store.run("r-2").unwrap(), Some(ended));
+        assert_eq!(store.run("r-2").unwrap(), Some(Ok(ended)));
         assert_eq!(store.run("r-3").unwrap(), None);
     }
 

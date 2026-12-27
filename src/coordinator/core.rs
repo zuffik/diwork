@@ -12,7 +12,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use super::model::{Effect, Input, Timing, is_over};
 use super::state::State;
-use super::store::Store;
+use super::store::{Damaged, Store};
 use crate::proto::{
     Event, EventBody, FinishedRun, FromRunner, LogRecord, RunEvent, RunId, RunInfo, RunnerHello,
     Snapshot, Submit, ToRunner,
@@ -81,6 +81,14 @@ pub struct Chunk {
 
 /// The runner is not connected, or stopped being so before it answered.
 pub struct Offline;
+
+/// Why there is nothing to say about a run.
+#[derive(Debug, PartialEq)]
+pub enum Missing {
+    Unknown,
+    /// It has ended, and what is stored about it cannot be read.
+    Damaged,
+}
 
 /// How far a run is, for those who follow it.
 #[derive(Clone)]
@@ -161,9 +169,9 @@ fn run_event(body: &EventBody) -> Option<&RunEvent> {
 
 impl Core {
     /// Goes on with what `store` has.
-    pub fn new(store: Store, timing: Timing) -> anyhow::Result<Core> {
+    pub fn new(mut store: Store, timing: Timing) -> anyhow::Result<Core> {
         let now = SystemTime::now();
-        let saved = store.load(now.checked_sub(timing.keep_ended).unwrap_or(now))?;
+        let saved = store.load(now.checked_sub(timing.keep_ended).unwrap_or(now), now)?;
         // The runners went offline and no event said so. The skipped number
         // makes every subscriber from before start with a snapshot.
         let state = State::restore(
@@ -212,6 +220,8 @@ impl Core {
             inner
                 .followed
                 .retain(|_, progress| progress.receiver_count() > 0);
+            // One that hears nothing any more would never be found by an event.
+            inner.subscribers.retain(|s| !s.events.is_closed());
             if let Err(e) = inner.store.scrub() {
                 inner.failed = Some(e);
             } else if inner.apply(Input::Tick).is_ok() {
@@ -277,18 +287,15 @@ impl Core {
         Ok((first, Queue { messages, kicked }))
     }
 
-    /// Follows any run there ever was, or `None`.
-    pub fn follow(&self, run: &str) -> Result<Option<watch::Receiver<Progress>>, Stopped> {
+    /// Follows any run there ever was.
+    pub fn follow(&self, run: &str) -> Result<Result<watch::Receiver<Progress>, Missing>, Stopped> {
         let mut inner = self.lock()?;
         if let Some(progress) = inner.followed.get(run) {
-            return Ok(Some(progress.subscribe()));
+            return Ok(Ok(progress.subscribe()));
         }
-        let info = match inner.state.info(run) {
-            Some(info) => info,
-            None => match inner.stored(run)? {
-                Some(info) => info,
-                None => return Ok(None),
-            },
+        let info = match inner.info(run)? {
+            Ok(info) => info,
+            Err(missing) => return Ok(Err(missing)),
         };
         let runner = info.runner.as_ref().and_then(|r| inner.runners.get(r));
         let (progress, follower) = watch::channel(Progress {
@@ -297,7 +304,7 @@ impl Core {
             len: 0,
         });
         inner.followed.insert(run.into(), progress);
-        Ok(Some(follower))
+        Ok(Ok(follower))
     }
 
     /// The next piece of the log of a run, from the runner that has it.
@@ -321,15 +328,11 @@ impl Core {
         answer.await.map_err(|_| Offline)
     }
 
-    /// `None` when there is no such run, otherwise whether it was still going.
-    pub fn cancel(&self, run: &str) -> Result<Option<bool>, Stopped> {
+    /// Whether the run was still going.
+    pub fn cancel(&self, run: &str) -> Result<Result<bool, Missing>, Stopped> {
         let mut inner = self.lock()?;
-        let info = match inner.state.info(run) {
-            Some(info) => Some(info),
-            None => inner.stored(run)?,
-        };
-        let going = info.map(|info| !is_over(info.state));
-        if going == Some(true) {
+        let going = inner.info(run)?.map(|info| !is_over(info.state));
+        if going == Ok(true) {
             inner.apply(Input::Cancel(run.into()))?;
         }
         Ok(going)
@@ -494,10 +497,15 @@ impl Inner {
             .then(|| self.history.iter().skip((seq + 1 - first) as usize))
     }
 
-    /// A run that has left the state.
-    fn stored(&mut self, run: &str) -> Result<Option<RunInfo>, Stopped> {
+    /// Any run there ever was. Only an error of the database is fatal.
+    fn info(&mut self, run: &str) -> Result<Result<RunInfo, Missing>, Stopped> {
+        if let Some(info) = self.state.info(run) {
+            return Ok(Ok(info));
+        }
         match self.store.run(run) {
-            Ok(record) => Ok(record.map(|r| r.info())),
+            Ok(Some(Ok(record))) => Ok(Ok(record.info())),
+            Ok(Some(Err(Damaged))) => Ok(Err(Missing::Damaged)),
+            Ok(None) => Ok(Err(Missing::Unknown)),
             Err(e) => {
                 self.failed = Some(e);
                 Err(Stopped)
@@ -514,7 +522,7 @@ impl Inner {
                     return Err(Stopped);
                 }
             };
-            if self.state.info(&id).is_none() && self.stored(&id)?.is_none() {
+            if self.info(&id)? == Err(Missing::Unknown) {
                 return Ok(id);
             }
         }
@@ -610,5 +618,27 @@ impl Drop for Conn {
             // An error is seen at the next tick.
             let _ = inner.apply(Input::RunnerDown(name));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_subscriber_that_left_is_forgotten_without_an_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("db")).unwrap();
+        let core = Core::new(store, Timing::default()).unwrap();
+        // No event of this run will ever come.
+        let filter = || Filter {
+            run: Some("r-00000000".into()),
+            ..Filter::default()
+        };
+        let stays = core.subscribe(None, filter()).unwrap();
+        drop(core.subscribe(None, filter()).unwrap());
+        core.tick().unwrap();
+        assert_eq!(core.lock().unwrap().subscribers.len(), 1);
+        drop(stays);
     }
 }
