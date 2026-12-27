@@ -1,15 +1,18 @@
 //! The output of a run in a file: one JSON `LogRecord` per line, in the order it
 //! came. A position in the log is the byte at which a line starts.
 
+use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
+use std::time::{Duration, SystemTime};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 
-use crate::proto::{LogRecord, Stream};
+use crate::config::show_size;
+use crate::proto::{LogRecord, RunId, Stream};
 
 /// The most output in one record, before it is encoded.
 pub const MAX_RECORD: usize = 64 * 1024;
@@ -18,6 +21,7 @@ pub struct LogWriter {
     file: File,
     /// Where the last whole line ends.
     len: u64,
+    max: u64,
 }
 
 impl LogWriter {
@@ -28,7 +32,17 @@ impl LogWriter {
             .create_new(true)
             .mode(0o600)
             .open(p)?;
-        Ok(LogWriter { file, len: 0 })
+        Ok(LogWriter {
+            file,
+            len: 0,
+            max: u64::MAX,
+        })
+    }
+
+    /// A record that would make the file longer than this is an error.
+    pub fn with_max(mut self, max: u64) -> Self {
+        self.max = max;
+        self
     }
 
     /// Adds output and returns the new length of the log. After an error, the
@@ -39,6 +53,12 @@ impl LogWriter {
                 stream: s,
                 data_b64: STANDARD.encode(data),
             })?;
+            if self.len + line.len() as u64 > self.max {
+                let max = show_size(self.max);
+                return Err(io::Error::other(format!(
+                    "it has reached the limit of {max}, which is `max_log` in runner.toml"
+                )));
+            }
             if let Err(e) = self.file.write_all_at(&line, self.len) {
                 // Readers ignore half a line at the end, so this may fail too.
                 let _ = self.file.set_len(self.len);
@@ -54,6 +74,47 @@ impl LogWriter {
     pub fn break_for_test(&mut self, p: &Path) {
         self.file = File::open(p).unwrap();
     }
+}
+
+/// How long the output of a run is kept.
+pub const KEEP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// Deletes the logs in `dir` that nobody has written to for longer than `KEEP`,
+/// except those of the runs in `needed`. Other files are left alone.
+pub fn delete_old(dir: &Path, needed: &BTreeSet<RunId>, now: SystemTime) -> io::Result<()> {
+    let mut problem = None;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(run) = name.to_str().and_then(run_of) else {
+            continue;
+        };
+        // Of a link, not of what it leads to.
+        let is_old = entry.metadata().and_then(|m| {
+            // A time in the future is not old.
+            let age = now.duration_since(m.modified()?).unwrap_or_default();
+            Ok(m.is_file() && age > KEEP)
+        });
+        let deleted = match is_old {
+            Ok(true) if !needed.contains(run) => std::fs::remove_file(entry.path()),
+            other => other.map(|_| ()),
+        };
+        // One that cannot be deleted must not keep the others.
+        if let Err(e) = deleted
+            && e.kind() != ErrorKind::NotFound
+        {
+            problem = Some(e);
+        }
+    }
+    problem.map_or(Ok(()), Err)
+}
+
+/// The run whose log has this name. Only names that diwork gives.
+fn run_of(name: &str) -> Option<&str> {
+    let run = name.strip_suffix(".log")?;
+    let number = run.strip_prefix("r-")?;
+    let is_hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    (number.len() == 8 && number.bytes().all(is_hex)).then_some(run)
 }
 
 fn line(record: &LogRecord) -> io::Result<Vec<u8>> {
@@ -158,6 +219,67 @@ mod tests {
             let error = read_from(&path, offset, 1000).unwrap_err();
             assert_eq!(error.kind(), ErrorKind::InvalidInput, "{offset}");
         }
+    }
+
+    #[test]
+    fn a_log_never_gets_longer_than_its_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let mut log = LogWriter::create(&path).unwrap();
+        let first = log.append(Stream::Out, b"abc").unwrap();
+        let mut log = log.with_max(2 * first);
+        assert_eq!(log.append(Stream::Out, b"def").unwrap(), 2 * first);
+        let error = log.append(Stream::Out, b"g").unwrap_err();
+        assert!(error.to_string().contains("`max_log`"), "{error}");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 2 * first);
+        assert_eq!(read_from(&path, 0, 1000).unwrap().0.len(), 2);
+    }
+
+    #[test]
+    fn only_old_logs_of_runs_that_are_over_are_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = SystemTime::now();
+        let day = Duration::from_secs(24 * 60 * 60);
+        let file = |name: &str, age: Duration| {
+            let file = File::create(dir.path().join(name)).unwrap();
+            file.set_modified(now - age).unwrap();
+        };
+        file("r-00000001.log", 31 * day);
+        file("r-0123abcd.log", 400 * day);
+        file("r-00000002.log", 29 * day);
+        file("r-00000003.log", 31 * day);
+        let foreign = [
+            "notes.log",
+            "r-1.log",
+            "r-0000000g.log",
+            "r-0000000A.log",
+            "r-000000011.log",
+            "r-00000001.log.old",
+            "x-00000001.log",
+            "r-00000001",
+        ];
+        for name in foreign {
+            file(name, 400 * day);
+        }
+        std::fs::create_dir(dir.path().join("r-00000004.log")).unwrap();
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        outside.as_file().set_modified(now - 400 * day).unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("r-00000005.log")).unwrap();
+        // The directory and the link are old as well.
+        let later = now + 400 * day;
+        let needed = BTreeSet::from(["r-00000003".to_string()]);
+        delete_old(dir.path(), &needed, now).unwrap();
+        let there = |name: &str| dir.path().join(name).symlink_metadata().is_ok();
+        assert!(!there("r-00000001.log") && !there("r-0123abcd.log"));
+        assert!(there("r-00000002.log") && there("r-00000003.log"));
+        delete_old(dir.path(), &needed, later).unwrap();
+        assert!(!there("r-00000002.log") && there("r-00000003.log"));
+        assert!(there("r-00000004.log") && there("r-00000005.log"));
+        assert!(foreign.into_iter().all(there));
+        // A clock that was wrong.
+        file("r-00000006.log", Duration::ZERO);
+        delete_old(dir.path(), &needed, now - 400 * day).unwrap();
+        assert!(there("r-00000006.log"));
     }
 
     #[test]

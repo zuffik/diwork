@@ -440,6 +440,24 @@ fn missing_output_never_looks_like_success() {
     }
 }
 
+#[test]
+fn a_full_log_is_said_and_never_looks_like_success() {
+    let place = Place::new();
+    let config = "name = \"box\"\nslots = 8\nmax_log = \"1MB\"\n";
+    std::fs::write(place.path("config/runner.toml"), config).unwrap();
+    place.start("coordinator");
+    place.start("runner");
+    for (code, expected) in [(0, 125), (3, 3)] {
+        let command = format!("head -c 5000000 /dev/zero; echo x >after; exit {code}");
+        let ended = place.run(&command).end();
+        assert_eq!(ended.code, Some(expected), "{}", ended.err());
+        let message = "it has reached the limit of 1MB, which is `max_log` in runner.toml";
+        assert!(ended.err().contains(message), "{}", ended.err());
+        assert!((600_000..1_000_000).contains(&ended.out.len()));
+        std::fs::remove_file(place.work("after")).unwrap();
+    }
+}
+
 // --- services that end ---------------------------------------------------
 
 #[test]

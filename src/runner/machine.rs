@@ -177,6 +177,7 @@ impl Machine {
         })?;
         let (grew, len) = watch::channel(0);
         let cfg = &self.cfg;
+        let log = log.with_max(cfg.max_log);
         let tracked = Arc::new(OnceLock::new());
         let owned = self.owned(run.clone(), tracked.clone());
         let mut env = cfg.env.clone();

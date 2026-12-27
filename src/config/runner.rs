@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use anyhow::{Context, ensure};
+use anyhow::{Context, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -26,6 +26,8 @@ pub struct RunnerConfig {
     /// Executable file names of programs that never belong to a run, even if one
     /// started them. Compared exactly.
     pub shared: Vec<String>,
+    /// The most bytes that the log of one run may have.
+    pub max_log: u64,
     /// Where a client on another machine copies files to.
     pub ssh: Option<String>,
 }
@@ -46,6 +48,7 @@ impl std::fmt::Debug for RunnerConfig {
             .field("max_load_per_core", &self.max_load_per_core)
             .field("external", &self.external)
             .field("shared", &self.shared)
+            .field("max_log", &self.max_log)
             .field("ssh", &self.ssh)
             .finish()
     }
@@ -99,6 +102,8 @@ struct RunnerFile {
     external: Vec<ExternalFile>,
     #[serde(default)]
     shared: Vec<String>,
+    #[serde(default = "default_max_log")]
+    max_log: String,
     ssh: Option<String>,
 }
 
@@ -120,6 +125,10 @@ fn unix() -> String {
     "unix".to_string()
 }
 
+fn default_max_log() -> String {
+    "1GB".to_string()
+}
+
 fn default_max_load() -> f64 {
     1.5
 }
@@ -131,6 +140,37 @@ fn platform_capabilities() -> [String; 2] {
         other => other,
     };
     [std::env::consts::OS.to_string(), arch.to_string()]
+}
+
+/// The number of bytes as one would write it in a file.
+pub fn show_size(size: u64) -> String {
+    let units = SIZE_UNITS.iter().rev();
+    let mut fitting = units.filter(|(_, bytes)| size > 0 && size.is_multiple_of(*bytes));
+    match fitting.next() {
+        Some((unit, bytes)) => format!("{}{unit}", size / bytes),
+        None => format!("{size} bytes"),
+    }
+}
+
+const SIZE_UNITS: [(&str, u64); 4] = [
+    ("KB", 1_000),
+    ("MB", 1_000_000),
+    ("GB", 1_000_000_000),
+    ("TB", 1_000_000_000_000),
+];
+/// Every record has to fit into a log.
+const SMALLEST_LOG: u64 = 1_000_000;
+
+fn parse_size(text: &str) -> anyhow::Result<u64> {
+    let parsed = || {
+        let mut units = SIZE_UNITS.iter();
+        let (number, bytes) = units.find_map(|(u, b)| Some((text.strip_suffix(u)?, b)))?;
+        if !number.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        number.parse::<u64>().ok()?.checked_mul(*bytes)
+    };
+    parsed().with_context(|| format!("`{text}` is not a size like 500MB or 2GB"))
 }
 
 /// Reads and validates a `runner.toml`.
@@ -158,6 +198,9 @@ fn validate(file: RunnerFile) -> anyhow::Result<RunnerConfig> {
             "`shared` must not contain `bash`, which runs every command: no run could be ended"
         );
     }
+    // In one message with the size, as only that says what is wrong.
+    let max_log = parse_size(&file.max_log).map_err(|e| anyhow!("`max_log`: {e}"))?;
+    ensure!(max_log >= SMALLEST_LOG, "`max_log` must be at least 1MB");
     let external = file
         .external
         .into_iter()
@@ -181,6 +224,7 @@ fn validate(file: RunnerFile) -> anyhow::Result<RunnerConfig> {
         max_load_per_core: file.max_load_per_core,
         external,
         shared: file.shared,
+        max_log,
         ssh: file.ssh,
     })
 }
@@ -228,6 +272,7 @@ mod tests {
         assert_eq!(c.max_load_per_core, 1.5);
         assert_eq!((c.setup, c.ssh), (None, None));
         assert!(c.env.is_empty() && c.shared.is_empty());
+        assert_eq!(c.max_log, 1_000_000_000);
         assert_eq!(c.external[0].when, When::Running);
         assert!(!c.external[0].per_instance);
         assert_eq!(c.external[0].block_from, None);
@@ -259,6 +304,7 @@ mod tests {
             max_load_per_core = 2.0
             ssh = "user@host.example"
             shared = ["cache-server"]
+            max_log = "250MB"
 
             [env]
             A = "1"
@@ -283,6 +329,7 @@ mod tests {
         assert_eq!(c.ssh.as_deref(), Some("user@host.example"));
         assert_eq!(c.env["A"], "1");
         assert_eq!(c.shared, ["cache-server"]);
+        assert_eq!(c.max_log, 250_000_000);
         assert_eq!(
             c.external,
             vec![ExternalRule {
@@ -318,6 +365,52 @@ mod tests {
     fn a_rule_without_processes_is_rejected() {
         let toml = format!("{MINIMAL}[[external]]\nname = \"e\"\nprocess = []\nslots = 1\n");
         assert!(load(&toml).is_err());
+    }
+
+    #[test]
+    fn a_size_that_cannot_be_read_is_an_error_that_shows_how() {
+        let with = |size: &str| load(&format!("{MINIMAL}max_log = {size}\n"));
+        assert_eq!(with("\"2TB\"").unwrap().max_log, 2_000_000_000_000);
+        assert_eq!(with("\"1000KB\"").unwrap().max_log, 1_000_000);
+        let malformed = [
+            "",
+            "1",
+            "GB",
+            "1 GB",
+            "1.5GB",
+            "-1GB",
+            "+1GB",
+            "1gb",
+            "1GiB",
+            "1é",
+            "99999999999TB",
+        ];
+        for size in malformed {
+            let message = format!("{:#}", with(&format!("\"{size}\"")).unwrap_err());
+            let expected = format!("`max_log`: `{size}` is not a size like 500MB or 2GB");
+            assert!(message.contains(&expected), "{message}");
+            assert!(message.contains("runner.toml"), "{message}");
+        }
+        for small in ["0GB", "999KB"] {
+            let message = format!("{:#}", with(&format!("\"{small}\"")).unwrap_err());
+            assert!(
+                message.contains("`max_log` must be at least 1MB"),
+                "{message}"
+            );
+        }
+        assert!(with("5").is_err());
+    }
+
+    #[test]
+    fn a_size_is_shown_as_one_would_write_it() {
+        for (size, shown) in [
+            (1_000_000_000, "1GB"),
+            (250_000_000, "250MB"),
+            (1_500_000, "1500KB"),
+            (1_000_001, "1000001 bytes"),
+        ] {
+            assert_eq!(show_size(size), shown);
+        }
     }
 
     #[test]

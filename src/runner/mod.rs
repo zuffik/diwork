@@ -20,13 +20,13 @@ mod trouble;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, bail, ensure};
 use tokio::signal::unix::{SignalKind, signal};
@@ -48,7 +48,7 @@ use lifecycle::{Event, Settled, Start, follow, not_run, settle};
 use link::{Limits, Link, stopped};
 use machine::Machine;
 use procs::{FakeProcs, ProcSource, SystemProcs};
-use runlog::read_from;
+use runlog::{delete_old, read_from};
 use trouble::Trouble;
 
 /// Tells a command which run it belongs to, and so diwork when the command calls it.
@@ -61,6 +61,11 @@ const STOP_WITHIN: Duration = Duration::from_secs(14);
 const STATE_EVERY: Duration = Duration::from_secs(10);
 /// The end of a run is not acknowledged, so it is repeated for this long.
 const REPEAT_FINISHED: Duration = Duration::from_secs(10 * 60);
+/// Old logs are deleted when the runner starts and then once in this time.
+const CLEAN_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+/// How often to look whether that time is over. The day has to include sleep, which a
+/// timer does not count.
+const CLEAN_CHECK: Duration = Duration::from_secs(10 * 60);
 /// The most of a log in one message, except for a single longer record.
 const MAX_LOG_READ: u32 = 1024 * 1024;
 
@@ -184,6 +189,10 @@ struct Service {
     /// The last report that was sent on this connection, and when.
     last_state: Option<(RunnerReport, Instant)>,
     link_trouble: Trouble,
+    /// When old logs were last deleted.
+    cleaned: Option<SystemTime>,
+    /// When to look at that again.
+    clean_check: Instant,
     limits: Limits,
 }
 
@@ -231,6 +240,8 @@ impl Service {
             retry_at: Instant::now(),
             last_state: None,
             link_trouble: Trouble::default(),
+            cleaned: None,
+            clean_check: Instant::now(),
             limits: Limits {
                 stopped,
                 deadline: None,
@@ -273,6 +284,7 @@ impl Service {
                 _ = sleep_until(state_due.unwrap_or(now)), if state_due.is_some() => {
                     self.send_state().await;
                 }
+                _ = sleep_until(self.clean_check) => self.clean_logs(),
                 // A run that is neither active nor finished would count as lost.
                 _ = sleep_until(self.retry_at), if self.link.is_none() && settled => {
                     self.connect().await;
@@ -383,7 +395,8 @@ impl Service {
                 let (records, next, eof, error) = match read.unwrap_or_else(|e| Err(e.into())) {
                     Ok((records, next, eof)) => (records, next, eof, None),
                     Err(e) if e.kind() == ErrorKind::NotFound => {
-                        let error = format!("there is no output of {run}");
+                        let error =
+                            format!("there is no output of {run}, it is deleted after 30 days");
                         (Vec::new(), offset, true, Some(error))
                     }
                     Err(e) => (Vec::new(), offset, true, Some(e.to_string())),
@@ -408,6 +421,27 @@ impl Service {
             return Err(io::Error::other("this is not the name of a run"));
         }
         Ok(self.logs.join(format!("{run}.log")))
+    }
+
+    /// Deletes old logs in the background, if it is time to.
+    fn clean_logs(&mut self) {
+        self.clean_check = Instant::now() + CLEAN_CHECK;
+        let now = SystemTime::now();
+        if !cleaning_due(self.cleaned, now) {
+            return;
+        }
+        self.cleaned = Some(now);
+        let starting = self.starting.iter().map(|s| &s.run);
+        let pending = self.pending.iter().map(|s| &s.run);
+        let finished = self.finished.iter().map(|f| &f.run.run);
+        let needed = self.active.keys().chain(starting).chain(pending);
+        let needed: BTreeSet<RunId> = needed.chain(finished).cloned().collect();
+        let logs = self.logs.clone();
+        self.tasks.spawn_blocking(move || {
+            if let Err(e) = delete_old(&logs, &needed, now) {
+                eprintln!("diwork: cannot delete old logs in {}: {e}", logs.display());
+            }
+        });
     }
 
     // --- runs ---
@@ -576,6 +610,12 @@ impl Service {
             self.refuse(start.run, report.clone()).await;
         }
     }
+}
+
+/// Also when the clock was set back.
+fn cleaning_due(last: Option<SystemTime>, now: SystemTime) -> bool {
+    let ago = last.and_then(|last| now.duration_since(last).ok());
+    ago.is_none_or(|ago| ago >= CLEAN_EVERY)
 }
 
 /// The next message, or never without a connection.

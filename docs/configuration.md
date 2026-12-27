@@ -35,6 +35,7 @@ nice = 5
 start_on_memory_warning = false
 max_load_per_core = 1.5
 setup = 'export PATH="/opt/example/bin:$PATH"'
+max_log = "1GB"
 coordinator = "unix"
 priority = 0
 ssh = "user@mac.example"
@@ -61,6 +62,7 @@ block_from = 4
 | `env` | table of strings | empty | Variables for every command. They win over those of whoever starts it |
 | `external` | list of tables | empty | [Programs outside of diwork](#programs-outside-of-diwork) |
 | `shared` | list of strings | `[]` | Programs that never belong to a run, see [below](#programs-that-others-use-too) |
+| `max_log` | string: a number and `KB`, `MB`, `GB` or `TB`, at least `1MB` | `"1GB"` | The most that the log of one run may have, see [Logs](#logs) |
 | `coordinator` | string | `"unix"` | Where the coordinator is. Nothing but `"unix"`, this machine, works yet |
 | `priority` | whole number | `0` | Planned for several machines: the highest is chosen first. No effect with one machine |
 | `ssh` | string | none | Planned for several machines: where files are copied to. No effect yet |
@@ -428,4 +430,13 @@ under Privacy & Security, or keep the project in another folder.
 
 The services write to `coordinator.log` and `runner.log` in the state directory. A log
 that is over 10 MB when its service starts is renamed to end with `.1`, in place of the
-one before. The output of runs is in `logs` there, and is not deleted yet.
+one before. 
+The output of each run is in a file of its own in `logs` there.
+
+- A file grows up to `max_log` of `runner.toml`. In the file, output takes about a third
+  more than by itself. When the limit is reached, the command goes on, but the rest of its
+  output is thrown away, and `diwork` says so at the end. A command that would have ended
+  with 0 then ends with 125, any other code stays.
+- Files that nobody has written to for 30 days are deleted, when the runner starts and once
+  a day. After that, `diwork logs` says that there is no output any more. The files of
+  runs that are still active are kept, and also files with other names.

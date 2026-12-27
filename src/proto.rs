@@ -564,6 +564,7 @@ mod tests {
             max_load_per_core: 1.5,
             external: Vec::new(),
             shared: Vec::new(),
+            max_log: 1_000_000_000,
             ssh: None,
         }
     }

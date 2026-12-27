@@ -558,6 +558,26 @@ async fn submit_env_is_used_and_runner_env_overrides_it() {
     assert_eq!(given, ["BOTH=runner", "RUNNER=2", "SUBMIT=1"]);
 }
 
+#[tokio::test]
+async fn a_full_log_does_not_stop_the_command() {
+    for code in [0, 7] {
+        let mut run = Run::new(&format!(
+            "echo first; head -c 20000000 /dev/zero; echo x > after; exit {code}"
+        ));
+        let log = LogWriter::create(&run.log()).unwrap().with_max(1_000_000);
+        let running = run.start_with(log).await.unwrap();
+        let exit = end(running).await;
+        assert_eq!((exit.code, exit.incomplete), (Some(code), true));
+        let reason = "its log is not complete: it has reached the limit of 1MB, \
+                      which is `max_log` in runner.toml";
+        assert_eq!(exit.reason.as_deref(), Some(reason));
+        assert!(run.dir.path().join("after").exists());
+        let len = std::fs::metadata(run.log()).unwrap().len();
+        assert!((800_000..=1_000_000).contains(&len), "{len}");
+        assert!(run.stdout().starts_with("first\n"));
+    }
+}
+
 // --- programs that others use too ----------------------------------------
 
 /// A shell script that starts `server` in the background, which starts a `sleep`.

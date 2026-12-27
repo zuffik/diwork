@@ -161,8 +161,8 @@ small client.
 - macOS may ask for permission, or deny it, when a command uses Desktop, Documents,
   Downloads or an external disk, because a service starts it and not your terminal. See
   [docs/configuration.md](docs/configuration.md#folders-that-macos-protects).
-- The output and history of old runs are not deleted yet. They are in
-  `~/.local/state/diwork`.
+- The output of a run is deleted after 30 days. The history of old runs is not deleted yet.
+  Both are in `~/.local/state/diwork`.
 
 ## Similar tools
 

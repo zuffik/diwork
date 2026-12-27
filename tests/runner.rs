@@ -453,6 +453,7 @@ fn config() -> RunnerConfig {
         max_load_per_core: 1.5,
         external: vec![rule("editor", "Editor", Some(4))],
         shared: Vec::new(),
+        max_log: 1_000_000_000,
         ssh: None,
     }
 }
@@ -772,6 +773,46 @@ async fn what_a_run_started_after_the_crash_is_ended_too() {
     assert!(!late_is_left);
     gone(main).await;
     assert_eq!(state.unwrap(), None);
+}
+
+#[tokio::test]
+async fn old_output_is_deleted_and_asking_for_it_says_so() {
+    let place = Place::new().await;
+    let _coordinator = place.coordinator().await;
+    let runner = place.runner(config(), system());
+    let run = place.submitted(place.submit("app", "echo x")).await;
+    place.until_state(&run, RunState::Finished).await;
+    let going = place.submitted(place.submit("going", WAIT_FOR_GO)).await;
+    place.until_state(&going, RunState::Running).await;
+    let log = |run: &str| place.state().join("logs").join(format!("{run}.log"));
+    let age = |file: &std::path::Path| {
+        let long_ago = std::time::SystemTime::now() - Duration::from_secs(31 * 24 * 60 * 60);
+        let file = std::fs::File::options().write(true).open(file).unwrap();
+        file.set_modified(long_ago).unwrap();
+    };
+    std::fs::write(log("mine"), "").unwrap();
+    age(&log("mine"));
+    age(&log(&run));
+    place.touch("go");
+    place.until_state(&going, RunState::Finished).await;
+    assert!(log(&run).exists());
+    runner.stop().await;
+    let _runner = place.again(|| place.runner(config(), system())).await;
+    eventually(|| (!log(&run).exists()).then_some(())).await;
+    assert!(log("mine").exists() && log(&going).exists());
+    place.until(|now| now.runners[0].online).await;
+    let ask = Request::Logs {
+        run: run.clone(),
+        offset: 0,
+        follow: false,
+    };
+    match place.ask(ask).await {
+        Response::Error { message, .. } => {
+            let expected = format!("there is no output of {run}, it is deleted after 30 days");
+            assert!(message.contains(&expected), "{message}");
+        }
+        other => panic!("not an error: {other:?}"),
+    }
 }
 
 #[tokio::test]

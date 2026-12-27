@@ -377,7 +377,9 @@ not complete, and come back with `since`.
 
 `offset`, `follow` and `run` are all required. The answer is the output there is, in
 pieces, and then `log_end`. With `"follow":true` it goes on to the end of the run. This
-works for any run whose runner still has its log, also long after it has ended.
+works for any run whose runner still has its log. A runner deletes logs that nobody has
+written to for 30 days, and stops writing to one that reaches `max_log` of its
+`runner.toml`: the run then has a `reason`, and some of its output is missing.
 
 ```json response
 {"type":"log","offset":0,"next":39,"stream":"out","data_b64":"aGVsbG8K"}

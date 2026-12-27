@@ -49,6 +49,20 @@ async fn sleeping(dir: &Path, machine: &Arc<Machine>) -> (Running, watch::Receiv
     started.await.unwrap().unwrap()
 }
 
+#[test]
+fn old_logs_are_deleted_at_the_start_and_then_once_a_day() {
+    let day = Duration::from_secs(24 * 60 * 60);
+    let last = SystemTime::now();
+    assert!(cleaning_due(None, last));
+    assert!(!cleaning_due(Some(last), last));
+    assert!(!cleaning_due(
+        Some(last),
+        last + day - Duration::from_secs(1)
+    ));
+    assert!(cleaning_due(Some(last), last + day));
+    assert!(cleaning_due(Some(last), last - day));
+}
+
 // The runtime of these tests has one thread, which must never be blocked.
 
 #[tokio::test]
