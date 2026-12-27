@@ -1,6 +1,8 @@
 //! diwork called by a command that diwork runs. Each of these would wait for its own
 //! outer run if it were queued: they share a directory.
 
+use std::path::PathBuf;
+
 use super::*;
 
 /// Runs `script` as the outer command. In it, `$diwork` is the program.
@@ -250,4 +252,121 @@ fn a_shared_program_survives_the_nested_command_that_started_it() {
         unsafe { libc::kill(pid, SIGKILL) };
     }
     assert_eq!(left, [true; 2]);
+}
+
+const UNTIL_GO: &str = "until [ -e ../work/go ]; do sleep 0.05; done";
+
+/// Runs `script` as in `outer`, with a directory `other` beside its own.
+fn with_other(place: &Place, script: &str) -> Client {
+    let _ = std::fs::create_dir(place.path("other"));
+    outer(place, &[], script)
+}
+
+fn run_in(place: &Place, dir: &str) -> Value {
+    let dir = canonical(&place.path(dir));
+    eventually(&dir, || place.runs().into_iter().find(|r| r["dir"] == *dir))
+}
+
+/// A run in `other` that waits, with the reason.
+fn waits_for_other(place: &Place, reason: &str) {
+    eventually(reason, || {
+        let run = run_in(place, "other");
+        assert_eq!(run["state"], "queued", "{run}");
+        (run["waiting_for"] == *reason).then_some(())
+    });
+}
+
+fn appears(path: PathBuf) {
+    eventually(&path.display().to_string(), || path.exists().then_some(()));
+}
+
+#[test]
+fn a_nested_call_does_not_enter_the_directory_of_another_run() {
+    let place = Place::running();
+    std::fs::create_dir(place.path("other")).unwrap();
+    let there = place.client(["other", &format!("touch started; {UNTIL_GO}")]);
+    appears(place.path("other/started"));
+    let script = "\"$diwork\" ../other 'touch ran'; echo $?; \
+                  \"$diwork\" --why ../other 'touch ran'; echo $?; echo $DIWORK_RUN";
+    let ended = with_other(&place, script).end();
+    let run = run_in(&place, "other")["run"].as_str().unwrap().to_string();
+    let inside = ended.out().lines().last().unwrap();
+    let refusal = format!("this runs inside {inside}: directory in use by {run} on box");
+    let out = format!("125\nwould be refused\n{refusal}\n0\n{inside}\n");
+    assert_eq!(ended.out(), out, "{ended:?}");
+    assert_eq!(ended.err(), format!("diwork: {refusal}\n"));
+    assert!(!place.path("other/ran").exists());
+    place.go();
+    assert_eq!(there.end().code, Some(0));
+}
+
+#[test]
+fn a_run_waits_for_the_nested_calls_in_its_directory() {
+    let place = Place::running();
+    // Both at once, and a second level that uses it as well.
+    let script = "\"$diwork\" ../other 'touch one; until [ -e go1 ]; do sleep 0.05; done' & \
+                  \"$diwork\" ../other '\"$diwork\" . \"touch two; \
+                  until [ -e go2 ]; do sleep 0.05; done\"' & \
+                  wait; touch after; until [ -e go ]; do sleep 0.05; done";
+    let client = with_other(&place, script);
+    for started in ["other/one", "other/two"] {
+        appears(place.path(started));
+    }
+    let inside = run_in(&place, "work")["run"].as_str().unwrap().to_string();
+    let next = place.client(["other", "touch ran"]);
+    let reason = format!("directory in use by {inside} on box");
+    waits_for_other(&place, &reason);
+    std::fs::write(place.path("other/go1"), "").unwrap();
+    std::thread::sleep(MOMENT);
+    waits_for_other(&place, &reason);
+    std::fs::write(place.path("other/go2"), "").unwrap();
+    // While the outer run goes on.
+    assert_eq!(next.end().code, Some(0));
+    assert!(place.path("other/ran").exists());
+    appears(place.work("after"));
+    place.go();
+    let ended = client.end();
+    assert_eq!(ended.code, Some(0), "{ended:?}");
+}
+
+#[test]
+fn a_killed_nested_client_frees_the_directory() {
+    let place = Place::running();
+    let script = format!(
+        "\"$diwork\" ../other 'echo $$ >../work/pid; {UNTIL_GO}' & echo $! >client; \
+         wait $!; {WAIT_FOR_GO}"
+    );
+    let client = with_other(&place, &script);
+    let (command, nested) = (place.process("pid"), place.process("client"));
+    let next = place.client(["other", "true"]);
+    let inside = run_in(&place, "work")["run"].as_str().unwrap().to_string();
+    waits_for_other(&place, &format!("directory in use by {inside} on box"));
+    unsafe { libc::kill(nested.0, SIGKILL) };
+    assert_eq!(next.end().code, Some(0));
+    place.go();
+    assert_eq!(client.end().code, Some(0));
+    ends(command);
+}
+
+#[test]
+fn a_nested_call_keeps_its_directory_over_a_restart_of_the_coordinator() {
+    let place = Place::running();
+    let script = "\"$diwork\" ../other 'touch started; until [ -e go ]; do sleep 0.05; done; \
+                  touch done'; echo $?";
+    let client = with_other(&place, script);
+    appears(place.path("other/started"));
+    let inside = run_in(&place, "work")["run"].as_str().unwrap().to_string();
+    place.end("coordinator", SIGKILL);
+    place.start_with("coordinator", &[("DIWORK_TEST_GRACE_S", "2")]);
+    let next = place.client(["other", "ls done"]);
+    let reason = format!("directory in use by {inside} on box");
+    waits_for_other(&place, &reason);
+    // Longer than it would be held for a client that does not come back.
+    std::thread::sleep(Duration::from_secs(3));
+    waits_for_other(&place, &reason);
+    std::fs::write(place.path("other/go"), "").unwrap();
+    let next = next.end();
+    assert_eq!((next.code, next.out()), (Some(0), "done\n"), "{next:?}");
+    let ended = client.end();
+    assert_eq!((ended.code, ended.out()), (Some(0), "0\n"), "{ended:?}");
 }

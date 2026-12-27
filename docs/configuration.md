@@ -345,6 +345,8 @@ diwork: running inside r-91bc02aa, no slots of its own
 - The outer run must hold every lock that the inner command needs. If one is missing,
   `diwork` ends with 125 and names it: waiting for it could take forever. The same holds for
   `needs` that this machine does not have. Give the outer command these locks.
+- In another directory, the inner command keeps other runs out as long as it runs. If
+  another run is active there, `diwork` ends with 125 and names it instead of waiting.
 - The processes of the inner command belong to the outer run, and end with it at the
   latest, also with `keep_children = true`. What the inner command leaves behind ends with
   it, but diwork looks only every 2 seconds: something that a very short command left may

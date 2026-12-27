@@ -59,7 +59,7 @@ last one is complete:
 
 | Request | Its answer is complete after |
 |---|---|
-| `status`, `why`, `cancel`, `drain` | one message |
+| `status`, `why`, `cancel`, `drain`, `nest` | one message |
 | `submit` with `detach` | one message |
 | `submit` without `detach`, `attach` | the last `run`, or an `error` instead of the first message |
 | `logs` | `log_end` or `error` |
@@ -452,7 +452,7 @@ The task:
 it is.
 
 `submit` always queues. It is the program `diwork` that runs a command directly when it is
-called inside of a run, and the socket does not hear of that command.
+called inside of a run. The socket hears of that command only with [`nest`](#nest).
 
 The variables in `env` never appear in a snapshot, an event or an answer. The
 coordinator keeps them on its disk until the command starts.
@@ -550,6 +550,33 @@ It would not:
 {"type":"why","reason":"mac: 1 of 4 slots free"}
 ```
 
+### `nest`
+
+For a program that starts a command as a part of the active run it belongs to itself, as
+`diwork` does inside of a run. It asks before it uses a directory that is not the one of
+that run:
+
+```json request
+{"api":1,"type":"nest","run":"r-91bc04d2","origin":"mac","dir":"/work/engine"}
+```
+
+`origin` is the machine that `dir` is on. The answer never waits:
+
+- `ok`: the directory counts as used by that run, and no other run starts there, **until
+  this connection closes**. Keep it open as long as the command runs. Several connections
+  may do this for the same run and directory; it is free when the last of them closes. The
+  end of the run frees it as well.
+- The error `directory_in_use`: another run uses it, so do not start the command. Do not
+  wait for it inside of the run either: two runs that wait for the directories of each
+  other would never end.
+
+For the directory of the run itself the answer is `ok` and nothing changes. The command
+does not appear in `status`, only as the reason why another run waits.
+
+The coordinator does not end the command when the connection closes. After a restart of
+the coordinator, the directory stays in use for 60 seconds. Connect again and send the same
+request with `"again":true`, and it stays in use for as long as that connection is open.
+
 ## Runners: `drain`
 
 Nothing new starts on a runner that drains; what runs there goes on. This is remembered
@@ -578,6 +605,8 @@ Decide by `code`. The `message` is for people and may change.
 | `damaged_run` | the run has ended, but what was stored about it cannot be read | stays |
 | `run_ended` | `cancel` for a run that has already ended | stays |
 | `unknown_runner` | `drain` for a runner that has never connected | stays |
+| `not_running` | `nest`: the run waits or has already ended | stays |
+| `directory_in_use` | `nest`: another run uses the directory | stays |
 | `runner_offline` | `logs`: the runner that has the output is not connected | stays |
 | `log` | some of the output cannot be read, was not stored, or did not come within 60 seconds. For `logs` this is the end of the answer, after `submit` and `attach` the result follows | stays |
 | `runner_protocol` | only for runners: its version does not fit | is closed |

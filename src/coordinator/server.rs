@@ -16,8 +16,9 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
 
-use super::core::{Conn, Core, Filter, First, Missing};
+use super::core::{Conn, Core, Filter, First, Missing, NotNested};
 use super::logs::{Mode, closed, follow};
+use super::model::UsedDir;
 use super::state::Timing;
 use super::store::Store;
 use crate::config::Kind;
@@ -195,6 +196,27 @@ async fn converse(conn: &Conn, lines: &mut Reader, w: &mut OwnedWriteHalf) -> io
                     false => error("unknown_runner", message),
                 }
             }
+            Request::Nest { dir, .. } if !dir.is_absolute() => error("invalid_submit", RELATIVE),
+            Request::Nest {
+                run,
+                origin,
+                dir,
+                again,
+            } => {
+                let nested = conn.nest(&run, UsedDir { origin, dir }, again);
+                match nested.map_err(closed)? {
+                    Ok(()) => Response::Ok,
+                    Err(NotNested::Missing(why)) => missing(&run, why),
+                    Err(NotNested::NotRunning) => {
+                        error("not_running", format!("{run} is not running"))
+                    }
+                    Err(NotNested::InUse { run, runner }) => {
+                        // As the scheduler says it.
+                        let message = format!("directory in use by {run} on {runner}");
+                        error("directory_in_use", message)
+                    }
+                }
+            }
             Request::Submit(submit) => match invalid(&submit) {
                 Some(why) => error("invalid_submit", why),
                 None => {
@@ -299,13 +321,15 @@ fn parse(message: Value) -> Result<Request, Box<Refusal>> {
     }
 }
 
+const RELATIVE: &str = "the directory must be an absolute path";
+
 fn invalid(submit: &Submit) -> Option<&'static str> {
     let task = &submit.task;
     if task.weight == 0 || task.weight_on.values().any(|w| *w == 0) {
         return Some("the weight must be at least 1");
     }
     if !submit.dir.is_absolute() {
-        return Some("the directory must be an absolute path");
+        return Some(RELATIVE);
     }
     None
 }

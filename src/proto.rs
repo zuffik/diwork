@@ -90,6 +90,18 @@ pub enum Request {
         runner: String,
         on: bool,
     },
+    /// The command of `run` is about to run another one in `dir`, without a run of
+    /// its own. After `Ok`, the directory is in use by `run` until this connection
+    /// closes. Never waits: it is refused while another run uses the directory.
+    Nest {
+        run: RunId,
+        /// Name of the machine `dir` is on.
+        origin: String,
+        dir: PathBuf,
+        /// The coordinator had agreed before it was restarted.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        again: bool,
+    },
     /// The first message of a runner.
     RunnerHello(RunnerHello),
 }

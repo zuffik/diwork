@@ -45,11 +45,9 @@ pub async fn run(prepared: Prepared) -> anyhow::Result<i32> {
     if let Request::Submit(submit) | Request::Why(submit) = &request
         && let Some(outer) = nested::outer(&mut conn, submit, &machine).await?
     {
-        // Nothing of the coordinator is needed any more, and it may restart.
-        drop(conn);
         return match request {
-            Request::Submit(submit) => nested::run(*submit, &outer, &machine).await,
-            Request::Why(submit) => nested::why(&submit, &outer, &machine),
+            Request::Submit(submit) => nested::run(*submit, &outer, &machine, conn, &socket).await,
+            Request::Why(submit) => nested::why(&submit, &outer, &machine, conn).await,
             _ => unreachable!("checked above"),
         };
     }

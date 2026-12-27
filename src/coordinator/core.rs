@@ -10,7 +10,7 @@ use std::time::Duration;
 use anyhow::bail;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use super::model::{Effect, Input, Now, Timing};
+use super::model::{Effect, Input, Now, Timing, UsedDir};
 use super::state::State;
 use super::store::{Damaged, Store};
 use crate::proto::{
@@ -88,6 +88,17 @@ pub enum Missing {
     Unknown,
     /// It has ended, and what is stored about it cannot be read.
     Damaged,
+}
+
+/// Why a command must not run inside of a run.
+pub enum NotNested {
+    Missing(Missing),
+    NotRunning,
+    /// Another run uses the directory.
+    InUse {
+        run: RunId,
+        runner: String,
+    },
 }
 
 /// How far a run is, for those who follow it.
@@ -561,7 +572,8 @@ impl Inner {
 }
 
 /// A connection. When it is dropped, for whatever reason, the runs it owns are
-/// cancelled and the runner it belongs to is offline.
+/// cancelled, the directories of its nested commands are free and the runner it
+/// belongs to is offline.
 pub struct Conn {
     pub core: Arc<Core>,
     id: ConnId,
@@ -593,6 +605,35 @@ impl Conn {
             inner.apply(Input::OwnerBack(run.into()))?;
         }
         Ok(())
+    }
+
+    /// Counts a directory as used by a command inside of `run` for as long as this
+    /// connection is open. Checked and done in one step, as the lock is held.
+    pub fn nest(
+        &self,
+        run: &str,
+        used: UsedDir,
+        again: bool,
+    ) -> Result<Result<(), NotNested>, Stopped> {
+        let mut inner = self.core.lock()?;
+        match inner.info(run)? {
+            Ok((info, _)) if info.state.is_active() => {}
+            Ok(_) => return Ok(Err(NotNested::NotRunning)),
+            Err(missing) => return Ok(Err(NotNested::Missing(missing))),
+        }
+        if let Some((run, runner)) = inner.state.other_in(run, &used) {
+            return Ok(Err(NotNested::InUse { run, runner }));
+        }
+        // Its own directory is its own for longer than this connection lasts.
+        if !inner.state.is_in(run, &used) {
+            inner.apply(Input::Nested {
+                run: run.into(),
+                by: self.id,
+                used,
+                again,
+            })?;
+        }
+        Ok(Ok(()))
     }
 
     /// Messages for the runner, or `None` if one with this name is connected.
@@ -641,6 +682,9 @@ impl Drop for Conn {
             if inner.apply(Input::OwnerGone(run)).is_err() {
                 return;
             }
+        }
+        if inner.state.is_nested_by(self.id) && inner.apply(Input::NestedGone(self.id)).is_err() {
+            return;
         }
         let runner = inner.runners.iter().find(|(_, l)| l.conn == self.id);
         if let Some(name) = runner.map(|(name, _)| name.clone()) {

@@ -4,17 +4,19 @@
 //! part of the outer run.
 
 use std::io::{self, Write};
+use std::path::Path;
+use std::pin::pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use tokio::time::{MissedTickBehavior, interval};
+use tokio::time::{MissedTickBehavior, interval, sleep};
 
 use super::run::Signals;
-use super::{Conn, say};
+use super::{Conn, RETRY, say};
 use crate::cli::FAILED;
 use crate::config::RunnerConfig;
-use crate::proto::{RunInfo, Submit};
+use crate::proto::{Request, Response, RunInfo, Submit};
 use crate::runner::exec::{Exit, Known, Output, Owned, Settings, spawn};
 use crate::runner::external::Tracker;
 use crate::runner::{GRACE, RUN_VARIABLE, procs};
@@ -40,8 +42,19 @@ pub async fn outer(
 }
 
 /// Prints what `run` would do.
-pub fn why(submit: &Submit, outer: &RunInfo, machine: &RunnerConfig) -> anyhow::Result<i32> {
-    let (decision, reason) = match refusal(submit, outer, machine) {
+pub async fn why(
+    submit: &Submit,
+    outer: &RunInfo,
+    machine: &RunnerConfig,
+    mut conn: Conn,
+) -> anyhow::Result<i32> {
+    // The coordinator is really asked for the directory, and gets it back at once.
+    let refusal = match refusal(submit, outer, machine) {
+        None => enter(submit, outer, &mut conn, false).await?,
+        refusal => refusal,
+    };
+    drop(conn);
+    let (decision, reason) = match refusal {
         Some(why) => ("would be refused", why),
         None => ("would start now", note(submit, outer)),
     };
@@ -51,8 +64,17 @@ pub fn why(submit: &Submit, outer: &RunInfo, machine: &RunnerConfig) -> anyhow::
 
 /// Runs the command and returns the exit code of the client. Its processes are
 /// descendants of this one, so they belong to the outer run as well.
-pub async fn run(submit: Submit, outer: &RunInfo, machine: &RunnerConfig) -> anyhow::Result<i32> {
+pub async fn run(
+    submit: Submit,
+    outer: &RunInfo,
+    machine: &RunnerConfig,
+    mut conn: Conn,
+    socket: &Path,
+) -> anyhow::Result<i32> {
     if let Some(why) = refusal(&submit, outer, machine) {
+        bail!(why);
+    }
+    if let Some(why) = enter(&submit, outer, &mut conn, false).await? {
         bail!(why);
     }
     // From here on a signal must not leave the command alone.
@@ -84,6 +106,8 @@ pub async fn run(submit: Submit, outer: &RunInfo, machine: &RunnerConfig) -> any
     let mut look = interval(LOOK_EVERY);
     look.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut told = None;
+    let mut staying = true;
+    let mut stay = pin!(stay(&submit, outer, conn, socket));
     let exit = loop {
         tokio::select! {
             exit = &mut running.done => break exit.context("internal error: the command was lost")?,
@@ -92,6 +116,7 @@ pub async fn run(submit: Submit, outer: &RunInfo, machine: &RunnerConfig) -> any
                 // Fails when it is already being ended.
                 let _ = running.kill.try_send(CANCELLED.into());
             },
+            _ = &mut stay, if staying => staying = false,
             _ = look.tick() => {
                 let owned = owned.clone();
                 tokio::task::spawn_blocking(move || owned());
@@ -103,6 +128,58 @@ pub async fn run(submit: Submit, outer: &RunInfo, machine: &RunnerConfig) -> any
         say(&message);
     }
     Ok(told.map_or(code, |signal| 128 + signal))
+}
+
+/// Asks the coordinator to count the directory as used by the outer run while this
+/// connection is open. Returns why not. It does not wait for the directory: two runs
+/// that nest into each other would wait forever.
+async fn enter(
+    submit: &Submit,
+    outer: &RunInfo,
+    conn: &mut Conn,
+    again: bool,
+) -> anyhow::Result<Option<String>> {
+    if submit.dir == outer.dir {
+        return Ok(None);
+    }
+    let request = Request::Nest {
+        run: outer.run.clone(),
+        origin: submit.origin.clone(),
+        dir: submit.dir.clone(),
+        again,
+    };
+    Ok(match conn.ask(request).await? {
+        Response::Ok => None,
+        Response::Error { code, .. } if code == "bad_request" => {
+            bail!("the coordinator is older than this diwork: restart it")
+        }
+        other => Some(format!("{}: {}", inside(outer), super::refusal(other))),
+    })
+}
+
+/// Keeps the directory for the outer run, also when the coordinator is restarted.
+/// Whatever happens to it, the command goes on. Returns when there is nothing to keep.
+async fn stay(submit: &Submit, outer: &RunInfo, mut conn: Conn, socket: &Path) {
+    if submit.dir == outer.dir {
+        return;
+    }
+    loop {
+        conn.closed().await;
+        conn = loop {
+            sleep(RETRY).await;
+            let Ok(mut conn) = Conn::open(socket).await else {
+                continue;
+            };
+            match enter(submit, outer, &mut conn, true).await {
+                Ok(None) => break conn,
+                Ok(Some(why)) => {
+                    return say(&format!("the command goes on, although {why}"));
+                }
+                // It has ended again, or is an older one.
+                Err(_) => {}
+            }
+        };
+    }
 }
 
 /// The name of the command for the tracker, which knows no other.
@@ -130,7 +207,7 @@ fn lock(tracker: &Mutex<Tracker>) -> std::sync::MutexGuard<'_, Tracker> {
 /// this changes before the outer run ends.
 fn refusal(submit: &Submit, outer: &RunInfo, machine: &RunnerConfig) -> Option<String> {
     let task = &submit.task;
-    let inside = format!("this runs inside {}", outer.run);
+    let inside = inside(outer);
     if let Some(on) = task.on.as_ref().filter(|on| **on != machine.name) {
         return Some(format!("{inside} on {}, not on {on}", machine.name));
     }
@@ -148,6 +225,10 @@ fn refusal(submit: &Submit, outer: &RunInfo, machine: &RunnerConfig) -> Option<S
             names(&missing)
         )
     })
+}
+
+fn inside(outer: &RunInfo) -> String {
+    format!("this runs inside {}", outer.run)
 }
 
 fn names(names: &[&String]) -> String {
