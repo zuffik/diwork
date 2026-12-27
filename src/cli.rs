@@ -9,6 +9,7 @@ use anyhow::{Context, bail, ensure};
 
 use crate::client::{self, say};
 use crate::config::{Kind, Overrides, load_runner, parse_duration};
+use crate::version::say_if_chosen;
 use crate::{coordinator, paths, runner, service};
 
 /// The exit code for errors of diwork itself.
@@ -84,11 +85,13 @@ pub fn main() -> ! {
         Action::Coordinator => {
             let state = paths::state_dir()?;
             service::tidy_log(service::COORDINATOR, &state);
+            say_if_chosen();
             until_done(async { coordinator::serve(&state).await.map(|()| 0) })
         }
         Action::Runner => {
             let state = paths::state_dir()?;
             service::tidy_log(service::RUNNER, &state);
+            say_if_chosen();
             let cfg = load_runner(&paths::config_dir()?.join("runner.toml"))?;
             until_done(async {
                 let (procs, health) = runner::sources(&cfg);

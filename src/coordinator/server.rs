@@ -25,6 +25,7 @@ use crate::paths;
 use crate::proto::{
     API, ClientRequest, FromRunner, RUNNER_PROTOCOL, Request, Response, RunnerHello, Submit,
 };
+use crate::version::version;
 use crate::wire::{Lines, WireError, send};
 
 type Reader = Lines<BufReader<OwnedReadHalf>>;
@@ -271,17 +272,17 @@ fn parse(message: Value) -> Result<Request, Box<Refusal>> {
     if message["type"] == "runner_hello" {
         let protocol = message["protocol"].as_u64();
         if let Some(protocol) = protocol.filter(|p| *p != u64::from(RUNNER_PROTOCOL)) {
-            let version = message["version"].as_str().unwrap_or("of unknown version");
+            let theirs = message["version"].as_str().unwrap_or("of unknown version");
             let answer = error(
                 "runner_protocol",
                 format!(
-                    "this runner is diwork {version} and speaks protocol {protocol}, but the \
+                    "this runner is diwork {theirs} and speaks protocol {protocol}, but the \
                      coordinator is {} and needs {RUNNER_PROTOCOL}: update the older one",
-                    env!("CARGO_PKG_VERSION")
+                    version()
                 ),
             );
             let name = message["config"]["name"].as_str();
-            let outdated = name.map(|name| (name.to_string(), version.to_string()));
+            let outdated = name.map(|name| (name.to_string(), theirs.to_string()));
             return Err(Box::new(Refusal { answer, outdated }));
         }
     }

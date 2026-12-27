@@ -6,6 +6,7 @@ mod commands;
 mod harness;
 mod nested;
 mod service;
+mod versions;
 
 use std::ffi::OsString;
 use std::hash::{DefaultHasher, Hasher};

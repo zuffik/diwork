@@ -1905,10 +1905,26 @@ async fn old_protocol_runner_is_refused_with_a_clear_message() {
     let mut peer = Peer::connect(dir.path()).await;
     peer.send(&old).await;
     refused(peer.recv().await);
-    let blocked = status(dir.path()).await.runners[0].blocked.clone();
-    assert!(blocked.unwrap().contains("0.0.9"));
+    let runner = status(dir.path()).await.runners.remove(0);
+    assert!(runner.blocked.unwrap().contains("0.0.9"));
+    assert_eq!(runner.version.as_deref(), Some("0.0.9"));
     let _back = box_with_8(dir.path()).await;
-    assert_eq!(status(dir.path()).await.runners[0].blocked, None);
+    let runner = status(dir.path()).await.runners.remove(0);
+    assert_eq!(runner.blocked, None);
+    assert_eq!(runner.version.as_deref(), Some("0.1.0"));
+}
+
+#[tokio::test]
+async fn the_versions_of_the_services_are_known_while_they_are_connected() {
+    let dir = state_dir();
+    let _coordinator = Coordinator::start(dir.path()).await;
+    let runner = box_with_8(dir.path()).await;
+    let now = status(dir.path()).await;
+    assert_eq!(now.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+    assert_eq!(now.runners[0].version.as_deref(), Some("0.1.0"));
+    drop(runner);
+    let now = until(dir.path(), |s| !s.runners[0].online).await;
+    assert_eq!(now.runners[0].version, None);
 }
 
 #[tokio::test]

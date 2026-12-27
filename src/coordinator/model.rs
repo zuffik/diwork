@@ -286,6 +286,8 @@ pub struct Runner {
     pub external: Vec<ExternalInfo>,
     pub pressure: Pressure,
     pub load_high: bool,
+    /// The diwork that it runs, while it is connected.
+    pub version: Option<String>,
     /// The version it was turned away with.
     pub outdated: Option<String>,
     /// As last announced.
@@ -301,6 +303,7 @@ impl Runner {
             external: Vec::new(),
             pressure: Pressure::Normal,
             load_high: false,
+            version: None,
             outdated: None,
             blocked: None,
         }
@@ -314,6 +317,7 @@ impl Runner {
         let view = self.view();
         RunnerInfo {
             online: self.online,
+            version: self.version.clone().or_else(|| self.outdated.clone()),
             draining: view.draining,
             slots: view.slots,
             used: used(&view, active),

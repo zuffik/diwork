@@ -1,0 +1,52 @@
+//! What a command says when a service is of another version.
+
+use super::harness::Place;
+
+/// A coordinator and a runner that claim to be of this version.
+fn of_version(coordinator: &str, runner: &str) -> Place {
+    let place = Place::new();
+    place.start_with("coordinator", &[("DIWORK_TEST_VERSION", coordinator)]);
+    place.start_with("runner", &[("DIWORK_TEST_VERSION", runner)]);
+    place
+}
+
+#[test]
+fn another_version_is_named_once_and_only_on_stderr() {
+    let place = of_version("0.0.9", "0.0.9");
+    for args in [
+        vec!["status"],
+        vec!["status", "--json"],
+        vec!["runner", "list"],
+        vec!["work", "echo works"],
+        vec!["--why", "work", "echo works"],
+    ] {
+        let ended = place.client(&args).end();
+        assert_eq!(ended.code, Some(0), "{ended:?}");
+        assert_eq!(ended.err().matches("0.0.9").count(), 2, "{ended:?}");
+        assert_eq!(ended.err().lines().count(), 1, "{ended:?}");
+        for part in ["the coordinator is 0.0.9", "the runner box is 0.0.9"] {
+            assert!(ended.err().contains(part), "{ended:?}");
+        }
+        assert!(!ended.out().contains("this is diwork"), "{ended:?}");
+        if args.contains(&"--json") {
+            let line: serde_json::Value = serde_json::from_str(ended.out()).unwrap();
+            assert_eq!(line["version"], "0.0.9");
+        }
+    }
+}
+
+#[test]
+fn nothing_is_said_when_all_are_the_same() {
+    let place = Place::running();
+    let ended = place.client(["status"]).end();
+    assert_eq!((ended.code, ended.err()), (Some(0), ""));
+}
+
+#[test]
+fn a_program_that_is_behind_is_told_to_update_itself() {
+    let place = of_version("99.0.0", env!("CARGO_PKG_VERSION"));
+    let ended = place.run("true").end();
+    assert_eq!(ended.code, Some(0));
+    assert!(ended.err().contains("which -a diwork"), "{ended:?}");
+    assert!(!ended.err().contains("runner box"), "{ended:?}");
+}

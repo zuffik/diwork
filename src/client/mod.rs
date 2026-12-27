@@ -33,10 +33,13 @@ use crate::config::{RunnerConfig, load_runner, resolve};
 use crate::paths;
 use crate::proto::{ClientRequest, Request, Response, Snapshot, Submit};
 use crate::service::COORDINATOR;
+use crate::version::{mismatch, version};
 use crate::wire::{Lines, WireError, send};
 
 /// How long a coordinator that was just started may take to listen.
 const START_WITHIN: Duration = Duration::from_secs(5);
+/// How long to wait for the versions, which are not what was asked for.
+const ANSWER_WITHIN: Duration = Duration::from_secs(2);
 /// Between two attempts to connect again.
 const RETRY: Duration = Duration::from_millis(250);
 /// A restart of the coordinator or the runner is over before this, so nobody has to know.
@@ -71,8 +74,23 @@ impl Conn {
         Ok(Conn::new(UnixStream::connect(socket).await?))
     }
 
-    /// The same, but starts the coordinator if it is not there.
+    /// The same, but starts the coordinator if it is not there. Says so when a service
+    /// has another version than this program. For the first connection of a command.
     pub async fn open_or_start(socket: &Path) -> anyhow::Result<Conn> {
+        let mut conn = Conn::start(socket).await?;
+        let Ok(Ok(snapshot)) = timeout(ANSWER_WITHIN, conn.snapshot()).await else {
+            // The answer may still come, or the connection may be closed. What is wrong
+            // is said when the real request fails.
+            return Conn::start(socket).await;
+        };
+        let installed = is_service(std::env::var_os("DIWORK_STATE_DIR").as_deref());
+        if let Some(message) = mismatch(&snapshot, version(), installed) {
+            say(&message);
+        }
+        Ok(conn)
+    }
+
+    async fn start(socket: &Path) -> anyhow::Result<Conn> {
         let failed = match Conn::open(socket).await {
             Ok(conn) => return Ok(conn),
             Err(e) => e,

@@ -11,6 +11,7 @@ use crate::proto::{
     RunState, RunnerEvent, RunnerHello, RunnerOnline, RunnerReport, Snapshot, Submit, ToRunner,
 };
 use crate::scheduler::{Active, Outcome, Queued, RunnerView, decide};
+use crate::version::version;
 
 /// The longest pause before a runner is given a run again that it keeps refusing.
 const MAX_RETRY_S: u64 = 30;
@@ -129,6 +130,7 @@ impl State {
         let active = self.active();
         Snapshot {
             api: API,
+            version: Some(version().into()),
             seq: self.seq,
             runners: self.runners.values().map(|r| r.info(&active)).collect(),
             runs: self.runs.iter().map(|r| self.info_of(r)).collect(),
@@ -234,9 +236,11 @@ impl State {
             runner.online = true;
             runner.reported = false;
             runner.outdated = None;
+            runner.version = Some(hello.version);
             let info = runner.info(&active);
             let event = RunnerOnline {
                 runner: info.name,
+                version: info.version,
                 draining: info.draining,
                 slots: info.slots,
                 used: info.used,
@@ -285,6 +289,7 @@ impl State {
         };
         runner.online = false;
         runner.reported = false;
+        runner.version = None;
         // Not known any more. That it is offline says enough.
         runner.blocked = None;
         let event = RunnerEvent {

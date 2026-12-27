@@ -202,6 +202,10 @@ pub struct RunInfo {
 pub struct RunnerInfo {
     pub name: String,
     pub online: bool,
+    /// The diwork that it runs. There while it is connected, and after it was turned
+    /// away because of its version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     /// Left out when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub draining: bool,
@@ -227,6 +231,9 @@ pub struct ExternalInfo {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub api: u32,
+    /// The diwork that the coordinator is. Not there in the first versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     /// The last event already reflected here.
     pub seq: u64,
     pub runners: Vec<RunnerInfo>,
@@ -312,6 +319,8 @@ pub struct RunnerEvent {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunnerOnline {
     pub runner: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub draining: bool,
     pub slots: u32,
@@ -646,10 +655,12 @@ mod tests {
         });
         let message = Response::Snapshot(Snapshot {
             api: API,
+            version: None,
             seq: 811,
             runners: vec![RunnerInfo {
                 name: "box".into(),
                 online: true,
+                version: None,
                 draining: false,
                 slots: 8,
                 used: 7,
@@ -685,6 +696,7 @@ mod tests {
         let runner = RunnerInfo {
             name: "box".into(),
             online: true,
+            version: Some("0.2.0".into()),
             draining: true,
             slots: 8,
             used: 0,
@@ -694,6 +706,7 @@ mod tests {
         };
         let value = serde_json::to_value(&runner).unwrap();
         assert_eq!(value["draining"], true);
+        assert_eq!(value["version"], "0.2.0");
         assert_eq!(value["capabilities"], json!(["node"]));
         assert_eq!(value["blocked"], "load");
         round_trip(runner);
@@ -772,6 +785,7 @@ mod tests {
         };
         let online = RunnerOnline {
             runner: "box".into(),
+            version: Some("0.2.0".into()),
             draining: true,
             slots: 8,
             used: 3,

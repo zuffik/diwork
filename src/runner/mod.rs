@@ -41,6 +41,7 @@ use crate::proto::{
     RunnerReport, ToRunner,
 };
 use crate::scheduler::Active;
+use crate::version::version;
 use awake::Awake;
 use health::{CalmHealth, Health, SystemHealth};
 use leftovers::{RunsFile, SavedRun, end_leftovers};
@@ -340,7 +341,7 @@ impl Service {
         self.forget_old_ends();
         let hello = RunnerHello {
             protocol: RUNNER_PROTOCOL,
-            version: env!("CARGO_PKG_VERSION").into(),
+            version: version().into(),
             config: RunnerPublic::from(&*self.cfg),
             active: self.active.keys().cloned().collect(),
             finished: self.finished.iter().map(|f| f.run.clone()).collect(),

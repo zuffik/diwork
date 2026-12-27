@@ -9,4 +9,5 @@ pub mod proto;
 pub mod runner;
 pub mod scheduler;
 pub mod service;
+pub mod version;
 pub mod wire;

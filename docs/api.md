@@ -80,9 +80,9 @@ does not apply is left out, unless this page says that it is null.
 The answer is a snapshot:
 
 ```json response
-{"type":"snapshot","api":1,"seq":811,
+{"type":"snapshot","api":1,"version":"0.1.0","seq":811,
  "runners":[
-   {"name":"mac","online":true,"slots":8,"used":7,"blocked":null,
+   {"name":"mac","online":true,"version":"0.1.0","slots":8,"used":7,"blocked":null,
     "capabilities":["node","xcode"],
     "external":[{"name":"editor","slots":3,"block_from":4}]},
    {"name":"attic","online":false,"draining":true,"slots":4,"used":0,"blocked":"draining",
@@ -96,7 +96,9 @@ The answer is a snapshot:
     "waiting_for":"mac: waiting for editor to close"}]}
 ```
 
-`seq` is the number of the last event that is already part of this snapshot.
+`version` is the version of diwork that the coordinator is. A coordinator of the first
+versions leaves it out. `seq` is the number of the last event that is already part of this
+snapshot.
 
 `runners` has every machine that has ever connected:
 
@@ -104,6 +106,7 @@ The answer is a snapshot:
 |---|---|
 | `name` | its name, which identifies it |
 | `online` | whether it is connected. If not, `slots`, `used`, `capabilities` and `external` are as they were last known |
+| `version` | the version of diwork that it runs, while it is connected, and also when it was turned away because of that version. Left out otherwise |
 | `draining` | true when nothing new may start there, see [`drain`](#runners-drain). Left out when false |
 | `slots` | how many slots it has |
 | `used` | how many are taken, by runs and by programs outside of diwork. May be more than `slots` |
@@ -243,12 +246,12 @@ Replace what you knew.
 
 ```json event
 {"seq":818,"ts":"2026-01-01T17:43:00Z","type":"runner.online","runner":"mac",
- "slots":8,"used":3,"blocked":null,"capabilities":["node","xcode"],
+ "version":"0.1.0","slots":8,"used":3,"blocked":null,"capabilities":["node","xcode"],
  "external":[{"name":"editor","slots":3,"block_from":4}]}
 ```
 
-`runner.offline`: it is no longer connected. `blocked` is null from now on; if there is
-still a reason, `runner.blocked` follows.
+`runner.offline`: it is no longer connected. `version` no longer applies, and `blocked` is
+null from now on; if there is still a reason, `runner.blocked` follows.
 
 ```json event
 {"seq":819,"ts":"2026-01-01T17:44:00Z","type":"runner.offline","runner":"mac"}
@@ -308,6 +311,7 @@ This is the whole list:
 - A run that is seen to take more slots than expected gets a higher `weight`, and may get
   a lower one again. No event says so, and `used` changes with it. The next event of the
   run has the `weight` of that moment.
+- `version` of a runner that was turned away because of it. `runner.blocked` says so in words.
 - An ended run disappears from snapshots after a minute. Nothing says so: forget it when
   you like.
 

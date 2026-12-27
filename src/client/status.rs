@@ -200,6 +200,7 @@ mod tests {
         RunnerInfo {
             name: name.into(),
             online: true,
+            version: None,
             draining: false,
             slots,
             used: 0,
@@ -276,6 +277,7 @@ idle   online         0/6
     fn nothing_is_said_too() {
         let s = Snapshot {
             api: 1,
+            version: None,
             seq: 0,
             runners: Vec::new(),
             runs: Vec::new(),
