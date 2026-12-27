@@ -3,6 +3,24 @@
 use super::harness::Place;
 
 #[test]
+fn the_version_needs_no_coordinator_and_no_notice() {
+    let place = Place::new();
+    let expected = format!("diwork {}\n", env!("CARGO_PKG_VERSION"));
+    let says_it = || {
+        for option in ["--version", "-V"] {
+            let ended = place.client([option]).end();
+            assert_eq!((ended.code, ended.err()), (Some(0), ""));
+            assert_eq!(ended.out(), expected);
+        }
+    };
+    says_it();
+    place.start_with("coordinator", &[("DIWORK_TEST_VERSION", "0.0.9")]);
+    says_it();
+    let help = place.client(["--help"]).end();
+    assert!(help.out().contains("diwork --version"), "{}", help.out());
+}
+
+#[test]
 fn events_say_it_too_and_only_once() {
     let place = of_version("0.0.9", "0.0.9");
     let client = place.client(["events", "--json"]);

@@ -10,7 +10,7 @@ use anyhow::{Context, bail, ensure};
 use crate::client::{self, say};
 use crate::config::{Kind, Overrides, load_runner, parse_duration};
 use crate::service::Service;
-use crate::version::say_if_chosen;
+use crate::version::{say_if_chosen, version};
 use crate::{coordinator, paths, runner, service};
 
 /// The exit code for errors of diwork itself.
@@ -47,6 +47,9 @@ diwork runner install        the same for the runner, which makes this Mac run c
 diwork coordinator uninstall remove it, but keep the configuration and the state
 diwork runner uninstall      the same for the runner
   --force                    also when that ends what runs now
+
+diwork --version             the version of this program, also -V
+diwork --help                this text, also -h
 ";
 
 /// One command to run, as given.
@@ -64,6 +67,7 @@ pub struct RunArgs {
 #[derive(Debug, PartialEq)]
 enum Action {
     Help,
+    Version,
     Coordinator,
     Runner,
     Run(RunArgs),
@@ -108,6 +112,11 @@ pub fn main() -> ! {
         Action::Help => {
             // Nobody is left to tell when this fails.
             let _ = std::io::Write::write_all(&mut std::io::stdout(), USAGE.as_bytes());
+            Ok(0)
+        }
+        Action::Version => {
+            let line = format!("diwork {}\n", version());
+            let _ = std::io::Write::write_all(&mut std::io::stdout(), line.as_bytes());
             Ok(0)
         }
         Action::Coordinator => {
@@ -330,9 +339,10 @@ fn parse_run(mut args: impl Iterator<Item = OsString>) -> anyhow::Result<Action>
                 bail!("{name} is not supported yet, it comes with remote runners")
             }
             "--help" | "-h" => return Ok(Action::Help),
-            "--detach" | "--force" | "--why" => {
+            "--detach" | "--force" | "--why" | "--version" | "-V" => {
                 ensure!(!has_value, "{name} takes no value");
                 match name {
+                    "--version" | "-V" => return Ok(Action::Version),
                     "--detach" => run.detach = true,
                     "--force" => run.force = true,
                     _ => run.why = true,
@@ -459,6 +469,7 @@ mod tests {
     #[test]
     fn an_option_after_the_directory_is_not_taken_for_the_command() {
         assert!(refused(&["dir", "--detach", "true"]).contains("before the directory"));
+        assert!(refused(&["dir", "--version"]).contains("before the directory"));
     }
 
     #[test]
