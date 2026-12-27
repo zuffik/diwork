@@ -4,15 +4,18 @@
 //! `Mac` has every place that is written to and the way to talk to launchd, so
 //! tests never touch the real ones.
 
+mod default_config;
+mod log;
+mod staged;
+
 use std::ffi::{CStr, OsStr, OsString};
-use std::fs::{File, OpenOptions, Permissions};
-use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
-use std::os::fd::{AsRawFd, RawFd};
+use std::fs::File;
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
@@ -23,13 +26,15 @@ use crate::client::{Conn, say};
 use crate::config::load_runner;
 use crate::proto::Snapshot;
 use crate::{paths, runner};
+pub use default_config::default_config;
+pub use log::tidy_log;
+use log::{Tail, log_of, private_file};
+use staged::{Staged, sweep};
 
 pub const COORDINATOR: &str = "dev.diwork.coordinator";
 pub const RUNNER: &str = "dev.diwork.runner";
 
 const BINARY: &str = "diwork";
-/// A log that is larger when its service starts is put aside.
-const MAX_LOG: u64 = 10 * 1024 * 1024;
 /// How long launchd waits after SIGTERM. The runner needs up to 15 s for its runs.
 const EXIT_TIMEOUT_S: u32 = 20;
 /// Longer than launchd waits, as it returns from `bootout` before.
@@ -37,6 +42,10 @@ const GONE_WITHIN: Duration = Duration::from_secs(30);
 /// Just after `bootout`, `bootstrap` may fail for a moment.
 const BOOTSTRAP_WITHIN: Duration = Duration::from_secs(5);
 const ONLINE_WITHIN: Duration = Duration::from_secs(10);
+/// Longer than a service may take to end, should `bootout` wait for that.
+const LAUNCHCTL_WITHIN: Duration = Duration::from_secs(40);
+/// The first call after an update of Xcode is slow.
+const XCODEBUILD_WITHIN: Duration = Duration::from_secs(20);
 const ANSWER_WITHIN: Duration = Duration::from_secs(5);
 const LOOK_AGAIN: Duration = Duration::from_millis(100);
 
@@ -172,19 +181,50 @@ fn host() -> String {
 fn has_xcode() -> bool {
     // `xcode-select -p` is content with the command line tools.
     let mut command = Command::new("xcodebuild");
-    let command = command.arg("-version").stdin(Stdio::null());
-    let status = command.stdout(Stdio::null()).stderr(Stdio::null()).status();
-    status.is_ok_and(|s| s.success())
+    command.arg("-version");
+    run_within(command, XCODEBUILD_WITHIN).is_ok_and(|reply| reply.code == 0)
 }
 
 fn launchctl(args: &[&str]) -> io::Result<Reply> {
     let mut command = Command::new("launchctl");
-    // A group of its own, so that Ctrl+C does not end it either.
-    let command = command.args(args).stdin(Stdio::null()).process_group(0);
-    let output = command.output()?;
-    let text = [output.stdout, output.stderr].concat();
+    command.args(args);
+    run_within(command, LAUNCHCTL_WITHIN)
+}
+
+/// Runs a program in a group of its own, so that Ctrl+C does not end it either.
+/// Ends it if it takes too long, as nobody else could.
+fn run_within(mut command: Command, limit: Duration) -> io::Result<Reply> {
+    let begin = Instant::now();
+    let (mut reader, writer) = io::pipe()?;
+    command.stdout(writer.try_clone()?).stderr(writer);
+    let mut child = command.stdin(Stdio::null()).process_group(0).spawn()?;
+    // Closes our writing ends.
+    drop(command);
+    let (sender, text) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut text = Vec::new();
+        let read = reader.read_to_end(&mut text).map(|_| text);
+        let _ = sender.send(read);
+    });
+    let mut ended = || {
+        let text = text.recv_timeout(limit).ok()?;
+        loop {
+            match child.try_wait() {
+                Ok(None) if begin.elapsed() < limit => std::thread::sleep(LOOK_AGAIN / 10),
+                Ok(None) => return None,
+                status => return Some(status.and_then(|s| Ok((s, text?)))),
+            }
+        }
+    };
+    let Some(ended) = ended() else {
+        // It was not reaped, so the number is right.
+        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+        let message = format!("it did not end within {} s", limit.as_secs());
+        return Err(io::Error::new(ErrorKind::TimedOut, message));
+    };
+    let (status, text) = ended?;
     Ok(Reply {
-        code: output.status.code().unwrap_or(-1),
+        code: status.and_then(|s| s.code()).unwrap_or(-1),
         text: String::from_utf8_lossy(&text).trim().to_string(),
     })
 }
@@ -199,6 +239,7 @@ impl Mac<'_> {
              and do not use sudo",
             self.domain
         );
+        self.nothing_disabled()?;
         let runner_toml = self.config.join("runner.toml");
         // A link that leads nowhere is somebody's configuration as well.
         let is_new = match runner_toml.symlink_metadata() {
@@ -230,6 +271,9 @@ impl Mac<'_> {
             let log = log_of(label, &self.state);
             private_file(&log).with_context(|| format!("cannot write {}", log.display()))?;
         }
+        for target in self.files().iter().chain([&runner_toml]) {
+            sweep(target);
+        }
         let exe = self.exe.display();
         let mut program = File::open(&self.exe).with_context(|| format!("cannot read {exe}"))?;
         let mut staged = Vec::new();
@@ -258,12 +302,13 @@ impl Mac<'_> {
         if let Some(runs) = self.interrupted(force).await? {
             (self.tell)(&format!("ending {runs}"));
         }
-        if let Some(config) = config {
-            config.add()?;
-        }
-        for staged in staged {
-            staged.replace()?;
-        }
+        let replace = || {
+            config.map_or(Ok(()), Staged::add)?;
+            staged.into_iter().try_for_each(Staged::replace)
+        };
+        replace().context(
+            "some files may already be replaced, solve this and run diwork runner install again",
+        )?;
         let name = load(&runner_toml)?;
         let started = async {
             self.stop(RUNNER).await?;
@@ -308,10 +353,13 @@ impl Mac<'_> {
             let binary = binary.display();
             (self.tell)(&format!("{binary} stays, it was not installed by diwork"));
         }
-        let lists = [RUNNER, COORDINATOR].map(|label| self.list_of(label));
         let mut removed = false;
         // The lists last, as they show that the binary is ours.
-        for file in (!is_foreign).then_some(binary).into_iter().chain(lists) {
+        for file in self.files() {
+            sweep(&file);
+            if is_foreign && file == binary {
+                continue;
+            }
             match std::fs::remove_file(&file) {
                 Ok(()) => {
                     removed = true;
@@ -426,8 +474,35 @@ impl Mac<'_> {
         (self.launchctl)(args).context("cannot run launchctl")
     }
 
+    /// All that is installed besides the configuration, the binary first.
+    fn files(&self) -> [PathBuf; 3] {
+        let binary = self.bin.join(BINARY);
+        [binary, self.list_of(RUNNER), self.list_of(COORDINATOR)]
+    }
+
     fn list_of(&self, label: &str) -> PathBuf {
         self.agents.join(format!("{label}.plist"))
+    }
+
+    /// launchd remembers `launchctl disable` for good, and `bootstrap` then fails
+    /// without saying why.
+    fn nothing_disabled(&self) -> anyhow::Result<()> {
+        let domain = &self.domain;
+        let list = self.launchctl(&["print-disabled", domain])?.text;
+        for label in [COORDINATOR, RUNNER] {
+            let entry = format!("\"{label}\" => ");
+            let states = list.lines().filter_map(|l| l.trim().strip_prefix(&entry));
+            // Older versions of macOS say `true`.
+            let is_disabled = states
+                .into_iter()
+                .any(|s| ["disabled", "true"].contains(&s));
+            ensure!(
+                !is_disabled,
+                "{label} is disabled in launchd. To allow it again: \
+                 launchctl enable {domain}/{label}"
+            );
+        }
+        Ok(())
     }
 
     fn is_loaded(&self, label: &str) -> anyhow::Result<bool> {
@@ -526,141 +601,9 @@ fn load(runner_toml: &Path) -> anyhow::Result<String> {
     Ok(config.name)
 }
 
-/// A new file next to the one it will replace. Removed when it does not.
-struct Staged {
-    temporary: PathBuf,
-    target: PathBuf,
-}
-
-impl Staged {
-    fn new(
-        target: PathBuf,
-        mode: u32,
-        write: impl FnOnce(&mut File) -> io::Result<()>,
-    ) -> anyhow::Result<Staged> {
-        let context = format!("cannot write {}", target.display());
-        let dir = target.parent().context("no directory")?;
-        std::fs::create_dir_all(dir).with_context(|| context.clone())?;
-        ensure!(!target.is_dir(), "{context}: it is a directory");
-        let name = target.file_name().unwrap_or_default().display();
-        // launchd takes only files that end with `.plist`.
-        let temporary = dir.join(format!(".{name}.{}.new", std::process::id()));
-        let staged = Staged { temporary, target };
-        let written = || {
-            let mut options = OpenOptions::new();
-            let options = options.write(true).create_new(true).mode(mode);
-            let mut file = options.open(&staged.temporary)?;
-            // Whatever the umask is.
-            file.set_permissions(Permissions::from_mode(mode))?;
-            write(&mut file)?;
-            file.sync_all()
-        };
-        written().context(context)?;
-        Ok(staged)
-    }
-
-    fn replace(self) -> anyhow::Result<()> {
-        std::fs::rename(&self.temporary, &self.target)
-            .with_context(|| format!("cannot write {}", self.target.display()))
-    }
-
-    /// Fails if there is such a file by now.
-    fn add(self) -> anyhow::Result<()> {
-        std::fs::hard_link(&self.temporary, &self.target)
-            .with_context(|| format!("cannot create {}", self.target.display()))
-    }
-}
-
-impl Drop for Staged {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.temporary);
-    }
-}
-
 /// `runner` for `dev.diwork.runner`.
 fn short(label: &str) -> &str {
     label.rsplit('.').next().unwrap_or(label)
-}
-
-fn log_of(label: &str, state: &Path) -> PathBuf {
-    state.join(format!("{}.log", short(label)))
-}
-
-/// Creates a file that only this user can read, or makes it one.
-fn private_file(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    let file = options.create(true).append(true).mode(0o600).open(path)?;
-    file.set_permissions(Permissions::from_mode(0o600))?;
-    Ok(file)
-}
-
-/// What is added to a log from now on.
-struct Tail {
-    log: PathBuf,
-    from: u64,
-}
-
-impl Tail {
-    fn new(log: PathBuf) -> Tail {
-        let from = log.metadata().map_or(0, |m| m.len());
-        Tail { log, from }
-    }
-
-    fn last_line(&self) -> Option<String> {
-        let mut file = File::open(&self.log).ok()?;
-        let length = file.metadata().ok()?.len();
-        // Shorter when the service has started a new one.
-        let from = if length < self.from { 0 } else { self.from };
-        file.seek(SeekFrom::Start(from.max(length.saturating_sub(4096))))
-            .ok()?;
-        let mut end = Vec::new();
-        file.read_to_end(&mut end).ok()?;
-        let end = String::from_utf8_lossy(&end);
-        let line = end.lines().rfind(|line| !line.trim().is_empty())?;
-        Some(line.replace(char::is_control, "\u{fffd}"))
-    }
-}
-
-/// For a service at its start: a log that has become too large is put aside, and
-/// what this process writes goes to a new one. Only one old log is kept.
-pub fn tidy_log(label: &str, state: &Path) {
-    let log = log_of(label, state);
-    let fds = [libc::STDOUT_FILENO, libc::STDERR_FILENO];
-    if let Err(e) = tend_log(&log, &fds, MAX_LOG) {
-        eprintln!("diwork: cannot start a new log {}: {e}", log.display());
-    }
-}
-
-fn tend_log(log: &Path, fds: &[RawFd], max: u64) -> io::Result<()> {
-    let file = match log.metadata() {
-        Ok(file) => file,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    let leads_there = |fd: &RawFd| {
-        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-        let known = unsafe { libc::fstat(*fd, &mut stat) } == 0;
-        known && (stat.st_dev as u64, stat.st_ino) == (file.dev(), file.ino())
-    };
-    let ours: Vec<RawFd> = fds.iter().copied().filter(leads_there).collect();
-    if ours.is_empty() {
-        // Started by hand, with its output elsewhere.
-        return Ok(());
-    }
-    std::fs::set_permissions(log, Permissions::from_mode(0o600))?;
-    if file.len() <= max {
-        return Ok(());
-    }
-    let mut old = log.as_os_str().to_owned();
-    old.push(".1");
-    std::fs::rename(log, old)?;
-    let new = private_file(log)?;
-    for fd in ours {
-        if unsafe { libc::dup2(new.as_raw_fd(), fd) } == -1 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    Ok(())
 }
 
 /// The property list of a service that runs `exe` with `args`. It has no variables
@@ -693,8 +636,6 @@ pub fn plist(label: &str, exe: &Path, args: &[&str], state: &Path) -> String {
 	<string>Interactive</string>
 	<key>SoftResourceLimits</key>
 	{files}
-	<key>HardResourceLimits</key>
-	{files}
 	<key>ExitTimeOut</key>
 	<integer>{EXIT_TIMEOUT_S}</integer>
 	<key>StandardOutPath</key>
@@ -713,86 +654,6 @@ fn escaped(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
-/// The `runner.toml` of a machine that has none yet. A `#` right before a setting
-/// only turns that setting off, one before a space begins an explanation.
-pub fn default_config(host: &str, cores: usize, xcode: bool) -> String {
-    let name = machine_name(host);
-    // With less, a build would be refused.
-    let slots = (cores / 2).max(4);
-    let capabilities = match xcode {
-        true => r#"["macos", "xcode"]"#,
-        false => r#"["macos"]"#,
-    };
-    format!(
-        r##"# What this machine offers to diwork, and what else runs on it.
-# All settings: https://github.com/zuffik/diwork/blob/main/docs/configuration.md
-# After a change run: diwork runner install
-
-# The name of this machine in `diwork status` and for `--on`.
-name = "{name}"
-
-# How much may run at once. A test takes 1 slot, a check or an end-to-end test 2 and
-# a build 4, unless a task says otherwise. A run that needs more slots than there are
-# is refused, unless it has `--force`. A new file gets half of the processor cores, but
-# at least 4.
-slots = {slots}
-
-# What a task can ask for with `needs`. Any names you like.
-capabilities = {capabilities}
-
-# How much the commands give way to other programs, from 0 (not at all) to 20.
-#nice = 0
-
-# Whether to start something new while macOS reports that memory is getting low.
-#start_on_memory_warning = false
-
-# Nothing new starts while the load is higher than this for each core.
-#max_load_per_core = 1.5
-
-# Where the coordinator is, and which machine is chosen first. Both matter only with
-# more than one machine, which is not possible yet.
-#coordinator = "unix"
-#priority = 0
-
-# Shell code to run before every command.
-#setup = "ulimit -c 0"
-
-# Variables for every command. They win over those of whoever starts it.
-#[env]
-#EXAMPLE = "1"
-
-# A program that takes slots although it was not started by diwork. `process` has the
-# exact names of its executable files. While this one is open, it takes 3 slots, and
-# whatever needs 4 or more waits until it is closed.
-#[[external]]
-#name = "editor"
-#process = ["ExampleEditor"]
-#slots = 3
-#block_from = 4
-"##
-    )
-}
-
-/// The first part of the host name, in lower case and with nothing but letters of
-/// ASCII, digits and dashes.
-fn machine_name(host: &str) -> String {
-    let short = host.split('.').next().unwrap_or_default();
-    let mut name = String::new();
-    for c in short.to_lowercase().chars() {
-        match c.is_ascii_alphanumeric() {
-            true => name.push(c),
-            false if name.ends_with('-') => {}
-            false => name.push('-'),
-        }
-    }
-    let name = name.trim_matches('-');
-    // Without a letter it is a part of an address.
-    match name.contains(|c: char| c.is_ascii_lowercase()) {
-        true => name.to_string(),
-        false => "mac".into(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -800,7 +661,6 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::config::load_runner;
     use crate::runner::procs::start_time;
 
     /// What macOS itself reads in a property list.
@@ -845,7 +705,6 @@ mod tests {
             "KeepAlive": true,
             "ProcessType": "Interactive",
             "SoftResourceLimits": files,
-            "HardResourceLimits": files,
             "ExitTimeOut": 20,
             "StandardOutPath": "/u/state/runner.log",
             "StandardErrorPath": "/u/state/runner.log",
@@ -878,99 +737,35 @@ mod tests {
     }
 
     #[test]
+    fn a_program_has_to_answer_in_time() {
+        let shell = |script: &str| {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            command
+        };
+        let limit = Duration::from_secs(20);
+        let reply = run_within(shell("echo out; echo err >&2; exit 3"), limit).unwrap();
+        assert_eq!((reply.code, reply.text.as_str()), (3, "out\nerr"));
+        // One that writes nothing more is not done yet, and its children count too.
+        for script in [
+            "sleep 5",
+            "exec >/dev/null 2>&1; sleep 5",
+            "sleep 5 & exit 0",
+        ] {
+            let begin = Instant::now();
+            let error = run_within(shell(script), Duration::from_millis(200));
+            let error = error.err().expect(script);
+            assert_eq!(error.kind(), ErrorKind::TimedOut, "{script}");
+            assert!(begin.elapsed() < Duration::from_secs(4), "{script}");
+        }
+    }
+
+    #[test]
     fn the_line_for_path_is_shown_only_when_it_is_needed() {
         let bin = Path::new("/u/.local/bin");
         assert_eq!(path_hint(bin, "/bin:/u/.local/bin/".as_ref()), None);
         let hint = path_hint(bin, "/bin:/u/.local/bin2".as_ref()).unwrap();
         assert!(hint.ends_with("export PATH=\"$HOME/.local/bin:$PATH\""));
-    }
-
-    fn parsed(text: &str) -> crate::config::RunnerConfig {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("runner.toml");
-        std::fs::write(&path, text).unwrap();
-        load_runner(&path).unwrap()
-    }
-
-    #[test]
-    fn the_default_configuration_fits_the_machine() {
-        let c = parsed(&default_config("Studio-2.example.com", 10, true));
-        assert_eq!((c.name.as_str(), c.slots), ("studio-2", 5));
-        assert!(c.capabilities.contains("macos") && c.capabilities.contains("xcode"));
-        assert!(c.external.is_empty());
-        let c = parsed(&default_config("x", 2, false));
-        assert_eq!(c.slots, 4, "a build must fit");
-        assert!(!c.capabilities.contains("xcode"));
-    }
-
-    #[test]
-    fn the_name_has_only_allowed_characters() {
-        for (host, name) in [
-            ("Jo's Büro Mac", "jo-s-b-ro-mac"),
-            ("--a--", "a"),
-            ("192.0.2.1", "mac"),
-            ("", "mac"),
-            ("\"\n", "mac"),
-        ] {
-            assert_eq!(parsed(&default_config(host, 8, false)).name, name);
-        }
-    }
-
-    /// Lines that are only commented out have no space after the `#`.
-    #[test]
-    fn what_is_commented_out_in_the_default_configuration_is_valid_too() {
-        let text = default_config("mac", 8, false);
-        let plain = parsed(&text);
-        let lines = text.lines().map(|line| match line.strip_prefix('#') {
-            Some(rest) if !rest.starts_with(' ') => rest,
-            _ => line,
-        });
-        let all = parsed(&lines.collect::<Vec<_>>().join("\n"));
-        assert_eq!(all.external.len(), 1);
-        assert!(all.setup.is_some() && !all.env.is_empty());
-        // The rest shows the defaults.
-        assert_eq!((all.priority, all.nice), (plain.priority, plain.nice));
-        assert_eq!(all.coordinator, plain.coordinator);
-        assert_eq!(all.max_load_per_core, plain.max_load_per_core);
-        assert_eq!(all.start_on_memory_warning, plain.start_on_memory_warning);
-    }
-
-    #[test]
-    fn a_large_log_is_put_aside_and_the_service_goes_on_in_a_new_one() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("runner.log");
-        let old = dir.path().join("runner.log.1");
-        std::fs::write(&old, "older").unwrap();
-        std::fs::write(&log, "0123456789").unwrap();
-        let append = || File::options().append(true).open(&log).unwrap();
-        let (mut out, mut err) = (append(), append());
-        let terminal = File::create(dir.path().join("terminal")).unwrap();
-        let fds = [out.as_raw_fd(), err.as_raw_fd(), terminal.as_raw_fd()];
-
-        // Not over the limit, but others could read it.
-        tend_log(&log, &fds, 10).unwrap();
-        assert_eq!(std::fs::read_to_string(&old).unwrap(), "older");
-        let mode = |path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&log), 0o600);
-
-        tend_log(&log, &fds, 9).unwrap();
-        out.write_all(b"a").unwrap();
-        err.write_all(b"b").unwrap();
-        { &terminal }.write_all(b"c").unwrap();
-        assert_eq!(std::fs::read_to_string(&log).unwrap(), "ab");
-        assert_eq!(std::fs::read_to_string(&old).unwrap(), "0123456789");
-        assert_eq!(mode(&log), 0o600);
-    }
-
-    #[test]
-    fn the_log_of_the_service_is_left_alone_by_one_started_by_hand() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("runner.log");
-        let terminal = File::create(dir.path().join("terminal")).unwrap();
-        tend_log(&log, &[terminal.as_raw_fd()], 0).unwrap();
-        std::fs::write(&log, "0123456789").unwrap();
-        tend_log(&log, &[terminal.as_raw_fd()], 0).unwrap();
-        assert_eq!(std::fs::read_to_string(&log).unwrap(), "0123456789");
     }
 
     /// Runs the installer where a crashed or silent coordinator has left only the
@@ -1011,7 +806,7 @@ mod tests {
                 assert!(error.contains("inside r-1"), "{error}");
             }
         }
-        assert!(calls.borrow().iter().all(|c| c.starts_with("print ")));
+        assert!(calls.borrow().iter().all(|c| c.starts_with("print")));
         assert!(!path("bin").exists());
     }
 }

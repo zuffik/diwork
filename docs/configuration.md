@@ -22,6 +22,8 @@ A key that diwork does not know is an error that names the file and the key.
 - [Exit codes](#exit-codes)
 - [In the background and with `nohup`](#in-the-background-and-with-nohup)
 - [When the coordinator or the runner is away](#when-the-coordinator-or-the-runner-is-away)
+- [Folders that macOS protects](#folders-that-macos-protects)
+- [Logs](#logs)
 
 ## `runner.toml`
 
@@ -297,8 +299,9 @@ meaning:
 | 130 | Ctrl+C |
 | 141 | nobody reads the output any more, as with `diwork … \| head -1` |
 
-A command may end with one of these codes by itself. The message on stderr tells the
-difference for 125.
+A command may end with one of these codes by itself. For 125 the message on stderr tells
+the difference. For 128 + n, 130 and 141 there may be no message, as with any program that
+is ended by a signal.
 
 `diwork wait` gives the code of the run in the same way. `diwork logs` ends with 0 when
 the output is complete, whatever the code of the run. The other commands end with 0 or
@@ -344,6 +347,15 @@ has come back for it. This does not hold for `--detach`: such a run goes on.
 
 A run does not survive the end of the runner, for example when you log out. A runner that
 crashed ends what is left of its runs when it starts again, and they are `lost`.
+
+## Folders that macOS protects
+
+macOS protects some places, such as Desktop, Documents, Downloads and external disks. A
+command that diwork runs is started by a service and not by your terminal, so the
+permissions of the terminal may not hold for it. macOS may ask whether diwork may use such
+a folder, or deny it without asking. The command then fails, for example with "Operation
+not permitted", although it works without diwork. In that case look in System Settings
+under Privacy & Security, or keep the project in another folder.
 
 ## Logs
 

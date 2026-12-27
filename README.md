@@ -11,8 +11,9 @@ Programs that you open yourself count too. You can say that your editor takes 3 
 and that no large build starts while it is open.
 
 You put `diwork <dir>` in front of a command. Its output, its exit code and Ctrl+C work as
-if you had started it directly, only later if there is no room now. If diwork's own
-service is away for long, a command may outlive the `diwork` that started it, see
+if you had started it directly, only later if there is no room now. The command has no
+terminal and no input, so it cannot ask you anything. If diwork's own service is away for
+long, a command may outlive the `diwork` that started it, see
 [here](docs/configuration.md#when-the-coordinator-or-the-runner-is-away).
 
 ## Example
@@ -154,6 +155,9 @@ small client.
 - It cannot hold back what is started without it. It can only count it.
 - **Whoever can open the socket can run commands as you.** By default that is only your
   own user (and root). There is no other check.
+- macOS may ask for permission, or deny it, when a command uses Desktop, Documents,
+  Downloads or an external disk, because a service starts it and not your terminal. See
+  [docs/configuration.md](docs/configuration.md#folders-that-macos-protects).
 - The output and history of old runs are not deleted yet. They are in
   `~/.local/state/diwork`.
 

@@ -8,6 +8,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use diwork::runner::procs::{group, start_time};
@@ -19,6 +20,26 @@ pub const PATIENCE: Duration = Duration::from_secs(60);
 /// Long enough to notice something that must not happen.
 pub const MOMENT: Duration = Duration::from_millis(400);
 const PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+/// The binary to test, in a place of its own: every call of cargo replaces the
+/// original, which then is not there for a moment.
+pub fn binary() -> &'static Path {
+    static COPY: OnceLock<PathBuf> = OnceLock::new();
+    extern "C" fn remove() {
+        if let Some(copy) = COPY.get() {
+            let _ = std::fs::remove_file(copy);
+        }
+    }
+    COPY.get_or_init(|| {
+        let name = format!("diwork-{}", std::process::id());
+        let copy = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        eventually("the binary", || {
+            std::fs::copy(env!("CARGO_BIN_EXE_diwork"), &copy).ok()
+        });
+        unsafe { libc::atexit(remove) };
+        copy
+    })
+}
 
 /// The directories and services of one test. Ends every process when dropped.
 pub struct Place {
@@ -98,7 +119,7 @@ impl Place {
     }
 
     pub fn diwork(&self) -> Command {
-        self.command(env!("CARGO_BIN_EXE_diwork"))
+        self.command(binary())
     }
 
     pub fn start(&self, service: &'static str) {

@@ -6,18 +6,20 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Write};
+use std::net::Shutdown;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use diwork::config::load_runner;
-use diwork::service::{Mac, RUNNER, Reply, default_config};
+use diwork::service::{COORDINATOR, Mac, RUNNER, Reply, default_config};
 use libc::SIGTERM;
 use serde_json::Value;
 
 use super::WAIT_FOR_GO;
-use super::harness::{Client, Place, send_signal};
+use super::harness::{Client, Place, binary, eventually, send_signal, wait};
 
 /// What the fake takes at least to end a service after `bootout` has returned.
 const LINGERS: Duration = Duration::from_millis(300);
@@ -35,9 +37,13 @@ struct Launchd<'a> {
     told: RefCell<String>,
     /// How many times a default configuration was made.
     defaults: Cell<u32>,
+    /// Puts something in the way of a file when it is too late to check.
+    blocks_runner_list: Cell<bool>,
     session: Cell<bool>,
     /// How many times `bootstrap` fails from now on.
     refuses: Cell<u32>,
+    /// The service that somebody has disabled.
+    disabled: Cell<Option<&'static str>>,
     /// Runs this instead of the runner.
     instead: Cell<Option<&'static str>>,
 }
@@ -50,8 +56,10 @@ impl<'a> Launchd<'a> {
             jobs: RefCell::default(),
             told: RefCell::default(),
             defaults: Cell::default(),
+            blocks_runner_list: Cell::default(),
             session: Cell::new(true),
             refuses: Cell::new(0),
+            disabled: Cell::new(None),
             instead: Cell::new(None),
         }
     }
@@ -76,10 +84,25 @@ impl<'a> Launchd<'a> {
                 true => reply(0, ""),
                 false => reply(113, "Could not find service"),
             },
+            ["print-disabled", "gui/1"] => {
+                let disabled = |label| match self.disabled.get() == Some(label) {
+                    true => "disabled",
+                    false => "enabled",
+                };
+                let (a, b) = (disabled(COORDINATOR), disabled(RUNNER));
+                let list = format!(
+                    "\tdisabled services = {{\n\t\t\"x.dev.diwork.runner\" => disabled\n\
+                     \t\t\"{COORDINATOR}\" => {a}\n\t\t\"{RUNNER}\" => {b}\n\t}}"
+                );
+                reply(0, &list)
+            }
             ["bootout", target] => {
                 let job = jobs.get_mut(target.strip_prefix("gui/1/").unwrap());
                 let job = job.expect("it is not loaded");
-                send_signal(&job.child, SIGTERM);
+                // Otherwise its number may belong to somebody else.
+                if job.child.try_wait().unwrap().is_none() {
+                    send_signal(&job.child, SIGTERM);
+                }
                 job.leaving = Some(Instant::now());
                 reply(0, "")
             }
@@ -104,8 +127,20 @@ impl<'a> Launchd<'a> {
                     .env("DIWORK_TEST_PROCS", self.place.path("procs.json"))
                     .stdout(open(text("StandardOutPath")))
                     .stderr(open(text("StandardErrorPath")));
+                let mut child = command.spawn().unwrap();
+                if self.instead.get().is_some() {
+                    // A test of a failure does not depend on how long this takes.
+                    match text("Label") == RUNNER {
+                        true => drop(wait(&mut child)),
+                        false => eventually("a coordinator", || {
+                            UnixStream::connect(self.place.path("state/diwork.sock")).ok()
+                        })
+                        .shutdown(Shutdown::Both)
+                        .unwrap(),
+                    }
+                }
                 let job = Job {
-                    child: command.spawn().unwrap(),
+                    child,
                     leaving: None,
                 };
                 jobs.insert(text("Label"), job);
@@ -118,21 +153,26 @@ impl<'a> Launchd<'a> {
     fn act(&self, install: bool, force: bool) -> Result<(), String> {
         let place = self.place;
         let mac = Mac {
-            exe: env!("CARGO_BIN_EXE_diwork").into(),
+            exe: binary().into(),
             bin: place.path("home/.local/bin"),
             agents: place.path("home/Library/LaunchAgents"),
             config: place.path("config"),
             state: place.path("state"),
             domain: "gui/1".into(),
             default_config: &|| {
+                // At this moment everything else is written, but not in place yet.
+                if self.blocks_runner_list.get() {
+                    let list = place.path("home/Library/LaunchAgents/dev.diwork.runner.plist");
+                    std::fs::create_dir(list).unwrap();
+                }
                 self.defaults.set(self.defaults.get() + 1);
                 default_config("New-Box.example", 12, false)
             },
-            // The first start of a new binary may take seconds on a busy machine.
-            online_within: Duration::from_secs(match self.instead.get() {
-                Some(_) => 6,
-                None => 30,
-            }),
+            online_within: match self.instead.get() {
+                // It has already ended.
+                Some(_) => Duration::ZERO,
+                None => Duration::from_secs(30),
+            },
             launchctl: &|args| self.launchctl(args),
             tell: &|text| *self.told.borrow_mut() += &format!("{text}\n"),
         };
@@ -162,7 +202,7 @@ impl<'a> Launchd<'a> {
     /// The calls that change something.
     fn changes(&self) -> Vec<String> {
         let calls = self.calls.borrow();
-        let changes = calls.iter().filter(|c| !c.starts_with("print "));
+        let changes = calls.iter().filter(|c| !c.starts_with("print"));
         let first_two = |c: &String| {
             let words: Vec<_> = c.split(['/', ' ']).collect();
             format!("{} {}", words[0], words.last().unwrap())
@@ -340,6 +380,10 @@ fn nothing_is_changed_when_something_is_wrong_from_the_start() {
     std::fs::remove_file(&config).unwrap();
     std::fs::write(&config, good).unwrap();
 
+    launchd.disabled.set(Some(RUNNER));
+    refused("launchctl enable gui/1/dev.diwork.runner");
+    launchd.disabled.set(None);
+
     let agents = place.path("home/Library/LaunchAgents");
     std::fs::create_dir_all(&agents).unwrap();
     std::fs::set_permissions(&agents, PermissionsExt::from_mode(0o500)).unwrap();
@@ -394,6 +438,41 @@ fn an_uninstall_that_failed_half_way_can_be_repeated() {
     std::fs::set_permissions(&bin, PermissionsExt::from_mode(0o700)).unwrap();
     launchd.uninstall().unwrap();
     assert_eq!(files(place.path("home")), Vec::<String>::new());
+}
+
+#[test]
+fn it_is_said_when_only_some_files_were_replaced() {
+    let place = Place::new();
+    std::fs::remove_file(place.path("config/runner.toml")).unwrap();
+    let launchd = Launchd::new(&place);
+    launchd.blocks_runner_list.set(true);
+    let error = launchd.install().unwrap_err();
+    assert!(
+        error.contains("some files may already be replaced"),
+        "{error}"
+    );
+    assert!(error.contains("dev.diwork.runner.plist"), "{error}");
+    assert_eq!(launchd.changes(), Vec::<String>::new());
+    let list = place.path("home/Library/LaunchAgents/dev.diwork.runner.plist");
+    std::fs::remove_dir(list).unwrap();
+    launchd.install().unwrap();
+    assert_eq!(files(place.path("home")), INSTALLED);
+}
+
+#[test]
+fn what_a_killed_installation_left_is_removed() {
+    let place = Place::new();
+    let launchd = Launchd::new(&place);
+    launchd.install().unwrap();
+    let mut ended = Command::new("true").spawn().unwrap();
+    ended.wait().unwrap();
+    let left = place.path(&format!("home/.local/bin/.diwork.{}.new", ended.id()));
+    std::fs::write(&left, "").unwrap();
+    launchd.install().unwrap();
+    assert!(!left.exists());
+    std::fs::write(&left, "").unwrap();
+    launchd.uninstall().unwrap();
+    assert!(!left.exists());
 }
 
 #[test]
@@ -466,7 +545,7 @@ fn a_service_starts_a_new_log_when_the_old_one_is_large() {
     // Without a coordinator it has something to say.
     runner.stderr(file.try_clone().unwrap());
     let runner = Client::start_with_stderr(runner, file.into());
-    super::harness::eventually("a new log", || {
+    eventually("a new log", || {
         let text = std::fs::read_to_string(&log).ok()?;
         (text.starts_with("diwork: ") && text.len() < 10_000).then_some(())
     });
