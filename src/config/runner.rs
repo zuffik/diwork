@@ -6,7 +6,7 @@ use std::path::Path;
 use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunnerConfig {
     pub name: String,
     /// `unix` for the local socket, otherwise an address.
@@ -25,6 +25,26 @@ pub struct RunnerConfig {
     pub external: Vec<ExternalRule>,
     /// Where a client on another machine copies files to.
     pub ssh: Option<String>,
+}
+
+/// Shows the names of the variables only.
+impl std::fmt::Debug for RunnerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunnerConfig")
+            .field("name", &self.name)
+            .field("coordinator", &self.coordinator)
+            .field("slots", &self.slots)
+            .field("priority", &self.priority)
+            .field("capabilities", &self.capabilities)
+            .field("setup", &self.setup)
+            .field("nice", &self.nice)
+            .field("env", &self.env.keys().collect::<Vec<_>>())
+            .field("start_on_memory_warning", &self.start_on_memory_warning)
+            .field("max_load_per_core", &self.max_load_per_core)
+            .field("external", &self.external)
+            .field("ssh", &self.ssh)
+            .finish()
+    }
 }
 
 /// A program started outside diwork that takes slots while it runs.

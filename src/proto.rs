@@ -1,0 +1,843 @@
+//! Messages on the socket, one JSON object per line. See `wire` for framing.
+//!
+//! `Request`, `ClientRequest`, `Response` and everything inside them are the
+//! public API: within `api` 1, fields and events are only ever added.
+//! `ToRunner` and `FromRunner` are internal.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::{ExternalRule, Kind, RunnerConfig, TaskSpec};
+
+/// Version of the public API.
+pub const API: u32 = 1;
+/// Version of the protocol between the coordinator and a runner.
+pub const RUNNER_PROTOCOL: u32 = 1;
+
+/// `r-` followed by 8 hex digits.
+pub type RunId = String;
+
+/// What a client sends: a request and the API it was written for.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClientRequest {
+    #[serde(default = "first_api")]
+    pub api: u32,
+    #[serde(flatten)]
+    pub request: Request,
+}
+
+/// A request without `api` was written for the first one, whatever `API` is now.
+fn first_api() -> u32 {
+    1
+}
+
+impl From<Request> for ClientRequest {
+    fn from(request: Request) -> Self {
+        ClientRequest { api: API, request }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Request {
+    Submit(Box<Submit>),
+    /// Answers with the decision a `Submit` would get, without running it.
+    Why(Box<Submit>),
+    Attach {
+        run: RunId,
+        owner: bool,
+    },
+    Status,
+    Subscribe {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        since: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        runner: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        run: Option<RunId>,
+    },
+    Logs {
+        run: RunId,
+        offset: u64,
+        follow: bool,
+    },
+    Cancel {
+        run: RunId,
+    },
+    Drain {
+        runner: String,
+        on: bool,
+    },
+    /// The first message of a runner.
+    RunnerHello(RunnerHello),
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct Submit {
+    /// Name of the machine the command comes from.
+    pub origin: String,
+    pub dir: PathBuf,
+    pub project: String,
+    pub command: String,
+    pub task: TaskSpec,
+    pub env: BTreeMap<String, String>,
+    pub detach: bool,
+    pub force: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_wait_s: Option<u64>,
+}
+
+/// Shows the names of the variables only.
+impl std::fmt::Debug for Submit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Submit")
+            .field("origin", &self.origin)
+            .field("dir", &self.dir)
+            .field("project", &self.project)
+            .field("command", &self.command)
+            .field("task", &self.task)
+            .field("env", &self.env.keys().collect::<Vec<_>>())
+            .field("detach", &self.detach)
+            .field("force", &self.force)
+            .field("max_wait_s", &self.max_wait_s)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunState {
+    Queued,
+    Assigned,
+    Running,
+    Finished,
+    Cancelled,
+    Lost,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunInfo {
+    pub run: RunId,
+    pub project: String,
+    pub dir: PathBuf,
+    pub id: String,
+    pub kind: Kind,
+    pub state: RunState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runner: Option<String>,
+    pub weight: u32,
+    /// RFC 3339 in UTC, like every time here.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub submitted_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting_for: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_s: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunnerInfo {
+    pub name: String,
+    pub online: bool,
+    /// Left out when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub draining: bool,
+    pub slots: u32,
+    pub used: u32,
+    /// Why nothing new starts here, or null.
+    pub blocked: Option<String>,
+    /// Left out when empty.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub capabilities: BTreeSet<String>,
+    pub external: Vec<ExternalInfo>,
+}
+
+/// A program outside diwork that currently takes slots.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExternalInfo {
+    pub name: String,
+    pub slots: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block_from: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub api: u32,
+    /// The last event already reflected here.
+    pub seq: u64,
+    pub runners: Vec<RunnerInfo>,
+    pub runs: Vec<RunInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Event {
+    pub seq: u64,
+    pub ts: String,
+    #[serde(flatten)]
+    pub body: EventBody,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum EventBody {
+    #[serde(rename = "run.queued")]
+    RunQueued(RunEvent),
+    #[serde(rename = "run.assigned")]
+    RunAssigned(RunEvent),
+    #[serde(rename = "run.started")]
+    RunStarted(RunEvent),
+    #[serde(rename = "run.finished")]
+    RunFinished(RunEvent),
+    #[serde(rename = "run.cancelled")]
+    RunCancelled(RunEvent),
+    #[serde(rename = "run.lost")]
+    RunLost(RunEvent),
+    #[serde(rename = "runner.online")]
+    RunnerOnline(RunnerEvent),
+    #[serde(rename = "runner.offline")]
+    RunnerOffline(RunnerEvent),
+    #[serde(rename = "runner.blocked")]
+    RunnerBlocked { runner: String, reason: String },
+    #[serde(rename = "runner.free")]
+    RunnerFree(RunnerEvent),
+    #[serde(rename = "external.started")]
+    ExternalStarted(ExternalEvent),
+    #[serde(rename = "external.stopped")]
+    ExternalStopped(ExternalEvent),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunEvent {
+    pub run: RunId,
+    pub project: String,
+    pub id: String,
+    pub kind: Kind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runner: Option<String>,
+    pub weight: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_s: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunnerEvent {
+    pub runner: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExternalEvent {
+    pub runner: String,
+    pub name: String,
+    pub slots: u32,
+}
+
+/// What the coordinator sends to a client.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Response {
+    Accepted {
+        run: RunId,
+    },
+    Snapshot(Snapshot),
+    Log {
+        offset: u64,
+        next: u64,
+        stream: Stream,
+        data_b64: String,
+    },
+    LogEnd,
+    Run(RunInfo),
+    Why {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        runner: Option<String>,
+        reason: String,
+    },
+    Ok,
+    Error {
+        code: String,
+        message: String,
+    },
+    /// Sent bare: the `type` of an event is its own. Must stay last.
+    #[serde(untagged)]
+    Event(Event),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stream {
+    Out,
+    Err,
+}
+
+/// A piece of the output of a run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LogRecord {
+    pub stream: Stream,
+    pub data_b64: String,
+}
+
+/// Coordinator to runner.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ToRunner {
+    Start {
+        run: RunId,
+        submit: Box<Submit>,
+        weight: u32,
+    },
+    Kill {
+        run: RunId,
+        reason: String,
+    },
+    ReadLog {
+        req: u64,
+        run: RunId,
+        offset: u64,
+        max: u32,
+    },
+}
+
+/// Runner to coordinator, after its `RunnerHello`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FromRunner {
+    State(RunnerReport),
+    Started {
+        run: RunId,
+        at: String,
+    },
+    /// The runner will not start a run it was given.
+    Refused {
+        run: RunId,
+        report: RunnerReport,
+    },
+    Finished {
+        run: RunId,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        duration_s: f64,
+    },
+    LogGrew {
+        run: RunId,
+        len: u64,
+    },
+    LogChunk {
+        req: u64,
+        records: Vec<LogRecord>,
+        next: u64,
+        eof: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunnerHello {
+    pub protocol: u32,
+    pub version: String,
+    pub config: RunnerPublic,
+    pub active: Vec<RunId>,
+    /// Runs that ended while the coordinator was not listening.
+    pub finished: Vec<FinishedRun>,
+}
+
+/// `RunnerConfig` without `env` and `setup`, which stay on the runner.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunnerPublic {
+    pub name: String,
+    pub coordinator: String,
+    pub slots: u32,
+    pub priority: i32,
+    pub capabilities: BTreeSet<String>,
+    pub nice: i32,
+    pub start_on_memory_warning: bool,
+    pub max_load_per_core: f64,
+    pub external: Vec<ExternalRule>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<String>,
+}
+
+impl From<&RunnerConfig> for RunnerPublic {
+    fn from(c: &RunnerConfig) -> Self {
+        RunnerPublic {
+            name: c.name.clone(),
+            coordinator: c.coordinator.clone(),
+            slots: c.slots,
+            priority: c.priority,
+            capabilities: c.capabilities.clone(),
+            nice: c.nice,
+            start_on_memory_warning: c.start_on_memory_warning,
+            max_load_per_core: c.max_load_per_core,
+            external: c.external.clone(),
+            ssh: c.ssh.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FinishedRun {
+    pub run: RunId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub duration_s: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunnerReport {
+    pub external: Vec<ExternalInfo>,
+    /// Slots each active run was seen to take.
+    pub observed: BTreeMap<RunId, u32>,
+    pub pressure: Pressure,
+    pub load_high: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Pressure {
+    Normal,
+    Warning,
+    Critical,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Kind, RunnerConfig, TaskSpec};
+    use serde::de::DeserializeOwned;
+    use serde_json::{Value, json};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::time::Duration;
+
+    const SECRET: &str = "s3cr3t-value";
+
+    fn submit() -> Submit {
+        Submit {
+            origin: "box".into(),
+            dir: "/work/webshop".into(),
+            project: "webshop".into(),
+            command: "make".into(),
+            task: TaskSpec {
+                id: "app".into(),
+                kind: Kind::Build,
+                weight: 4,
+                weight_on: BTreeMap::from([("box".into(), 2)]),
+                needs: BTreeSet::from(["node".into()]),
+                prefer: vec!["box".into()],
+                on: None,
+                locks: vec!["port".into()],
+                timeout: Duration::from_secs(60),
+                keep_children: false,
+                described: true,
+            },
+            env: BTreeMap::from([("TOKEN".into(), SECRET.into())]),
+            detach: false,
+            force: true,
+            max_wait_s: Some(30),
+        }
+    }
+
+    fn runner_config() -> RunnerConfig {
+        RunnerConfig {
+            name: "box".into(),
+            coordinator: "unix".into(),
+            slots: 8,
+            priority: 1,
+            capabilities: BTreeSet::from(["node".into()]),
+            setup: Some("true".into()),
+            nice: 10,
+            env: BTreeMap::from([("TOKEN".into(), SECRET.into())]),
+            start_on_memory_warning: false,
+            max_load_per_core: 1.5,
+            external: Vec::new(),
+            ssh: None,
+        }
+    }
+
+    fn run_info() -> RunInfo {
+        RunInfo {
+            run: "r-91bc".into(),
+            project: "webshop".into(),
+            dir: "/work/webshop".into(),
+            id: "app".into(),
+            kind: Kind::Build,
+            state: RunState::Running,
+            runner: Some("box".into()),
+            weight: 4,
+            submitted_at: String::new(),
+            started_at: Some("2026-01-01T17:35:50Z".into()),
+            waiting_for: None,
+            exit_code: None,
+            duration_s: None,
+            reason: None,
+        }
+    }
+
+    fn run_event() -> RunEvent {
+        RunEvent {
+            run: "r-91bc".into(),
+            project: "webshop".into(),
+            id: "app".into(),
+            kind: Kind::Build,
+            runner: Some("box".into()),
+            weight: 4,
+            exit_code: Some(0),
+            duration_s: Some(253.1),
+        }
+    }
+
+    fn report() -> RunnerReport {
+        RunnerReport {
+            external: vec![ExternalInfo {
+                name: "editor".into(),
+                slots: 3,
+                block_from: Some(4),
+            }],
+            observed: BTreeMap::from([("r-91bc".into(), 4)]),
+            pressure: Pressure::Warning,
+            load_high: true,
+        }
+    }
+
+    fn round_trip<T>(message: T)
+    where
+        T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug,
+    {
+        let line = serde_json::to_string(&message).unwrap();
+        assert!(!line.contains('\n'));
+        let back: T = serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line}"));
+        assert_eq!(back, message, "{line}");
+    }
+
+    #[test]
+    fn snapshot_matches_spec_json() {
+        let spec = json!({
+            "api":1,"type":"snapshot","seq":811,
+            "runners":[{"name":"box","online":true,"slots":8,"used":7,"blocked":null,
+              "external":[{"name":"editor","slots":3}]}],
+            "runs":[
+              {"run":"r-91bc","project":"webshop","dir":"/work/webshop","id":"app","kind":"build",
+               "state":"running","runner":"box","weight":4,"started_at":"2026-01-01T17:35:50Z"},
+              {"run":"r-91bd","project":"game","dir":"/work/game","id":"game-build","kind":"build",
+               "state":"queued","weight":4,"waiting_for":"box: 1 free slot of 4 needed"}]
+        });
+        let message = Response::Snapshot(Snapshot {
+            api: API,
+            seq: 811,
+            runners: vec![RunnerInfo {
+                name: "box".into(),
+                online: true,
+                draining: false,
+                slots: 8,
+                used: 7,
+                blocked: None,
+                capabilities: BTreeSet::new(),
+                external: vec![ExternalInfo {
+                    name: "editor".into(),
+                    slots: 3,
+                    block_from: None,
+                }],
+            }],
+            runs: vec![
+                run_info(),
+                RunInfo {
+                    run: "r-91bd".into(),
+                    project: "game".into(),
+                    dir: "/work/game".into(),
+                    id: "game-build".into(),
+                    state: RunState::Queued,
+                    runner: None,
+                    started_at: None,
+                    waiting_for: Some("box: 1 free slot of 4 needed".into()),
+                    ..run_info()
+                },
+            ],
+        });
+        assert_eq!(serde_json::to_value(&message).unwrap(), spec);
+        assert_eq!(serde_json::from_value::<Response>(spec).unwrap(), message);
+    }
+
+    #[test]
+    fn snapshot_carries_what_the_example_leaves_out() {
+        let runner = RunnerInfo {
+            name: "box".into(),
+            online: true,
+            draining: true,
+            slots: 8,
+            used: 0,
+            blocked: Some("load".into()),
+            capabilities: BTreeSet::from(["node".into()]),
+            external: Vec::new(),
+        };
+        let value = serde_json::to_value(&runner).unwrap();
+        assert_eq!(value["draining"], true);
+        assert_eq!(value["capabilities"], json!(["node"]));
+        assert_eq!(value["blocked"], "load");
+        round_trip(runner);
+
+        let run = RunInfo {
+            submitted_at: "2026-01-01T17:35:00Z".into(),
+            ..run_info()
+        };
+        let value = serde_json::to_value(&run).unwrap();
+        assert_eq!(value["submitted_at"], "2026-01-01T17:35:00Z");
+        round_trip(run);
+    }
+
+    #[test]
+    fn event_matches_spec_json() {
+        let spec = json!({
+            "seq":812,"ts":"2026-01-01T17:40:03Z","type":"run.finished","run":"r-91bc",
+            "project":"webshop","id":"app","kind":"build","runner":"box","weight":4,
+            "exit_code":0,"duration_s":253.1
+        });
+        let event = Event {
+            seq: 812,
+            ts: "2026-01-01T17:40:03Z".into(),
+            body: EventBody::RunFinished(run_event()),
+        };
+        assert_eq!(serde_json::to_value(&event).unwrap(), spec);
+        // The response adds no tag of its own around an event.
+        let response = Response::Event(event);
+        let line = serde_json::to_string(&response).unwrap();
+        assert_eq!(line.matches("\"type\"").count(), 1, "{line}");
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), spec);
+        assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), response);
+    }
+
+    #[test]
+    fn event_types_are_the_dotted_names() {
+        let runner = || RunnerEvent {
+            runner: "box".into(),
+        };
+        let external = || ExternalEvent {
+            runner: "box".into(),
+            name: "editor".into(),
+            slots: 3,
+        };
+        for (body, name) in [
+            (EventBody::RunQueued(run_event()), "run.queued"),
+            (EventBody::RunAssigned(run_event()), "run.assigned"),
+            (EventBody::RunStarted(run_event()), "run.started"),
+            (EventBody::RunFinished(run_event()), "run.finished"),
+            (EventBody::RunCancelled(run_event()), "run.cancelled"),
+            (EventBody::RunLost(run_event()), "run.lost"),
+            (EventBody::RunnerOnline(runner()), "runner.online"),
+            (EventBody::RunnerOffline(runner()), "runner.offline"),
+            (
+                EventBody::RunnerBlocked {
+                    runner: "box".into(),
+                    reason: "load".into(),
+                },
+                "runner.blocked",
+            ),
+            (EventBody::RunnerFree(runner()), "runner.free"),
+            (EventBody::ExternalStarted(external()), "external.started"),
+            (EventBody::ExternalStopped(external()), "external.stopped"),
+        ] {
+            let event = Event {
+                seq: 1,
+                ts: "2026-01-01T00:00:00Z".into(),
+                body,
+            };
+            assert_eq!(serde_json::to_value(&event).unwrap()["type"], name);
+            round_trip(Response::Event(event));
+        }
+    }
+
+    #[test]
+    fn a_request_has_an_optional_api_number() {
+        let subscribe = Request::Subscribe {
+            since: None,
+            project: None,
+            runner: None,
+            run: None,
+        };
+        let spec = json!({"api":1,"type":"subscribe"});
+        let message = ClientRequest::from(subscribe);
+        assert_eq!(serde_json::to_value(&message).unwrap(), spec);
+        assert_eq!(
+            serde_json::from_value::<ClientRequest>(spec).unwrap(),
+            message
+        );
+        let bare: ClientRequest = serde_json::from_str(r#"{"type":"status"}"#).unwrap();
+        assert_eq!(bare, ClientRequest::from(Request::Status));
+        let newer: ClientRequest = serde_json::from_str(r#"{"api":2,"type":"status"}"#).unwrap();
+        assert_eq!(newer.api, 2);
+    }
+
+    #[test]
+    fn every_message_survives_the_wire() {
+        for request in [
+            Request::Submit(Box::new(submit())),
+            Request::Why(Box::new(submit())),
+            Request::Attach {
+                run: "r-1".into(),
+                owner: true,
+            },
+            Request::Status,
+            Request::Subscribe {
+                since: Some(3),
+                project: Some("webshop".into()),
+                runner: Some("box".into()),
+                run: Some("r-1".into()),
+            },
+            Request::Logs {
+                run: "r-1".into(),
+                offset: 7,
+                follow: true,
+            },
+            Request::Cancel { run: "r-1".into() },
+            Request::Drain {
+                runner: "box".into(),
+                on: true,
+            },
+            Request::RunnerHello(RunnerHello {
+                protocol: RUNNER_PROTOCOL,
+                version: "0.1.0".into(),
+                config: RunnerPublic::from(&runner_config()),
+                active: vec!["r-1".into()],
+                finished: vec![FinishedRun {
+                    run: "r-2".into(),
+                    exit_code: None,
+                    reason: Some("time limit".into()),
+                    duration_s: 1.5,
+                }],
+            }),
+        ] {
+            round_trip(ClientRequest::from(request));
+        }
+
+        for response in [
+            Response::Accepted { run: "r-1".into() },
+            Response::Log {
+                offset: 0,
+                next: 9,
+                stream: Stream::Err,
+                data_b64: "aGk=".into(),
+            },
+            Response::LogEnd,
+            Response::Run(run_info()),
+            Response::Why {
+                runner: None,
+                reason: "no runner".into(),
+            },
+            Response::Ok,
+            Response::Error {
+                code: "unknown_run".into(),
+                message: "no such run".into(),
+            },
+        ] {
+            round_trip(response);
+        }
+
+        for message in [
+            ToRunner::Start {
+                run: "r-1".into(),
+                submit: Box::new(submit()),
+                weight: 4,
+            },
+            ToRunner::Kill {
+                run: "r-1".into(),
+                reason: "cancelled".into(),
+            },
+            ToRunner::ReadLog {
+                req: 1,
+                run: "r-1".into(),
+                offset: 0,
+                max: 4096,
+            },
+        ] {
+            round_trip(message);
+        }
+
+        for message in [
+            FromRunner::State(report()),
+            FromRunner::Started {
+                run: "r-1".into(),
+                at: "2026-01-01T00:00:00Z".into(),
+            },
+            FromRunner::Refused {
+                run: "r-1".into(),
+                report: report(),
+            },
+            FromRunner::Finished {
+                run: "r-1".into(),
+                exit_code: Some(1),
+                reason: None,
+                duration_s: 2.0,
+            },
+            FromRunner::LogGrew {
+                run: "r-1".into(),
+                len: 10,
+            },
+            FromRunner::LogChunk {
+                req: 1,
+                records: vec![LogRecord {
+                    stream: Stream::Out,
+                    data_b64: "aGk=".into(),
+                }],
+                next: 10,
+                eof: true,
+            },
+        ] {
+            round_trip(message);
+        }
+    }
+
+    #[test]
+    fn submit_debug_hides_env() {
+        for shown in [
+            format!("{:?}", submit()),
+            format!(
+                "{:#?}",
+                ClientRequest::from(Request::Submit(Box::new(submit())))
+            ),
+            format!(
+                "{:?}",
+                ToRunner::Start {
+                    run: "r-1".into(),
+                    submit: Box::new(submit()),
+                    weight: 1,
+                }
+            ),
+            format!("{:?}", runner_config()),
+        ] {
+            assert!(!shown.contains(SECRET), "{shown}");
+            assert!(shown.contains("TOKEN"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn the_public_runner_config_has_no_env_or_setup() {
+        let value = serde_json::to_value(RunnerPublic::from(&runner_config())).unwrap();
+        assert!(value.get("env").is_none() && value.get("setup").is_none());
+        assert_eq!(value["slots"], 8);
+    }
+
+    #[test]
+    fn unknown_fields_are_ignored() {
+        let request: ClientRequest =
+            serde_json::from_str(r#"{"type":"cancel","run":"r-1","later":[1]}"#).unwrap();
+        assert_eq!(request.request, Request::Cancel { run: "r-1".into() });
+        let event: Response = serde_json::from_str(
+            r#"{"seq":1,"ts":"t","type":"runner.online","runner":"box","later":{}}"#,
+        )
+        .unwrap();
+        assert!(matches!(event, Response::Event(_)), "{event:?}");
+    }
+}
