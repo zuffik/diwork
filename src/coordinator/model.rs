@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::proto::{
     Event, ExternalInfo, FinishedRun, Pressure, RunEvent, RunId, RunInfo, RunState, RunnerHello,
-    RunnerPublic, RunnerReport, Submit, ToRunner,
+    RunnerInfo, RunnerPublic, RunnerReport, Submit, ToRunner,
 };
-use crate::scheduler::{Queued, RunnerView, guard};
+use crate::scheduler::{Active, Queued, RunnerView, guard, used};
 
 #[derive(Debug, Clone)]
 pub struct Timing {
@@ -82,7 +82,7 @@ pub enum Input {
 pub enum Effect {
     /// A message to a connected runner, by name.
     ToRunner(String, ToRunner),
-    Emit(Event),
+    Emit(Box<Event>),
     Persist(RunId),
     PersistRunner(String),
 }
@@ -116,8 +116,8 @@ impl RunRecord {
             project: self.submit.project.clone(),
             dir: self.submit.dir.clone(),
             id: self.submit.task.id.clone(),
-            kind: self.submit.task.kind,
-            state: self.state,
+            kind: self.submit.task.kind.clone(),
+            state: self.state.clone(),
             runner: self.runner.clone(),
             // Only the state knows.
             runner_offline: false,
@@ -175,11 +175,11 @@ impl Run {
     }
 
     pub fn is_active_on(&self, runner: &str) -> bool {
-        is_active(self.record.state) && self.record.runner.as_deref() == Some(runner)
+        self.record.state.is_active() && self.record.runner.as_deref() == Some(runner)
     }
 
     pub fn weight(&self) -> u32 {
-        match is_active(self.record.state) {
+        match self.record.state.is_active() {
             true => self.record.weight.max(self.observed),
             false => self.record.weight,
         }
@@ -198,10 +198,13 @@ impl Run {
         RunEvent {
             run: info.run,
             project: info.project,
+            dir: info.dir,
             id: info.id,
             kind: info.kind,
             runner: info.runner,
             weight: info.weight,
+            submitted_at: info.submitted_at,
+            started_at: info.started_at,
             exit_code: info.exit_code,
             duration_s: info.duration_s,
             waiting_for: info.waiting_for,
@@ -263,6 +266,20 @@ impl Runner {
         &self.record.config.name
     }
 
+    pub fn info(&self, active: &[Active]) -> RunnerInfo {
+        let view = self.view();
+        RunnerInfo {
+            online: self.online,
+            draining: view.draining,
+            slots: view.slots,
+            used: used(&view, active),
+            blocked: self.blocked.clone(),
+            name: view.name,
+            capabilities: view.capabilities,
+            external: view.external,
+        }
+    }
+
     pub fn view(&self) -> RunnerView {
         let config = &self.record.config;
         RunnerView {
@@ -290,14 +307,6 @@ impl Runner {
         let known = self.online && self.reported;
         known.then(|| guard(&self.view())).flatten().map(Into::into)
     }
-}
-
-pub fn is_active(state: RunState) -> bool {
-    matches!(state, RunState::Assigned | RunState::Running)
-}
-
-pub fn is_over(state: RunState) -> bool {
-    !is_active(state) && state != RunState::Queued
 }
 
 /// Zero when the clock was set back.

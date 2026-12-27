@@ -122,9 +122,11 @@ impl Conn {
             match serde_json::from_value(value) {
                 Ok(message) => return Some(Ok(message)),
                 Err(_) => match kind.as_deref() {
-                    None | Some("log" | "log_end" | "run" | "error") => {
-                        return Some(Err(Damaged));
-                    }
+                    None
+                    | Some(
+                        "accepted" | "snapshot" | "log" | "log_end" | "run" | "why" | "ok"
+                        | "error",
+                    ) => return Some(Err(Damaged)),
                     // Something newer.
                     Some(_) => {}
                 },
@@ -157,14 +159,14 @@ impl Conn {
         }
     }
 
-    /// Sends a request that has a single answer.
+    /// Sends a request that has a single answer. One that cannot be read is an
+    /// error, as no other will come.
     pub async fn ask(&mut self, request: Request) -> io::Result<Response> {
         self.send(request).await?;
-        match self.next().await {
-            Some(Ok(message)) => Ok(message),
-            Some(Err(Damaged)) => Err(io::Error::other("the answer cannot be read")),
-            None => Err(io::Error::other("the coordinator closed the connection")),
-        }
+        let closed = || io::Error::other("the coordinator closed the connection");
+        let line = self.next_line().await.ok_or_else(closed)?;
+        let unreadable = |_| io::Error::other("the answer of the coordinator cannot be read");
+        serde_json::from_slice(&line).map_err(unreadable)
     }
 }
 

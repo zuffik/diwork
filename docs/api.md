@@ -149,45 +149,67 @@ The last three are final. An `assigned` run can go back to `queued`.
 {"api":1,"type":"subscribe"}
 ```
 
-First comes a snapshot like the one above, then every change as it happens, with
-nothing missing in between. There is no need to ask again and again.
+First comes a snapshot like the one above, then an event for every change as it
+happens. A program that applies the events to the snapshot has at any time what a new
+snapshot would say, with the few exceptions in
+[What events do not tell](#what-events-do-not-tell). There is no need to ask again and
+again.
 
 All events have `seq`, `ts` (when it happened) and `type`.
 
 ### Runs
 
-All of them have `run`, `project`, `id`, `kind` and `weight`, and the other fields with
-the same meaning as in the snapshot when they apply.
+Each of them has all that a snapshot has about the run, except for `state`, which
+follows from the type of the event, and `runner_offline`, see
+[Runners](#runners). So replace what you know about the run: a field that is not there
+no longer applies.
+
+| Event | `state` |
+|---|---|
+| `run.queued` | `queued` |
+| `run.assigned` | `assigned` |
+| `run.started` | `running` |
+| `run.finished` | `finished` |
+| `run.cancelled` | `cancelled` |
+| `run.lost` | `lost` |
+
+**Do not expect every state in turn.** A run can end from any state that is not final,
+so `run.finished` can come without `run.started`, for example when the runner was away
+in between. `run.assigned` and `run.queued` can alternate.
 
 `run.queued`: a run waits. It is sent again when the reason in `waiting_for` changes, at
 most every 5 seconds for one run. It may also mean that a runner gave the run back,
-which is then in `runner`; the run waits again and belongs to no runner.
+which is then in `runner`. The run waits again and belongs to no runner: this is the only
+event in which `runner` is not the runner of the run.
 
 ```json event
 {"seq":812,"ts":"2026-01-01T17:36:10Z","type":"run.queued","run":"r-0c5e77a1",
- "project":"game","id":"build","kind":"build","weight":4,
- "waiting_for":"mac: waiting for editor to close"}
+ "project":"game","dir":"/work/game","id":"build","kind":"build","weight":4,
+ "submitted_at":"2026-01-01T17:36:10Z","waiting_for":"mac: waiting for editor to close"}
 ```
 
 `run.assigned`: it got a runner. Its slots are taken from now on.
 
 ```json event
 {"seq":813,"ts":"2026-01-01T17:38:00Z","type":"run.assigned","run":"r-0c5e77a1",
- "project":"game","id":"build","kind":"build","runner":"mac","weight":4}
+ "project":"game","dir":"/work/game","id":"build","kind":"build","runner":"mac","weight":4,
+ "submitted_at":"2026-01-01T17:36:10Z"}
 ```
 
 `run.started`: the command runs.
 
 ```json event
 {"seq":814,"ts":"2026-01-01T17:38:00Z","type":"run.started","run":"r-0c5e77a1",
- "project":"game","id":"build","kind":"build","runner":"mac","weight":4}
+ "project":"game","dir":"/work/game","id":"build","kind":"build","runner":"mac","weight":4,
+ "submitted_at":"2026-01-01T17:36:10Z","started_at":"2026-01-01T17:38:00Z"}
 ```
 
 `run.finished`: the command ended by itself.
 
 ```json event
 {"seq":815,"ts":"2026-01-01T17:40:03Z","type":"run.finished","run":"r-91bc04d2",
- "project":"shop","id":"ios","kind":"build","runner":"mac","weight":4,
+ "project":"shop","dir":"/work/shop","id":"ios","kind":"build","runner":"mac","weight":4,
+ "submitted_at":"2026-01-01T17:35:48Z","started_at":"2026-01-01T17:35:50Z",
  "exit_code":0,"duration_s":253.1}
 ```
 
@@ -195,7 +217,8 @@ which is then in `runner`; the run waits again and belongs to no runner.
 
 ```json event
 {"seq":816,"ts":"2026-01-01T17:41:00Z","type":"run.cancelled","run":"r-0c5e77a1",
- "project":"game","id":"build","kind":"build","runner":"mac","weight":4,
+ "project":"game","dir":"/work/game","id":"build","kind":"build","runner":"mac","weight":4,
+ "submitted_at":"2026-01-01T17:36:10Z","started_at":"2026-01-01T17:38:00Z",
  "duration_s":180.0,"reason":"timeout"}
 ```
 
@@ -203,23 +226,32 @@ which is then in `runner`; the run waits again and belongs to no runner.
 
 ```json event
 {"seq":817,"ts":"2026-01-01T17:42:00Z","type":"run.lost","run":"r-5d20aa3f",
- "project":"shop","id":"unit","kind":"test","runner":"mac","weight":1,
+ "project":"shop","dir":"/work/shop","id":"unit","kind":"test","runner":"mac","weight":1,
+ "submitted_at":"2026-01-01T17:41:10Z","started_at":"2026-01-01T17:41:10Z",
  "reason":"mac came back without it"}
 ```
 
 ### Runners
 
-`runner.online` and `runner.offline`: it has connected, or is no longer connected. Its
-runs stay assigned to it while it is away. After `runner.offline`, what was known about
-`blocked` no longer holds; if it still does, `runner.blocked` follows.
+`runner.online`: a runner has connected, perhaps for the first time, or with other
+settings. The event has all that a snapshot has about it (its name is in `runner`).
+Replace what you knew.
 
 ```json event
-{"seq":818,"ts":"2026-01-01T17:43:00Z","type":"runner.online","runner":"mac"}
+{"seq":818,"ts":"2026-01-01T17:43:00Z","type":"runner.online","runner":"mac",
+ "slots":8,"used":3,"blocked":null,"capabilities":["node","xcode"],
+ "external":[{"name":"editor","slots":3,"block_from":4}]}
 ```
+
+`runner.offline`: it is no longer connected. `blocked` is null from now on; if there is
+still a reason, `runner.blocked` follows.
 
 ```json event
 {"seq":819,"ts":"2026-01-01T17:44:00Z","type":"runner.offline","runner":"mac"}
 ```
+
+Its runs stay assigned to it while it is away. `runner_offline` of every run that is
+`assigned` or `running` is true from `runner.offline` to `runner.online` of its runner.
 
 `runner.blocked`: nothing new starts there, or the reason has changed. The `reason` is
 the new value of `blocked` in the snapshot.
@@ -235,29 +267,48 @@ the new value of `blocked` in the snapshot.
 {"seq":821,"ts":"2026-01-01T17:46:00Z","type":"runner.free","runner":"mac"}
 ```
 
-### Programs outside of diwork
-
-`external.started`: such a program takes slots now. It is sent again when their number
-changes.
+`runner.draining` and `runner.resumed`: `draining` is true, or false again. An event
+`runner.blocked` or `runner.free` follows when that changes `blocked` too.
 
 ```json event
-{"seq":822,"ts":"2026-01-01T17:47:00Z","type":"external.started","runner":"mac",
- "name":"editor","slots":3}
+{"seq":822,"ts":"2026-01-01T17:46:30Z","type":"runner.draining","runner":"mac"}
+```
+
+```json event
+{"seq":823,"ts":"2026-01-01T17:46:40Z","type":"runner.resumed","runner":"mac"}
+```
+
+### Programs outside of diwork
+
+`external.started`: such a program takes slots now. It is sent again when `slots` or
+`block_from` changes; there is only one program of each name on a runner.
+
+```json event
+{"seq":824,"ts":"2026-01-01T17:47:00Z","type":"external.started","runner":"mac",
+ "name":"editor","slots":3,"block_from":4}
 ```
 
 `external.stopped`: it no longer takes any.
 
 ```json event
-{"seq":823,"ts":"2026-01-01T17:48:00Z","type":"external.stopped","runner":"mac",
- "name":"editor","slots":3}
+{"seq":825,"ts":"2026-01-01T17:48:00Z","type":"external.stopped","runner":"mac",
+ "name":"editor","slots":3,"block_from":4}
 ```
 
 ### What events do not tell
 
-Events have no `dir`, `used`, `slots` or `capabilities`, and a run that takes more slots
-than expected causes none. When you need these, ask for `status` on another connection
-after an event. Compare `seq`: a snapshot with a lower one than your last event is older
-than what you already know.
+This is the whole list:
+
+- `used` has no event of its own. It is the sum of `slots` of the programs on the runner
+  and `weight` of its runs that are `assigned` or `running`.
+- A run that is seen to take more slots than expected gets a higher `weight`, and may get
+  a lower one again. No event says so, and `used` changes with it. The next event of the
+  run has the `weight` of that moment.
+- An ended run disappears from snapshots after a minute. Nothing says so: forget it when
+  you like.
+
+If you need the exact numbers, ask for `status` on another connection. Compare `seq`: a
+snapshot with a lower one than your last event is older than what you already know.
 
 ### Less than everything
 
@@ -276,8 +327,13 @@ have to match.
 {"api":1,"type":"subscribe","run":"r-91bc04d2"}
 ```
 
-With `project` or `run`, nothing comes about runners and programs. With `runner`, a run
-is left out as long as it has no runner.
+With `project` or `run`, the snapshot has no runners, and of the events about runners
+and programs only `runner.online` and `runner.offline` come. They are there for
+`runner_offline` of your runs, and come for every runner.
+
+With `runner`, everything is about that runner only, and a run is left out as long as it
+has no runner. **When `run.queued` comes there, the runner has given the run back: drop
+it.** What happens to it later does not come, unless it returns to this runner.
 
 ### Coming back: `seq` and `since`
 
@@ -288,7 +344,7 @@ When the connection has ended, connect again and send the highest `seq` that you
 seen, from an event or from a snapshot:
 
 ```json request
-{"api":1,"type":"subscribe","since":823}
+{"api":1,"type":"subscribe","since":825}
 ```
 
 - If all later events are still known, only they come, without a snapshot. If there
@@ -400,7 +456,9 @@ Without `detach`, this connection **owns** the run: when it closes, the run is
 cancelled. After `accepted`, the run is followed on it to its end. These messages may
 come:
 
-`run`, whenever something about the run changes, with the same fields as in a snapshot:
+`run`, when something about the run has changed, with the same fields as in a snapshot.
+It always has the latest state, not each one in turn: when much happens at once, states
+are skipped, and a final one may follow any other, also as the very first:
 
 ```json response
 {"type":"run","run":"r-91bc04d2","project":"shop","dir":"/work/shop","id":"ios",

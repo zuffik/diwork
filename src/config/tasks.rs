@@ -6,12 +6,12 @@ use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
 use globset::Glob;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 const PROJECT_FILE: &str = "diwork.toml";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Test,
@@ -20,22 +20,38 @@ pub enum Kind {
     Check,
     #[default]
     Other,
+    /// Of a later version, as it came in a message or from the store. Neither a
+    /// configuration nor a new run may have it.
+    #[serde(untagged)]
+    Unknown(String),
 }
 
 impl Kind {
-    pub fn name(self) -> &'static str {
+    pub fn name(&self) -> &str {
         match self {
             Kind::Test => "test",
             Kind::E2e => "e2e",
             Kind::Build => "build",
             Kind::Check => "check",
             Kind::Other => "other",
+            Kind::Unknown(name) => name,
         }
     }
 
-    pub fn default_weight(self) -> u32 {
+    /// Reads one that this version knows.
+    fn known<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Kind>, D::Error> {
+        match Option::deserialize(d)? {
+            Some(Kind::Unknown(name)) => {
+                let known = &["test", "e2e", "build", "check", "other"];
+                Err(serde::de::Error::unknown_variant(&name, known))
+            }
+            kind => Ok(kind),
+        }
+    }
+
+    pub fn default_weight(&self) -> u32 {
         match self {
-            Kind::Test | Kind::Other => 1,
+            Kind::Test | Kind::Other | Kind::Unknown(_) => 1,
             Kind::E2e | Kind::Check => 2,
             Kind::Build => 4,
         }
@@ -46,6 +62,7 @@ impl Kind {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Overrides {
     pub id: Option<String>,
+    #[serde(default, deserialize_with = "Kind::known")]
     pub kind: Option<Kind>,
     pub weight: Option<u32>,
     pub needs: Vec<String>,
@@ -120,6 +137,7 @@ struct CopyFile {
 struct TaskFile {
     #[serde(rename = "match")]
     pattern: Option<String>,
+    #[serde(default, deserialize_with = "Kind::known")]
     kind: Option<Kind>,
     weight: Option<u32>,
     #[serde(default)]
@@ -197,7 +215,11 @@ pub fn resolve(
         (None, None) => first_word(command)?,
     };
     let file = task.map(|t| &t.file);
-    let kind = o.kind.or(file.and_then(|f| f.kind)).unwrap_or_default();
+    let kind = o
+        .kind
+        .clone()
+        .or(file.and_then(|f| f.kind.clone()))
+        .unwrap_or_default();
     let weight = o
         .weight
         .or(file.and_then(|f| f.weight))
@@ -381,7 +403,7 @@ mod tests {
     #[test]
     fn kinds_have_their_default_weights() {
         let weights = [Kind::Test, Kind::E2e, Kind::Build, Kind::Check, Kind::Other]
-            .map(Kind::default_weight);
+            .map(|kind| kind.default_weight());
         assert_eq!(weights, [1, 2, 4, 2, 1]);
     }
 

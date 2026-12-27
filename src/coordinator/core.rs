@@ -10,12 +10,12 @@ use std::time::{Duration, SystemTime};
 use anyhow::bail;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use super::model::{Effect, Input, Timing, is_over};
+use super::model::{Effect, Input, Timing};
 use super::state::State;
 use super::store::{Damaged, Store};
 use crate::proto::{
-    Event, EventBody, FinishedRun, FromRunner, LogRecord, RunEvent, RunId, RunInfo, RunnerHello,
-    Snapshot, Submit, ToRunner,
+    Event, EventBody, FinishedRun, FromRunner, LogRecord, RunEvent, RunId, RunInfo, RunnerEvent,
+    RunnerHello, RunnerOnline, Snapshot, Submit, ToRunner,
 };
 
 /// Events kept for `since`.
@@ -125,7 +125,8 @@ impl Filter {
             && self.runner.as_deref().is_none_or(|r| Some(r) == runner)
     }
 
-    /// Who asked for a run or a project hears nothing about the runners.
+    /// Who asked for a run or a project hears about the runners only whether they
+    /// are there.
     fn wants_runner(&self, runner: &str) -> bool {
         self.run.is_none()
             && self.project.is_none()
@@ -134,9 +135,14 @@ impl Filter {
 
     fn wants(&self, event: &Event) -> bool {
         match &event.body {
-            EventBody::RunnerOnline(e) | EventBody::RunnerOffline(e) | EventBody::RunnerFree(e) => {
-                self.wants_runner(&e.runner)
+            // It also says something about the runs of the runner.
+            EventBody::RunnerOnline(RunnerOnline { runner, .. })
+            | EventBody::RunnerOffline(RunnerEvent { runner }) => {
+                self.runner.as_deref().is_none_or(|r| r == runner)
             }
+            EventBody::RunnerFree(e)
+            | EventBody::RunnerDraining(e)
+            | EventBody::RunnerResumed(e) => self.wants_runner(&e.runner),
             EventBody::RunnerBlocked { runner, .. } => self.wants_runner(runner),
             EventBody::ExternalStarted(e) | EventBody::ExternalStopped(e) => {
                 self.wants_runner(&e.runner)
@@ -335,7 +341,7 @@ impl Core {
     /// Whether the run was still going.
     pub fn cancel(&self, run: &str) -> Result<Result<bool, Missing>, Stopped> {
         let mut inner = self.lock()?;
-        let going = inner.info(run)?.map(|info| !is_over(info.state));
+        let going = inner.info(run)?.map(|info| !info.state.is_over());
         if going == Ok(true) {
             inner.apply(Input::Cancel(run.into()))?;
         }
@@ -441,14 +447,16 @@ impl Inner {
                     if let Some(e) = run_event(&event.body) {
                         changed.insert(e.run.clone());
                     }
-                    if let EventBody::RunnerOnline(e) | EventBody::RunnerOffline(e) = &event.body {
+                    if let EventBody::RunnerOnline(RunnerOnline { runner, .. })
+                    | EventBody::RunnerOffline(RunnerEvent { runner }) = &event.body
+                    {
                         let on_it = |p: &watch::Sender<Progress>| {
-                            p.borrow().info.runner.as_ref() == Some(&e.runner)
+                            p.borrow().info.runner.as_ref() == Some(runner)
                         };
                         let followed = self.followed.iter().filter(|(_, p)| on_it(p));
                         changed.extend(followed.map(|(run, _)| run.clone()));
                     }
-                    self.publish(Arc::new(event));
+                    self.publish(event.into());
                 }
                 Effect::Persist(run) => {
                     changed.insert(run);
@@ -460,7 +468,7 @@ impl Inner {
             let Some(info) = self.state.info(&run) else {
                 continue;
             };
-            if is_over(info.state) {
+            if info.state.is_over() {
                 self.owners.remove(&run);
             }
             if let Some(progress) = self.followed.get(&run) {
@@ -567,7 +575,7 @@ impl Conn {
         let owned = inner
             .state
             .record(run)
-            .is_some_and(|(r, _)| !r.submit.detach && !is_over(r.state));
+            .is_some_and(|(r, _)| !r.submit.detach && !r.state.is_over());
         if owned {
             inner.owners.insert(run.into(), self.id);
             inner.apply(Input::OwnerBack(run.into()))?;

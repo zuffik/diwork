@@ -876,7 +876,8 @@ fn a_blocked_runner_says_so_and_says_when_it_is_over() {
         runner: "box".into(),
         on,
     };
-    assert_eq!(events(&sim.apply(drain(true))), ["runner.blocked"]);
+    let started = events(&sim.apply(drain(true)));
+    assert_eq!(started, ["runner.draining", "runner.blocked"]);
     let run = sim.submit(submit("app", 1));
     assert_eq!(sim.state_of(&run), RunState::Queued);
     sim.apply(drain(false));
@@ -1093,6 +1094,325 @@ async fn filters_by_project_runner_and_run() {
     }
 }
 
+/// What an app knows that has a snapshot and applies events to it, as docs/api.md
+/// says. Runs and runners by name.
+#[derive(Clone, Debug, PartialEq)]
+struct App {
+    runners: BTreeMap<String, Value>,
+    runs: BTreeMap<String, Value>,
+}
+
+impl App {
+    fn new(snapshot: &Snapshot) -> App {
+        let snapshot = serde_json::to_value(snapshot).unwrap();
+        let by = |list: &str, key: &str| {
+            let list = snapshot[list].as_array().unwrap().iter();
+            list.map(|v| (v[key].as_str().unwrap().to_string(), v.clone()))
+                .collect()
+        };
+        App {
+            runners: by("runners", "name"),
+            runs: by("runs", "run"),
+        }
+    }
+
+    fn apply(&mut self, event: &Event) {
+        let mut event = serde_json::to_value(event).unwrap();
+        let fields = event.as_object_mut().unwrap();
+        let kind = fields.remove("type").unwrap();
+        fields.remove("seq");
+        fields.remove("ts");
+        let kind = kind.as_str().unwrap();
+        if let Some(state) = kind.strip_prefix("run.") {
+            let state = if state == "started" { "running" } else { state };
+            fields.insert("state".into(), json!(state));
+            if state == "queued" {
+                fields.remove("runner");
+            }
+            // All of it is new, also what is not there any more.
+            self.runs
+                .insert(event["run"].as_str().unwrap().into(), event);
+        } else {
+            let runner = fields.remove("runner").unwrap();
+            let name = runner.as_str().unwrap();
+            if kind == "runner.online" {
+                fields.insert("name".into(), runner.clone());
+                fields.insert("online".into(), json!(true));
+                self.runners.insert(name.into(), event);
+            } else {
+                self.about_runner(name, kind, &event);
+            }
+        }
+        for run in self.runs.values_mut() {
+            let active = run["state"] == "assigned" || run["state"] == "running";
+            let runner = run["runner"].as_str().and_then(|r| self.runners.get(r));
+            let run = run.as_object_mut().unwrap();
+            run.remove("runner_offline");
+            if active && runner.is_none_or(|r| r["online"] == false) {
+                run.insert("runner_offline".into(), json!(true));
+            }
+        }
+        for (name, runner) in &mut self.runners {
+            let sum = |list: Vec<&Value>, key: &str| -> u64 {
+                list.iter().map(|v| v[key].as_u64().unwrap()).sum()
+            };
+            let on_it = |r: &&Value| {
+                r["runner"] == **name && (r["state"] == "assigned" || r["state"] == "running")
+            };
+            let runs = self.runs.values().filter(on_it).collect();
+            let programs = runner["external"].as_array().unwrap().iter().collect();
+            runner["used"] = json!(sum(runs, "weight") + sum(programs, "slots"));
+        }
+    }
+
+    fn about_runner(&mut self, name: &str, kind: &str, event: &Value) {
+        let runner = self.runners.get_mut(name).unwrap().as_object_mut().unwrap();
+        match kind {
+            "runner.offline" => {
+                runner.insert("online".into(), json!(false));
+                runner.insert("blocked".into(), Value::Null);
+            }
+            "runner.blocked" => {
+                runner.insert("blocked".into(), event["reason"].clone());
+            }
+            "runner.free" => {
+                runner.insert("blocked".into(), Value::Null);
+            }
+            "runner.draining" => {
+                runner.insert("draining".into(), json!(true));
+            }
+            "runner.resumed" => {
+                runner.remove("draining");
+            }
+            _ => {
+                let programs = runner["external"].as_array_mut().unwrap();
+                programs.retain(|p| p["name"] != event["name"]);
+                if kind == "external.started" {
+                    programs.push(event.clone());
+                    programs.sort_by_key(|p| p["name"].to_string());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_snapshot_and_events_give_the_next_snapshot() {
+    let mut sim = Sim::new();
+    let mut app = App::new(&sim.state.snapshot());
+    let mut seen = BTreeSet::new();
+    let mut check = |sim: &Sim, what: &str, effects: Vec<Effect>| {
+        for effect in effects {
+            if let Effect::Emit(event) = effect {
+                seen.insert(kind(&event));
+                app.apply(&event);
+            }
+        }
+        assert_eq!(app, App::new(&sim.state.snapshot()), "{what}");
+    };
+    let up = |hello| Input::RunnerUp(hello);
+    let submit_as = |id: &str, submit| Input::Submitted {
+        run: id.into(),
+        submit: Box::new(submit),
+    };
+    let report = |external: &[(&str, u32, Option<u32>)], pressure| Input::Report {
+        runner: "box".into(),
+        report: RunnerReport {
+            external: external
+                .iter()
+                .map(|(name, slots, block_from)| ExternalInfo {
+                    name: name.to_string(),
+                    slots: *slots,
+                    block_from: *block_from,
+                })
+                .collect(),
+            pressure,
+            ..calm()
+        },
+    };
+    let finished = |run: &str, code, reason: Option<&str>| Input::Finished {
+        runner: "box".into(),
+        ended: FinishedRun {
+            reason: reason.map(Into::into),
+            ..ended(run, code)
+        },
+    };
+    let drain = |on| Input::Drain {
+        runner: "box".into(),
+        on,
+    };
+    let started = |run: &str| Input::Started {
+        runner: "box".into(),
+        run: run.into(),
+        at: "2026-01-01T00:00:00Z".into(),
+    };
+    let mut bigger = hello("box", 12);
+    bigger.config.capabilities = ["node".into()].into();
+    let active = |hello: &RunnerHello, runs: &[&str]| RunnerHello {
+        active: runs.iter().map(|r| r.to_string()).collect(),
+        ..hello.clone()
+    };
+    use Pressure::*;
+    for (what, input) in [
+        ("waits for a runner", submit_as("a", submit("a", 4))),
+        ("a new runner", up(hello("box", 8))),
+        ("its first report", report(&[], Normal)),
+        ("starts", started("a")),
+        ("a program", report(&[("editor", 1, None)], Normal)),
+        ("blocks", report(&[("editor", 1, Some(2))], Normal)),
+        ("more slots", report(&[("editor", 2, Some(2))], Normal)),
+        ("has to wait", submit_as("b", submit("b", 2))),
+        ("low memory", report(&[("editor", 2, Some(2))], Critical)),
+        ("drained", drain(true)),
+        ("away", Input::RunnerDown("box".into())),
+        ("back, but another", up(active(&bigger, &["a"]))),
+        ("resumed", drain(false)),
+        (
+            "two of one name",
+            report(&[("game", 1, None), ("game", 2, Some(9))], Normal),
+        ),
+        ("one of them", report(&[("game", 1, None)], Normal)),
+        (
+            "given back",
+            Input::Refused {
+                runner: "box".into(),
+                run: "b".into(),
+                report: calm(),
+            },
+        ),
+        ("ended", finished("a", Some(1), Some("something"))),
+        ("cancelled", Input::Cancel("b".into())),
+        ("another", submit_as("c", submit("c", 1))),
+        ("ends without a start", finished("c", Some(0), None)),
+        ("one more", submit_as("d", submit("d", 1))),
+        ("starts too", started("d")),
+        ("away again", Input::RunnerDown("box".into())),
+        ("comes back without it", up(hello("box", 8))),
+    ] {
+        let effects = sim.apply(input);
+        check(&sim, what, effects);
+    }
+    // Nothing was left out.
+    let all = [
+        "external.started",
+        "external.stopped",
+        "run.assigned",
+        "run.cancelled",
+        "run.finished",
+        "run.lost",
+        "run.queued",
+        "run.started",
+        "runner.blocked",
+        "runner.draining",
+        "runner.free",
+        "runner.offline",
+        "runner.online",
+        "runner.resumed",
+    ];
+    assert!(seen.iter().eq(&all), "{seen:?}");
+}
+
+#[tokio::test]
+async fn whoever_follows_a_project_hears_whether_its_runner_is_there() {
+    let dir = state_dir();
+    let _coordinator = Coordinator::start(dir.path()).await;
+    let filter = |project: Option<&str>, runner: Option<&str>, run: Option<&str>| {
+        ClientRequest::from(Request::Subscribe {
+            since: None,
+            project: project.map(Into::into),
+            runner: runner.map(Into::into),
+            run: run.map(Into::into),
+        })
+    };
+    let mut hears = Vec::new();
+    for (request, expected) in [
+        (filter(Some("app"), None, None), true),
+        (filter(None, None, Some("r-00000000")), true),
+        (filter(Some("app"), Some("box"), None), true),
+        (filter(Some("app"), Some("attic"), None), false),
+        (filter(None, Some("attic"), None), false),
+    ] {
+        let mut peer = Peer::connect(dir.path()).await;
+        peer.send(&request).await;
+        peer.recv::<Value>().await;
+        hears.push((peer, expected));
+    }
+    let boxed = box_with_8(dir.path()).await;
+    let drain = Request::Drain {
+        runner: "box".into(),
+        on: true,
+    };
+    ask(dir.path(), drain).await;
+    drop(boxed);
+    for (mut peer, expected) in hears {
+        if expected {
+            for kind in ["runner.online", "runner.offline"] {
+                assert_eq!(peer.recv::<Value>().await["type"], kind);
+            }
+        }
+        peer.silent().await;
+    }
+}
+
+#[tokio::test]
+async fn a_state_of_a_later_version_is_neither_ended_nor_free() {
+    let dir = state_dir();
+    let coordinator = Coordinator::start(dir.path()).await;
+    let mut first = box_with_8(dir.path()).await;
+    let (_c, held) = submitted(dir.path(), submit("held", 8)).await;
+    first.start().await;
+    first.started(&held).await;
+    until_state(dir.path(), &held, RunState::Running).await;
+    let (_c, next) = submitted(dir.path(), submit("next", 1)).await;
+    coordinator.stop().await;
+    let db = rusqlite::Connection::open(dir.path().join("diwork.db")).unwrap();
+    let sql = "UPDATE runs SET record = replace(replace(record, '\"running\"', '\"syncing\"'),
+               '\"other\"', '\"deploy\"') WHERE run = ?";
+    assert_eq!(db.execute(sql, [&held]).unwrap(), 1);
+    drop(db);
+
+    let _coordinator = Coordinator::start(dir.path()).await;
+    let shown = |status: Value| {
+        let run = status["runs"][0].clone();
+        (run["state"].clone(), run["kind"].clone())
+    };
+    let status = async || {
+        let mut peer = Peer::connect(dir.path()).await;
+        peer.send(&json!({"type": "status"})).await;
+        peer.recv::<Value>().await
+    };
+    let later = (json!("syncing"), json!("deploy"));
+    assert_eq!(shown(status().await), later);
+    let hello = RunnerHello {
+        active: vec![held.clone()],
+        ..hello("box", 8)
+    };
+    let mut second = runner(dir.path(), hello).await;
+    second.silent().await;
+    let now = status().await;
+    assert_eq!(now["runners"][0]["used"], 8);
+    // The runner says that it is going, so that is known now.
+    assert_eq!(now["runs"][0]["state"], "running");
+    second.finished(&held, Some(0), None).await;
+    assert_eq!(second.start().await.0, next);
+}
+
+#[tokio::test]
+async fn an_unknown_kind_cannot_be_submitted() {
+    let dir = state_dir();
+    let _coordinator = Coordinator::start(dir.path()).await;
+    for request in ["submit", "why"] {
+        let mut message = serde_json::to_value(submit("app", 1)).unwrap();
+        message["type"] = json!(request);
+        message["task"]["kind"] = json!("deploy");
+        let mut peer = Peer::connect(dir.path()).await;
+        peer.send(&message).await;
+        assert_eq!(peer.recv::<Value>().await["code"], "bad_request");
+        assert!(peer.next::<Value>().await.is_none());
+    }
+    assert!(status(dir.path()).await.runs.is_empty());
+}
+
 // --- restarts and outages ------------------------------------------------
 
 #[tokio::test]
@@ -1135,7 +1455,7 @@ async fn restart_keeps_queue_and_running_runs() {
     let _coordinator = Coordinator::start_with(dir.path(), timing).await;
     let after = status(dir.path()).await;
     let order = |s: &Snapshot| -> Vec<_> {
-        let state = |r: &RunInfo| (r.run.clone(), r.state);
+        let state = |r: &RunInfo| (r.run.clone(), r.state.clone());
         s.runs.iter().map(state).collect()
     };
     assert_eq!(order(&after), order(&before));
@@ -1441,13 +1761,13 @@ async fn a_damaged_run_harms_nobody_else() {
     let coordinator = Coordinator::start(dir.path()).await;
     let now = status(dir.path()).await;
     assert!(now.runners.is_empty());
-    let shown: Vec<_> = now.runs.iter().map(|r| (&r.run, r.state)).collect();
-    let lost = RunState::Lost;
+    let shown: Vec<_> = now.runs.iter().map(|r| (&r.run, &r.state)).collect();
+    let lost = &RunState::Lost;
     let expected = [
         (&running, lost),
         (&no_env, lost),
         (&garbage, lost),
-        (&good, RunState::Queued),
+        (&good, &RunState::Queued),
     ];
     assert_eq!(shown, expected);
     // What can still be read is kept.

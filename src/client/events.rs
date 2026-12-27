@@ -92,6 +92,8 @@ fn render(event: &Event) -> String {
         RunnerOffline(e) => ("runner.offline", e.runner.clone()),
         RunnerBlocked { runner, reason } => ("runner.blocked", format!("{runner}{DOT}{reason}")),
         RunnerFree(e) => ("runner.free", e.runner.clone()),
+        RunnerDraining(e) => ("runner.draining", e.runner.clone()),
+        RunnerResumed(e) => ("runner.resumed", e.runner.clone()),
         ExternalStarted(e) => ("external.started", external(e)),
         ExternalStopped(e) => ("external.stopped", external(e)),
     };
@@ -108,7 +110,7 @@ fn run(e: &RunEvent) -> String {
         (None, Some(s)) => Some(format!("after {}", took(s))),
         (None, None) => None,
     };
-    let task = task(&e.project, &e.id, e.kind, &e.weight.to_string());
+    let task = task(&e.project, &e.id, &e.kind, &e.weight.to_string());
     let parts = [
         e.runner.clone(),
         end,
@@ -146,7 +148,7 @@ mod tests {
 
     #[test]
     fn a_line_says_what_happened_and_why() {
-        let run = json!({"run": "r-91bc", "project": "shop", "id": "ios", "kind": "build",
+        let run = json!({"run": "r-91bc", "project": "shop", "dir": "/work/shop", "id": "ios", "kind": "build",
                          "weight": 4});
         let r = "r-91bc  shop ios (build, 4)";
         for (kind, fields, expected) in [

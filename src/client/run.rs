@@ -518,16 +518,18 @@ impl Follower {
                 }
                 _ => return Heard::Gap,
             },
-            Response::Run(info) => match info.state {
-                RunState::Queued | RunState::Assigned | RunState::Running => self.going(info),
-                // Not the last word: its output waits for the runner.
-                _ if info.runner_offline && self.what == Follow::Output => {
-                    self.ended = Some(Box::new(info.clone()));
-                    self.going(info);
-                }
-                _ if self.incomplete => return Heard::End(End::Incomplete(Box::new(info))),
-                _ => return Heard::End(End::Over(Box::new(info))),
-            },
+            Response::Run(info) if !info.state.is_over() => self.going(info),
+            // Not the last word: its output waits for the runner.
+            Response::Run(info) if info.runner_offline && self.what == Follow::Output => {
+                self.ended = Some(Box::new(info.clone()));
+                self.going(info);
+            }
+            Response::Run(info) => {
+                return Heard::End(match self.incomplete {
+                    true => End::Incomplete(Box::new(info)),
+                    false => End::Over(Box::new(info)),
+                });
+            }
             // The result still follows.
             Response::Error { code, .. } if code == "log" && self.what == Follow::End => {}
             Response::Error { code, message } if code == "log" => {
@@ -914,6 +916,18 @@ mod tests {
             assert_eq!(end, End::Unknown(why.into()), "{first:?}");
             assert_eq!(asked, [offset]);
         }
+    }
+
+    #[tokio::test]
+    async fn a_state_of_a_later_version_is_not_the_end() {
+        let line = |state: RunState, code| {
+            serde_json::to_string(&Response::Run(info(state, code, None))).unwrap()
+        };
+        let syncing = line(RunState::Unknown("syncing".into()), None);
+        let end = line(RunState::Finished, Some(3));
+        let (end, asked) = after(&[&syncing, &end], vec![]).await;
+        assert_eq!(verdict("r-1", end, None), (3, None));
+        assert!(asked.is_empty());
     }
 
     #[tokio::test]

@@ -8,7 +8,6 @@ use tokio::sync::watch;
 use tokio::time::timeout;
 
 use super::core::{Core, Offline, Progress, Stopped};
-use super::model::is_over;
 use super::server::error;
 use crate::proto::{Response, RunInfo, RunState};
 use crate::runner::runlog::{INCOMPLETE, len_in_log};
@@ -44,15 +43,16 @@ pub async fn follow(
     let answers_within = core.restart_grace().map_err(closed)?;
     loop {
         let now = progress.borrow_and_update().clone();
-        let over = is_over(now.info.state);
+        let over = now.info.state.is_over();
         if mode == Mode::Attach && !over && shown.as_ref() != Some(&now.info) {
             send(w, &Response::Run(now.info.clone())).await?;
             shown = Some(now.info.clone());
         }
 
-        let runner = match now.info.state {
+        let runner = match &now.info.state {
             // It has written nothing yet.
             RunState::Queued | RunState::Assigned => None,
+            RunState::Unknown(_) if now.info.started_at.is_none() => None,
             _ => now.info.runner.as_deref().filter(|_| readable),
         };
         let news = over || now.len > next || read_from != Some(now.generation);

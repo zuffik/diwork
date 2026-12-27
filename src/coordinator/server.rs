@@ -20,6 +20,7 @@ use super::core::{Conn, Core, Filter, First, Missing};
 use super::logs::{Mode, closed, follow};
 use super::state::Timing;
 use super::store::Store;
+use crate::config::Kind;
 use crate::paths;
 use crate::proto::{
     API, ClientRequest, FromRunner, RUNNER_PROTOCOL, Request, Response, RunnerHello, Submit,
@@ -284,9 +285,14 @@ fn parse(message: Value) -> Result<Request, Box<Refusal>> {
             return Err(Box::new(Refusal { answer, outdated }));
         }
     }
+    // One that is only to be shown may be newer, one that is to run may not.
+    let is_known = |request: &Request| match request {
+        Request::Submit(s) | Request::Why(s) => !matches!(s.task.kind, Kind::Unknown(_)),
+        _ => true,
+    };
     match serde_json::from_value::<ClientRequest>(message) {
-        Ok(message) => Ok(message.request),
-        Err(_) => {
+        Ok(message) if is_known(&message.request) => Ok(message.request),
+        _ => {
             let message = "not a request that this coordinator understands";
             Err(refuse(error("bad_request", message)))
         }

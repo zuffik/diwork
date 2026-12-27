@@ -133,7 +133,7 @@ impl std::fmt::Debug for Submit {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunState {
     Queued,
@@ -142,6 +142,27 @@ pub enum RunState {
     Finished,
     Cancelled,
     Lost,
+    /// Of a later version, as it came. The run counts as active.
+    #[serde(untagged)]
+    Unknown(String),
+}
+
+impl RunState {
+    /// Whether it has been given to a runner and has not ended.
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self,
+            RunState::Assigned | RunState::Running | RunState::Unknown(_)
+        )
+    }
+
+    /// Whether nothing more can happen to it.
+    pub fn is_over(&self) -> bool {
+        matches!(
+            self,
+            RunState::Finished | RunState::Cancelled | RunState::Lost
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -233,13 +254,17 @@ pub enum EventBody {
     #[serde(rename = "run.lost")]
     RunLost(RunEvent),
     #[serde(rename = "runner.online")]
-    RunnerOnline(RunnerEvent),
+    RunnerOnline(RunnerOnline),
     #[serde(rename = "runner.offline")]
     RunnerOffline(RunnerEvent),
     #[serde(rename = "runner.blocked")]
     RunnerBlocked { runner: String, reason: String },
     #[serde(rename = "runner.free")]
     RunnerFree(RunnerEvent),
+    #[serde(rename = "runner.draining")]
+    RunnerDraining(RunnerEvent),
+    #[serde(rename = "runner.resumed")]
+    RunnerResumed(RunnerEvent),
     #[serde(rename = "external.started")]
     ExternalStarted(ExternalEvent),
     #[serde(rename = "external.stopped")]
@@ -250,12 +275,17 @@ pub enum EventBody {
 pub struct RunEvent {
     pub run: RunId,
     pub project: String,
+    pub dir: PathBuf,
     pub id: String,
     pub kind: Kind,
     /// In `run.queued`: the runner that gave the run back.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runner: Option<String>,
     pub weight: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub submitted_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -273,11 +303,27 @@ pub struct RunnerEvent {
     pub runner: String,
 }
 
+/// All that a snapshot has about the runner, as of this event.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunnerOnline {
+    pub runner: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub draining: bool,
+    pub slots: u32,
+    pub used: u32,
+    pub blocked: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub capabilities: BTreeSet<String>,
+    pub external: Vec<ExternalInfo>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExternalEvent {
     pub runner: String,
     pub name: String,
     pub slots: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block_from: Option<u32>,
 }
 
 /// What the coordinator sends to a client.
@@ -534,6 +580,9 @@ mod tests {
         RunEvent {
             run: "r-91bc".into(),
             project: "webshop".into(),
+            dir: "/work/webshop".into(),
+            submitted_at: String::new(),
+            started_at: None,
             id: "app".into(),
             kind: Kind::Build,
             runner: Some("box".into()),
@@ -649,8 +698,8 @@ mod tests {
     fn event_matches_spec_json() {
         let spec = json!({
             "seq":812,"ts":"2026-01-01T17:40:03Z","type":"run.finished","run":"r-91bc",
-            "project":"webshop","id":"app","kind":"build","runner":"box","weight":4,
-            "exit_code":0,"duration_s":253.1
+            "project":"webshop","dir":"/work/webshop","id":"app","kind":"build","runner":"box",
+            "weight":4,"exit_code":0,"duration_s":253.1
         });
         let event = Event {
             seq: 812,
@@ -704,6 +753,16 @@ mod tests {
             runner: "box".into(),
             name: "editor".into(),
             slots: 3,
+            block_from: Some(4),
+        };
+        let online = RunnerOnline {
+            runner: "box".into(),
+            draining: true,
+            slots: 8,
+            used: 3,
+            blocked: None,
+            capabilities: BTreeSet::from(["node".into()]),
+            external: report().external,
         };
         for (body, name) in [
             (EventBody::RunQueued(run_event()), "run.queued"),
@@ -712,7 +771,7 @@ mod tests {
             (EventBody::RunFinished(run_event()), "run.finished"),
             (EventBody::RunCancelled(run_event()), "run.cancelled"),
             (EventBody::RunLost(run_event()), "run.lost"),
-            (EventBody::RunnerOnline(runner()), "runner.online"),
+            (EventBody::RunnerOnline(online), "runner.online"),
             (EventBody::RunnerOffline(runner()), "runner.offline"),
             (
                 EventBody::RunnerBlocked {
@@ -722,6 +781,8 @@ mod tests {
                 "runner.blocked",
             ),
             (EventBody::RunnerFree(runner()), "runner.free"),
+            (EventBody::RunnerDraining(runner()), "runner.draining"),
+            (EventBody::RunnerResumed(runner()), "runner.resumed"),
             (EventBody::ExternalStarted(external()), "external.started"),
             (EventBody::ExternalStopped(external()), "external.stopped"),
         ] {
@@ -959,9 +1020,23 @@ mod tests {
             serde_json::from_str(r#"{"type":"cancel","run":"r-1","later":[1]}"#).unwrap();
         assert_eq!(request.request, Request::Cancel { run: "r-1".into() });
         let event: Response = serde_json::from_str(
-            r#"{"seq":1,"ts":"t","type":"runner.online","runner":"box","later":{}}"#,
+            r#"{"seq":1,"ts":"t","type":"runner.free","runner":"box","later":{}}"#,
         )
         .unwrap();
         assert!(matches!(event, Response::Event(_)), "{event:?}");
+    }
+
+    #[test]
+    fn unknown_states_and_kinds_keep_their_text() {
+        let mut value = serde_json::to_value(run_info()).unwrap();
+        value["state"] = json!("syncing");
+        value["kind"] = json!("deploy");
+        let run: RunInfo = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(run.state, RunState::Unknown("syncing".into()));
+        assert!(run.state.is_active() && !run.state.is_over());
+        assert_eq!(run.kind.name(), "deploy");
+        assert_eq!(serde_json::to_value(run).unwrap(), value);
+        value["state"] = json!(7);
+        assert!(serde_json::from_value::<RunInfo>(value).is_err());
     }
 }

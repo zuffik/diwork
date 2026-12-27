@@ -5,12 +5,12 @@ use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
 
 pub use super::model::{Effect, Env, Input, RunRecord, RunnerRecord, Timing};
-use super::model::{Run, Runner, is_active, is_over, queued, rfc3339, since};
+use super::model::{Run, Runner, queued, rfc3339, since};
 use crate::proto::{
     API, Event, EventBody, ExternalEvent, ExternalInfo, FinishedRun, RunEvent, RunId, RunInfo,
-    RunState, RunnerEvent, RunnerHello, RunnerInfo, RunnerReport, Snapshot, Submit, ToRunner,
+    RunState, RunnerEvent, RunnerHello, RunnerOnline, RunnerReport, Snapshot, Submit, ToRunner,
 };
-use crate::scheduler::{Active, Outcome, Queued, RunnerView, decide, used};
+use crate::scheduler::{Active, Outcome, Queued, RunnerView, decide};
 
 /// The longest pause before a runner is given a run again that it keeps refusing.
 const MAX_RETRY_S: u64 = 30;
@@ -55,7 +55,7 @@ impl State {
         state.next_order = next_order;
         let owner_due = now + state.timing.restart_grace;
         for (record, env) in runs {
-            let owned = !record.submit.detach && !is_over(record.state);
+            let owned = !record.submit.detach && !record.state.is_over();
             state.runs.push(Run {
                 owner_due: owned.then_some(owner_due),
                 ..Run::new(record, env)
@@ -105,6 +105,14 @@ impl State {
                 {
                     r.record.draining = on;
                     self.effects.push(Effect::PersistRunner(runner.clone()));
+                    let event = RunnerEvent {
+                        runner: runner.clone(),
+                    };
+                    let body = match on {
+                        true => EventBody::RunnerDraining(event),
+                        false => EventBody::RunnerResumed(event),
+                    };
+                    self.emit(body, now);
                     self.refresh_blocked(&runner, now);
                 }
             }
@@ -120,23 +128,10 @@ impl State {
 
     pub fn snapshot(&self) -> Snapshot {
         let active = self.active();
-        let runner = |r: &Runner| {
-            let view = r.view();
-            RunnerInfo {
-                online: r.online,
-                draining: view.draining,
-                slots: view.slots,
-                used: used(&view, &active),
-                blocked: r.blocked.clone(),
-                name: view.name,
-                capabilities: view.capabilities,
-                external: view.external,
-            }
-        };
         Snapshot {
             api: API,
             seq: self.seq,
-            runners: self.runners.values().map(runner).collect(),
+            runners: self.runners.values().map(|r| r.info(&active)).collect(),
             runs: self.runs.iter().map(|r| self.info_of(r)).collect(),
         }
     }
@@ -148,7 +143,7 @@ impl State {
     fn info_of(&self, run: &Run) -> RunInfo {
         let mut info = run.info();
         let runner = info.runner.as_ref().and_then(|r| self.runners.get(r));
-        info.runner_offline = is_active(info.state) && !runner.is_some_and(|r| r.online);
+        info.runner_offline = info.state.is_active() && !runner.is_some_and(|r| r.online);
         info
     }
 
@@ -205,9 +200,12 @@ impl State {
         let Some(i) = self.find(run) else { return };
         let run = &mut self.runs[i];
         run.owner_due = None;
-        match run.record.state {
-            RunState::Queued => self.end(i, RunState::Cancelled, Some(reason.into()), now),
-            RunState::Assigned | RunState::Running if run.record.cancel.is_none() => {
+        let state = &run.record.state;
+        // An unknown state may be one before it has a runner.
+        let waits = *state == RunState::Queued || run.record.runner.is_none();
+        match state.is_over() {
+            false if waits => self.end(i, RunState::Cancelled, Some(reason.into()), now),
+            false if run.record.cancel.is_none() => {
                 run.record.cancel = Some(reason.into());
                 self.effects.push(Effect::Persist(run.record.run.clone()));
                 self.kill(i);
@@ -230,16 +228,24 @@ impl State {
                 self.runners.insert(name.clone(), runner);
             }
         }
+        self.effects.push(Effect::PersistRunner(name.clone()));
+        let active = self.active();
         if let Some(runner) = self.runners.get_mut(&name) {
             runner.online = true;
             runner.reported = false;
             runner.outdated = None;
+            let info = runner.info(&active);
+            let event = RunnerOnline {
+                runner: info.name,
+                draining: info.draining,
+                slots: info.slots,
+                used: info.used,
+                blocked: info.blocked,
+                capabilities: info.capabilities,
+                external: info.external,
+            };
+            self.emit(EventBody::RunnerOnline(event), now);
         }
-        self.effects.push(Effect::PersistRunner(name.clone()));
-        let event = RunnerEvent {
-            runner: name.clone(),
-        };
-        self.emit(EventBody::RunnerOnline(event), now);
         self.refresh_blocked(&name, now);
 
         for ended in hello.finished {
@@ -251,8 +257,10 @@ impl State {
             match self.active_on(run, &name) {
                 Some(i) => {
                     // The message that it started may have been lost.
-                    if self.runs[i].record.state == RunState::Assigned {
-                        self.running(i, rfc3339(now), now);
+                    let record = &self.runs[i].record;
+                    if record.state != RunState::Running {
+                        let at = record.started_at.clone();
+                        self.running(i, at.unwrap_or_else(|| rfc3339(now)), now);
                     }
                     self.kill(i);
                 }
@@ -286,7 +294,8 @@ impl State {
         self.refresh_blocked(name, now);
     }
 
-    fn report(&mut self, name: &str, report: RunnerReport, now: SystemTime) {
+    fn report(&mut self, name: &str, mut report: RunnerReport, now: SystemTime) {
+        report.external = by_name(report.external);
         let Some(runner) = self.runners.get_mut(name).filter(|r| r.online) else {
             return;
         };
@@ -301,6 +310,7 @@ impl State {
             runner: name.into(),
             name: e.name.clone(),
             slots: e.slots,
+            block_from: e.block_from,
         };
         for gone in &before {
             if !report.external.iter().any(|e| e.name == gone.name) {
@@ -318,7 +328,7 @@ impl State {
         let Some(i) = self.active_on(run, runner) else {
             return self.kill_stray(runner, run);
         };
-        if self.runs[i].record.state == RunState::Assigned {
+        if self.runs[i].record.state != RunState::Running {
             self.running(i, at, now);
         }
     }
@@ -331,7 +341,7 @@ impl State {
         if let Some(reason) = self.runs[i].record.cancel.clone() {
             return self.end(i, RunState::Cancelled, Some(reason), now);
         }
-        if self.runs[i].record.state == RunState::Running {
+        if self.runs[i].record.state != RunState::Assigned {
             // Its environment is gone, so it cannot be started again.
             let reason = format!("{name} refused it after it had started");
             return self.end(i, RunState::Lost, Some(reason), now);
@@ -507,7 +517,7 @@ impl State {
         let run = &mut self.runs[i];
         // The weight it really took, as long as it still counts as active.
         run.record.weight = run.weight();
-        run.record.state = state;
+        run.record.state = state.clone();
         run.record.reason = reason;
         run.record.ended = Some(now);
         run.env = None;
@@ -565,11 +575,11 @@ impl State {
 
     fn emit(&mut self, body: EventBody, now: SystemTime) {
         self.seq += 1;
-        self.effects.push(Effect::Emit(Event {
+        self.effects.push(Effect::Emit(Box::new(Event {
             seq: self.seq,
             ts: rfc3339(now),
             body,
-        }));
+        })));
     }
 
     // --- looking things up ---
@@ -601,7 +611,7 @@ impl State {
     fn active(&self) -> Vec<Active> {
         let active = |r: &Run| {
             let record = &r.record;
-            is_active(record.state).then(|| Active {
+            record.state.is_active().then(|| Active {
                 run: record.run.clone(),
                 runner: record.runner.clone().unwrap_or_default(),
                 origin: record.submit.origin.clone(),
@@ -612,6 +622,23 @@ impl State {
         };
         self.runs.iter().filter_map(active).collect()
     }
+}
+
+/// Two rules may have the same name. Outside of the runner they are one program, as
+/// whoever follows the events could not tell them apart.
+fn by_name(programs: Vec<ExternalInfo>) -> Vec<ExternalInfo> {
+    let mut all: Vec<ExternalInfo> = Vec::new();
+    for program in programs {
+        match all.iter_mut().find(|e| e.name == program.name) {
+            Some(same) => {
+                same.slots = same.slots.saturating_add(program.slots);
+                let limits = [same.block_from, program.block_from];
+                same.block_from = limits.into_iter().flatten().min();
+            }
+            None => all.push(program),
+        }
+    }
+    all
 }
 
 fn impossible(reason: &str) -> String {

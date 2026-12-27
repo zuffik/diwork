@@ -68,6 +68,67 @@ fn status_json_keeps_what_this_version_does_not_know() {
     assert_eq!(client.read("out"), format!("{line}\n").as_bytes());
 }
 
+/// Answers one client with this line, and keeps the connection.
+fn answered(place: &Place, args: &[&str], line: &str) -> Ended {
+    let socket = place.path("state/diwork.sock");
+    let _ = std::fs::remove_file(&socket);
+    let listener = UnixListener::bind(socket).unwrap();
+    let client = place.client(args);
+    let mut stream = accept(&listener);
+    request(&stream);
+    writeln!(stream, "{line}").unwrap();
+    client.end()
+}
+
+#[test]
+fn what_a_later_version_adds_is_shown_as_it_is() {
+    let place = Place::new();
+    let snapshot = json!({
+        "type": "snapshot", "api": 1, "seq": 1, "new": [],
+        "runners": [{"name": "box", "online": true, "slots": 8, "used": 4, "blocked": null,
+                     "external": [], "new": 1}],
+        "runs": [
+            {"run": "r-aaaaaaaa", "project": "shop", "dir": "/work/shop", "id": "web",
+             "kind": "deploy", "state": "syncing", "runner": "box", "weight": 4, "new": {}},
+            {"run": "r-bbbbbbbb", "project": "game", "dir": "/work/game", "id": "all",
+             "kind": "build", "state": "held", "weight": 2, "waiting_for": "somebody"}],
+    });
+    let snapshot = snapshot.to_string();
+    let status = answered(&place, &["status"], &snapshot);
+    let expected = "box  4/8   shop web (deploy, syncing) 4\n\
+                    held       game all (build, 2) · somebody\n";
+    assert_eq!((status.code, status.out()), (Some(0), expected));
+    let list = answered(&place, &["runner", "list"], &snapshot);
+    assert_eq!((list.code, list.out()), (Some(0), "box  online  4/8\n"));
+    // It has looked for it, so the snapshot was understood.
+    let prefix = answered(&place, &["cancel", "r-c"], &snapshot);
+    prefix.failed_with("r-c is not the beginning");
+}
+
+#[test]
+fn an_answer_that_cannot_be_read_is_125() {
+    let place = Place::new();
+    for args in [
+        &["status"][..],
+        &["status", "--json"],
+        &["runner", "list"],
+        &["runner", "drain", "box"],
+        &["cancel", "r-00000000"],
+        &["cancel", "r-0"],
+        &["logs", "r-00000000"],
+    ] {
+        for line in [r#"{"type":"snapshot","runs":7}"#, "{nonsense", "7"] {
+            let ended = answered(&place, args, line);
+            // --json passes on what it does not understand.
+            if args.contains(&"--json") && line.contains("snapshot") {
+                assert_eq!(ended.code, Some(0));
+            } else {
+                ended.failed_with("diwork: ");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_drained_runner_starts_nothing_until_it_is_resumed() {
     let place = Place::running();
@@ -298,10 +359,10 @@ fn events_go_on_from_the_last_one_and_skip_what_they_cannot_read() {
     let lines = place.client(["events"]);
     let mut stream = accept(&listener);
     request(&stream);
-    let known = r#"{"seq":9,"ts":"x","type":"runner.online","runner":"box","new":1}"#;
+    let known = r#"{"seq":9,"ts":"x","type":"runner.offline","runner":"box","new":1}"#;
     write!(stream, "{snapshot}\n{{nonsense\n{news}\n{known}\n").unwrap();
     lines.until_out("box\n");
-    assert_eq!(lines.read("out"), b"x  runner.online     box\n");
+    assert_eq!(lines.read("out"), b"x  runner.offline    box\n");
 }
 
 #[test]

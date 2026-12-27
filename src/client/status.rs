@@ -69,11 +69,19 @@ pub fn render_status(s: &Snapshot, now: SystemTime) -> String {
     if s.runners.is_empty() {
         lines.push(("no runner".into(), "none has ever connected".into()));
     }
-    for run in s.runs.iter().filter(|r| r.state == RunState::Queued) {
-        let task = task(&run.project, &run.id, run.kind, &run.weight.to_string());
+    let elsewhere = |r: &&RunInfo| !r.state.is_over() && !s.runners.iter().any(|x| is_on(r, x));
+    for run in s.runs.iter().filter(elsewhere) {
+        let state = match &run.state {
+            // Shown as it is.
+            RunState::Unknown(state) => state,
+            RunState::Queued => WAITING,
+            // Its runner is not known.
+            _ => "running",
+        };
+        let task = task(&run.project, &run.id, &run.kind, &run.weight.to_string());
         let reason = run.waiting_for.iter().cloned();
         let parts: Vec<_> = [task].into_iter().chain(reason).collect();
-        lines.push((WAITING.into(), parts.join(DOT)));
+        lines.push((state.into(), parts.join(DOT)));
     }
     let lefts = width(lines.iter().map(|(left, _)| left.as_str()).chain([WAITING]));
     let line = |(left, right): &(String, String)| plain(&format!("{left:lefts$}   {right}"));
@@ -103,8 +111,7 @@ fn render_runners(s: &Snapshot) -> String {
 }
 
 fn is_on(run: &RunInfo, runner: &RunnerInfo) -> bool {
-    let active = matches!(run.state, RunState::Assigned | RunState::Running);
-    active && run.runner.as_ref() == Some(&runner.name)
+    run.state.is_active() && run.runner.as_ref() == Some(&runner.name)
 }
 
 /// Why nothing new starts there, apart from the slots.
@@ -125,12 +132,17 @@ fn running(run: &RunInfo, now: SystemTime) -> String {
         Some(Err(_)) => "running".into(),
         None => "starting".into(),
     };
-    let task = task(&run.project, &run.id, run.kind, &detail);
+    // Shown as it is.
+    let detail = match &run.state {
+        RunState::Unknown(state) => state,
+        _ => &detail,
+    };
+    let task = task(&run.project, &run.id, &run.kind, detail);
     format!("{task} {}", run.weight)
 }
 
 /// `shop ios (build, 4)`
-pub(super) fn task(project: &str, id: &str, kind: Kind, detail: &str) -> String {
+pub(super) fn task(project: &str, id: &str, kind: &Kind, detail: &str) -> String {
     format!("{project} {id} ({}, {detail})", kind.name())
 }
 
