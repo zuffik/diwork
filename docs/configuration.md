@@ -358,11 +358,11 @@ diwork: running inside r-91bc02aa, no slots of its own
   latest, also with `keep_children = true`. What the inner command leaves behind ends with
   it, but diwork looks only every 2 seconds: something that a very short command left may
   stay until the outer run ends.
-- A signal that a script sends to its whole process group, as with `kill 0`, reaches the
-  inner command twice, because the inner `diwork` passes it on as well.
 - That is different for a program that is not part of the run but has its `DIWORK_RUN`: a
   `shared` one, or one that has detached itself unseen. While the run is active, a command
   that such a program starts with `diwork` runs inside of it too, but does not end with it.
+- A signal that a script sends to its whole process group, as with `kill 0`, reaches the
+  inner command twice, because the inner `diwork` passes it on as well.
 - `diwork status` and `diwork logs` show only the outer run, whose output has everything.
 - `--detach` puts the command into the queue as usual. Do not wait for it inside of the
   outer run. `--max-wait` has no effect inside, as nothing waits.
