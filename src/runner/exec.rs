@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::pin;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -47,7 +48,8 @@ pub struct Exit {
 }
 
 pub struct Running {
-    /// The main process, which also gives its number to the process group.
+    /// The main process, which also gives its number to its session and process
+    /// group.
     pub pid: i32,
     pub start: u64,
     /// Ends the run for the reason sent.
@@ -57,7 +59,7 @@ pub struct Running {
 
 /// Runs the command of `s` in its directory. `env` is added to the variables of
 /// `s` and wins over them; nothing else is inherited. `grew` gets the length of
-/// the log whenever it grows. Processes get `grace` between SIGTERM and SIGKILL.
+/// the log whenever it grows and is closed right before the run is done. Processes get `grace` between SIGTERM and SIGKILL.
 #[allow(clippy::too_many_arguments)]
 pub async fn spawn(
     s: &Submit,
@@ -77,16 +79,22 @@ pub async fn spawn(
     });
     command.current_dir(&s.dir);
     command.env_clear().envs(&s.env).envs(env);
-    command.process_group(0);
-    unsafe { command.pre_exec(move || set_limits(nice)) };
+    let prepare = move || {
+        // A new session also has a process group of its own, but no terminal.
+        if unsafe { libc::setsid() } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        set_limits(nice)
+    };
+    unsafe { command.pre_exec(prepare) };
 
     // All that can fail is done before the command starts.
     let mut child_ended = signal(SignalKind::child())?;
     let (child, out, err) = start(command).map_err(|e| {
-        if s.dir.is_dir() {
-            return e;
-        }
-        let message = format!("{} is not a directory", s.dir.display());
+        let message = match s.dir.is_dir() {
+            true => format!("cannot start bash: {e}"),
+            false => format!("{} is not a directory", s.dir.display()),
+        };
         io::Error::new(e.kind(), message)
     })?;
     let started = Instant::now();
@@ -119,8 +127,7 @@ pub async fn spawn(
         let mut out = Pipe::new(out);
         let mut err = Pipe::new(err);
         let mut log = Log {
-            writer: Some(log),
-            grew,
+            open: Some((log, grew)),
             failure: None,
         };
         let (mut exit, all_read) = {
@@ -136,8 +143,7 @@ pub async fn spawn(
             all_read = all_read || timeout(READ_REST, copy).await.is_ok();
             (exit, all_read)
         };
-        // Closes the file.
-        log.writer = None;
+        log.open = None;
         exit.reason = join(exit.reason, log.failure.take());
         // Nobody may be interested any more.
         let _ = exited.send(exit);
@@ -195,7 +201,11 @@ async fn end_run(
     grace: Duration,
 ) -> Exit {
     let mut duration = started.elapsed();
-    let mut left = 0;
+    // Kept children are nobody's concern.
+    let mut left = Left {
+        is_all: true,
+        ..Left::default()
+    };
     if killed.is_some() || !keep_children {
         let others = main.others().await;
         // The command may have ended by itself in the meantime.
@@ -209,7 +219,11 @@ async fn end_run(
     if killed.is_some() {
         duration = started.elapsed();
     }
-    let left = (left > 0).then(|| format!("{left} of its processes could not be ended"));
+    let unsure = "it is not known whether all its processes ended";
+    let unsure = (!left.is_all).then(|| unsure.to_string());
+    let count = left.processes.len();
+    let left = (count > 0).then(|| format!("{count} of its processes could not be ended"));
+    let left = join(left, unsure);
     // Only now, because until then nobody else can get its number.
     let (code, unknown) = match main.child.wait() {
         Ok(status) => (Some(exit_code(status)), None),
@@ -231,6 +245,21 @@ fn join(a: Option<String>, b: Option<String>) -> Option<String> {
     match (a, b) {
         (Some(a), Some(b)) => Some(format!("{a}; {b}")),
         (a, b) => a.or(b),
+    }
+}
+
+/// The living processes of a run except the main one.
+#[derive(Default)]
+struct Left {
+    /// Pid and start time.
+    processes: Vec<(i32, u64)>,
+    /// False when there may be more, because the system or `Owned` failed to say.
+    is_all: bool,
+}
+
+impl Left {
+    fn is_nothing(&self) -> bool {
+        self.is_all && self.processes.is_empty()
     }
 }
 
@@ -277,55 +306,55 @@ impl Main {
         }
     }
 
-    /// The living processes of the run except the main one. None when the
-    /// system does not say.
-    async fn others(&self) -> Option<Vec<(i32, u64)>> {
+    async fn others(&self) -> Left {
         let (main, owned) = (self.pid, self.owned.clone());
         let look = move || {
-            let mut found = procs::group(main)?;
-            found.extend(owned());
-            found.sort();
-            found.dedup();
-            found.retain(|&(pid, start)| pid != main && may_signal(pid) && is_same(pid, start));
-            Some(found)
+            let group = procs::group(main);
+            let known = catch_unwind(AssertUnwindSafe(|| owned()));
+            let is_all = group.is_some() && known.is_ok();
+            let mut processes = group.unwrap_or_default();
+            processes.extend(known.unwrap_or_default());
+            processes.sort();
+            processes.dedup();
+            processes.retain(|&(pid, start)| pid != main && may_signal(pid) && is_same(pid, start));
+            Left { processes, is_all }
         };
-        tokio::task::spawn_blocking(look).await.ok()?
+        let look = tokio::task::spawn_blocking(look).await;
+        look.unwrap_or_default()
     }
 
-    /// Ends all processes of the run, `others` among them. Returns how many are
-    /// still there.
-    async fn end_all(&self, others: Option<Vec<(i32, u64)>>, grace: Duration) -> usize {
-        if self.has_ended() && others.as_ref().is_some_and(Vec::is_empty) {
-            return 0;
+    /// Ends all processes of the run, `others` among them. Returns what is still
+    /// there.
+    async fn end_all(&self, others: Left, grace: Duration) -> Left {
+        if self.has_ended() && others.is_nothing() {
+            return others;
         }
         // What starts from now on may be cleaning up, so it gets no SIGTERM.
-        self.signal(SIGTERM, &others.unwrap_or_default());
+        self.signal(SIGTERM, &others.processes);
         let gone = async {
             loop {
                 sleep(LOOK_EVERY).await;
-                if self.has_ended() && self.others().await.is_some_and(|o| o.is_empty()) {
-                    return;
+                if self.has_ended() {
+                    let others = self.others().await;
+                    if others.is_nothing() {
+                        return others;
+                    }
                 }
             }
         };
-        if timeout(grace, gone).await.is_ok() {
-            return 0;
+        if let Ok(nothing) = timeout(grace, gone).await {
+            return nothing;
         }
 
         let begin = Instant::now();
         loop {
             // Again each time, for those that started in between.
             let others = self.others().await;
-            let ended = self.has_ended();
-            if ended && others.as_ref().is_some_and(Vec::is_empty) {
-                return 0;
-            }
-            let others = others.unwrap_or_default();
             // Without its main process ended, a run is not over.
-            if ended && begin.elapsed() > KILL_PATIENCE {
-                return others.len();
+            if self.has_ended() && (others.is_nothing() || begin.elapsed() > KILL_PATIENCE) {
+                return others;
             }
-            self.signal(SIGKILL, &others);
+            self.signal(SIGKILL, &others.processes);
             sleep(LOOK_EVERY).await;
         }
     }
@@ -397,26 +426,23 @@ async fn copy(out: &mut Pipe, err: &mut Pipe, log: &mut Log) {
 }
 
 struct Log {
-    /// None once it is closed or failed. Output is then thrown away, because
-    /// a command whose output nobody reads would hang.
-    writer: Option<LogWriter>,
-    grew: watch::Sender<u64>,
+    /// The file, and who hears of its length. None once the run is done.
+    open: Option<(LogWriter, watch::Sender<u64>)>,
+    /// Why writing failed. Output is thrown away after that, as after the end,
+    /// because a command whose output nobody reads would hang.
     failure: Option<String>,
 }
 
 impl Log {
     fn record(&mut self, stream: Stream, data: Option<io::Result<&[u8]>>) {
-        let (Some(data), Some(writer)) = (data, &mut self.writer) else {
+        let (Some(data), Some((writer, grew)), None) = (data, &mut self.open, &self.failure) else {
             return;
         };
         match data.and_then(|data| writer.append(stream, data)) {
             Ok(len) => {
-                self.grew.send_replace(len);
+                grew.send_replace(len);
             }
-            Err(e) => {
-                self.writer = None;
-                self.failure = Some(format!("its log is not complete: {e}"));
-            }
+            Err(e) => self.failure = Some(format!("its log is not complete: {e}")),
         }
     }
 }

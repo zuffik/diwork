@@ -9,7 +9,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use diwork::config::{Kind, TaskSpec};
 use diwork::proto::{Stream, Submit};
-use diwork::runner::exec::{Exit, Running, spawn};
+use diwork::runner::exec::{Exit, Owned, Running, spawn};
 use diwork::runner::procs::{group, start_time};
 use diwork::runner::runlog::{LogWriter, read_from};
 use tokio::sync::watch;
@@ -30,6 +30,8 @@ struct Run {
     grace: Duration,
     /// What the runner knows about the run besides its process group.
     owned: Pids,
+    /// The runner fails to say what it knows.
+    owned_fails: bool,
     /// Everything to clean up: main processes, whose group goes too, and others.
     started: Vec<(i32, u64)>,
     grew: watch::Receiver<u64>,
@@ -69,6 +71,7 @@ impl Run {
             nice: 0,
             grace: GRACE,
             owned: Pids::default(),
+            owned_fails: false,
             started: Vec::new(),
             grew: watch::channel(0).1,
         }
@@ -86,7 +89,11 @@ impl Run {
     async fn start_with(&mut self, log: LogWriter) -> std::io::Result<Running> {
         let (grew, seen) = watch::channel(0);
         self.grew = seen;
-        let owned = self.owned.clone();
+        let known = self.owned.clone();
+        let owned: Owned = match self.owned_fails {
+            true => Arc::new(|| panic!("for the test")),
+            false => Arc::new(move || known.lock().unwrap().clone()),
+        };
         let running = spawn(
             &self.submit,
             self.setup.as_deref(),
@@ -94,7 +101,7 @@ impl Run {
             self.nice,
             log,
             grew,
-            Arc::new(move || owned.lock().unwrap().clone()),
+            owned,
             self.grace,
         )
         .await?;
@@ -293,6 +300,19 @@ async fn keep_children_leaves_it_alive() {
 }
 
 #[tokio::test]
+async fn nothing_is_heard_of_the_log_after_the_end_even_with_kept_children() {
+    let mut run = Run::new("sleep 60 & echo $! > pid; echo x");
+    run.submit.task.keep_children = true;
+    let running = run.start().await;
+    run.child("pid").await;
+    end(running).await;
+    let closed = async { while run.grew.changed().await.is_ok() {} };
+    let closed = tokio::time::timeout(Duration::from_secs(1), closed).await;
+    assert!(closed.is_ok(), "still open");
+    assert!(*run.grew.borrow() > 0);
+}
+
+#[tokio::test]
 async fn keep_children_does_not_apply_to_a_cancelled_run() {
     let mut run = Run::new("sleep 60 & echo $! > pid; wait");
     run.submit.task.keep_children = true;
@@ -316,6 +336,19 @@ async fn child_in_its_own_session_is_killed_when_owned() {
     std::fs::write(run.dir.path().join("go"), "").unwrap();
     let exit = end(running).await;
     assert_eq!((exit.code, exit.reason), (Some(0), None));
+    gone(child).await;
+}
+
+#[tokio::test]
+async fn not_knowing_what_is_left_is_said_and_the_group_is_ended_all_the_same() {
+    let mut run = Run::new("(trap '' TERM; sleep 60) & echo $! > pid; exit 7");
+    run.owned_fails = true;
+    let running = run.start().await;
+    let child = run.child("pid").await;
+    let exit = end(running).await;
+    assert_eq!(exit.code, Some(7));
+    let reason = "it is not known whether all its processes ended";
+    assert_eq!(exit.reason.as_deref(), Some(reason));
     gone(child).await;
 }
 
@@ -473,6 +506,28 @@ async fn missing_directory_is_an_error_not_a_hang() {
     let error = started.unwrap().err().unwrap();
     assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
     assert!(error.to_string().contains("missing"), "{error}");
+}
+
+#[tokio::test]
+async fn a_missing_bash_is_named() {
+    let mut run = Run::new("true");
+    run.submit.env.insert("PATH".into(), "/nowhere".into());
+    let log = LogWriter::create(&run.log()).unwrap();
+    let error = run.start_with(log).await.err().unwrap();
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    assert!(error.to_string().contains("bash"), "{error}");
+}
+
+#[tokio::test]
+async fn the_command_has_a_session_of_its_own() {
+    let mut run = Run::new("until [ -e go ]; do sleep 0.05; done");
+    let running = run.start().await;
+    // So it has no terminal, whatever the runner has.
+    let of = |f: unsafe extern "C" fn(i32) -> i32| unsafe { f(running.pid) };
+    assert_eq!(of(libc::getsid), running.pid);
+    assert_eq!(of(libc::getpgid), running.pid);
+    std::fs::write(run.dir.path().join("go"), "").unwrap();
+    assert_eq!(end(running).await.code, Some(0));
 }
 
 #[tokio::test]
