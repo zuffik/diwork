@@ -14,9 +14,9 @@ use super::launchd::plist;
 use super::log::{log_of, private_file};
 use super::program::{Program, content, copied};
 use super::record::Record;
-use super::runs::active_runs;
+use super::runs::{Hold, active_runs};
 use super::settings::{Settings, load};
-use super::staged::{Made, Staged, sweep};
+use super::staged::{Made, Staged, sweep, sweep_behind};
 use super::{BINARY, LOOK_AGAIN, Mac, Service, path_hint};
 use crate::paths;
 use crate::version::{is_older, version};
@@ -32,6 +32,8 @@ struct Plan {
     /// Why the other service has to restart as well.
     other: Option<String>,
     settings: Option<NewSettings>,
+    /// The version of the other service could not be found out, as it was out of reach.
+    is_unknown: bool,
     force: bool,
 }
 
@@ -86,6 +88,7 @@ impl Mac<'_> {
             copies,
             other,
             settings: None,
+            is_unknown: runner.is_none(),
             force,
         };
         self.carry_out(plan, record, lock).await
@@ -126,6 +129,7 @@ impl Mac<'_> {
             copies,
             other,
             settings: Some(NewSettings { old, text }),
+            is_unknown: false,
             force,
         };
         self.carry_out(plan, record, lock).await
@@ -318,8 +322,7 @@ impl Mac<'_> {
 
         // --- from here on something is changed ---
         made.keep();
-        let services = plan.services();
-        let restarts = |service: Service| services.contains(&service);
+        let mut services = plan.services();
         // Each one is taken off the list only when it runs, so that any installation
         // after this one can complete it.
         let behind = services.iter().copied();
@@ -333,10 +336,13 @@ impl Mac<'_> {
         let replace = || {
             // Before the copy, or it would not count as ours if this ends half way.
             record.save()?;
-            if let Some((settings, is_new)) = settings {
+            if let (Some((new, is_new)), Some(settings)) = (settings, &plan.settings) {
                 match is_new {
-                    true => settings.add()?,
-                    false => settings.replace()?,
+                    true => new.add()?,
+                    false => {
+                        settings.old.is_as_before()?;
+                        new.replace()?;
+                    }
                 }
             }
             let lists = [Some(list), other_list, copy];
@@ -357,21 +363,45 @@ impl Mac<'_> {
 
         let started = async {
             let (coordinator, runner) = (Service::Coordinator, Service::Runner);
-            for service in [runner, coordinator].into_iter().filter(|s| restarts(*s)) {
+            for service in [runner, coordinator]
+                .into_iter()
+                .filter(|s| services.contains(s))
+            {
                 self.ui.step(&format!("stopping the {}", service.name()));
                 self.stop(service).await?;
             }
             // Nothing is there that could start anything.
             drop(hold);
             let logs = [coordinator, runner].map(|service| self.tail(service));
-            if restarts(coordinator) {
+            if services.contains(&coordinator) {
                 self.ui.step("starting the coordinator");
                 self.start(coordinator).await?;
                 self.answers(&logs[0]).await?;
                 record.runs(coordinator)?;
                 self.ui.done("the coordinator is running");
             }
-            if restarts(runner) {
+            if services == [coordinator] && left.is_none() && plan.is_unknown {
+                // It has been out of reach until now.
+                match self.catch_up(plan.force).await? {
+                    Some(Ok((hold, why))) => {
+                        services.push(runner);
+                        record.behind.push(runner.label().into());
+                        record.save()?;
+                        staged_list(runner)?.replace()?;
+                        self.ui.step("stopping the runner");
+                        self.stop(runner).await?;
+                        drop(hold);
+                        plan.other = Some(why);
+                    }
+                    Some(Err(why)) => {
+                        record.behind.push(runner.label().into());
+                        record.save()?;
+                        left = Some(why);
+                    }
+                    None => {}
+                }
+            }
+            if services.contains(&runner) {
                 self.ui.step("starting the runner");
                 self.start(runner).await?;
                 let name = load(&self.runner_toml())?;
@@ -435,6 +465,40 @@ impl Mac<'_> {
         ))
     }
 
+    /// For a runner that has just found the new coordinator: why it has to restart, or
+    /// why it cannot. None if it can stay as it is.
+    async fn catch_up(
+        &self,
+        force: bool,
+    ) -> anyhow::Result<Option<Result<(Hold, String), String>>> {
+        let runner = Service::Runner;
+        if !self.is_installed(runner)? || !self.is_loaded(runner)? {
+            return Ok(None);
+        }
+        let Some(theirs) = self.version_of_runner().await? else {
+            self.ui.tell(
+                "the runner has not connected yet. If diwork status does not show it soon: \
+                 diwork runner install",
+            );
+            return Ok(None);
+        };
+        if theirs == version() {
+            return Ok(None);
+        }
+        if is_older(version(), &theirs) {
+            self.ui.tell(&format!(
+                "the runner is diwork {theirs}, which is newer than this {}: use the newer \
+                 program for both",
+                version()
+            ));
+            return Ok(None);
+        }
+        let held = self.hold_or_leave(force).await?;
+        Ok(Some(
+            held.map(|hold| (hold, format!("it was diwork {theirs}"))),
+        ))
+    }
+
     /// The new `runner.toml`, if there has to be one, and whether there was none.
     fn stage_settings(
         &self,
@@ -443,7 +507,7 @@ impl Mac<'_> {
         let Some(settings) = settings else {
             return Ok(None);
         };
-        sweep(&settings.old.path);
+        sweep_behind(&settings.old.path);
         let Some(text) = &settings.text else {
             return Ok(None);
         };
@@ -455,9 +519,6 @@ impl Mac<'_> {
         };
         let new = Staged::new(file, mode, |file| file.write_all(text.as_bytes()))?;
         load(&new.temporary)?;
-        if !is_new {
-            settings.old.is_as_before()?;
-        }
         Ok(Some((new, is_new)))
     }
 }

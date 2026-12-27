@@ -106,7 +106,7 @@ snapshot.
 |---|---|
 | `name` | its name, which identifies it |
 | `online` | whether it is connected. If not, `slots`, `used`, `capabilities` and `external` are as they were last known |
-| `version` | the version of diwork that it runs, while it is connected, and also when it was turned away because of that version. Left out otherwise |
+| `version` | the version of diwork that it runs, while it is connected, and also while it tries to connect and is turned away because of that version. Left out otherwise |
 | `draining` | true when nothing new may start there, see [`drain`](#runners-drain). Left out when false |
 | `slots` | how many slots it has |
 | `used` | how many are taken, by runs and by programs outside of diwork. May be more than `slots` |
@@ -311,7 +311,7 @@ This is the whole list:
 - A run that is seen to take more slots than expected gets a higher `weight`, and may get
   a lower one again. No event says so, and `used` changes with it. The next event of the
   run has the `weight` of that moment.
-- `version` of a runner that was turned away because of it. `runner.blocked` says so in words.
+- `version` of a runner that was turned away because of it. `runner.blocked` says so in words, and `runner.free` follows when it stops trying.
 - An ended run disappears from snapshots after a minute. Nothing says so: forget it when
   you like.
 

@@ -534,6 +534,7 @@ fn the_steps_of_an_installation_have_this_order() {
         "step starting the coordinator",
         "launchctl bootstrap gui/1 dev.diwork.coordinator.plist",
         "done the coordinator is running",
+        "launchctl print gui/1/dev.diwork.runner",
         "tell the logs are in ~/state",
         path_hint,
         "launchctl print gui/1/dev.diwork.runner",
@@ -655,20 +656,127 @@ fn only_the_coordinator_is_set_in_an_existing_runner_toml() {
     // It may belong to a repository of settings.
     let real = place.path("dotfile");
     let before = std::fs::read_to_string(&config).unwrap();
-    std::fs::write(&real, format!("# mine\n{before}")).unwrap();
+    let before = format!("# mine\ncoordinator = \"x:1\"\n{before}");
+    std::fs::write(&real, &before).unwrap();
     std::fs::set_permissions(&real, PermissionsExt::from_mode(0o640)).unwrap();
     std::fs::remove_file(&config).unwrap();
     symlink(&real, &config).unwrap();
+    // One that was killed has written beside the real file.
+    let mut killed = Command::new("true").spawn().unwrap();
+    killed.wait().unwrap();
+    let left = place.path(&format!(".dotfile.{}.new", killed.id()));
+    std::fs::write(&left, "secret").unwrap();
     let launchd = Launchd::installed(&place);
-    let name = "name = \"box\"\n";
-    let after = before.replacen(name, &format!("{name}coordinator = \"unix\"\n"), 1);
+    assert!(!left.exists());
     assert_eq!(
         std::fs::read_to_string(&real).unwrap(),
-        format!("# mine\n{after}")
+        before.replace("x:1", "unix")
     );
     assert!(config.is_symlink());
     assert_eq!(mode(&real), 0o640);
     assert!(launchd.told().contains("the coordinator was set in"));
+    std::fs::write(&left, "secret").unwrap();
+    launchd.uninstall(Runner).unwrap();
+    assert!(!left.exists());
+}
+
+#[test]
+fn a_runner_toml_without_a_coordinator_means_the_one_on_this_machine() {
+    let place = Place::new();
+    let config = place.path("config/runner.toml");
+    let before = std::fs::read_to_string(&config).unwrap();
+    assert!(!before.contains("coordinator"));
+    let launchd = Launchd::new(&place);
+    launchd.install(Coordinator).unwrap();
+    // As in a script, where nobody can be asked.
+    launchd.install_runner(None, false).unwrap();
+    assert!(!launchd.told().contains("choose"));
+    launchd.install(Runner).unwrap();
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), before);
+}
+
+#[test]
+fn an_edit_of_runner_toml_during_an_installation_is_not_lost() {
+    let place = Place::new();
+    let launchd = Launchd::installed(&place);
+    let mut client = place.run(WAIT_FOR_GO);
+    place.until_state("running");
+    let config = place.path("config/runner.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("coordinator = \"x:1\"\n{text}")).unwrap();
+    let edited = format!("coordinator = \"x:1\"\n# just now\n{text}");
+    let edit = {
+        let (config, edited) = (config.clone(), edited.clone());
+        move || std::fs::write(&config, &edited).unwrap()
+    };
+    // The last word before the first change.
+    launchd.hook.replace(Some(("ending", Box::new(edit))));
+    let error = launchd.install_with(Runner, true).unwrap_err();
+    assert!(error.contains("was changed just now"), "{error}");
+    assert!(launchd.hook.borrow().is_none());
+    assert_eq!(launchd.changes(), NOTHING);
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), edited);
+    assert!(client.is_running());
+}
+
+#[test]
+fn status_says_why_nothing_starts_during_an_installation() {
+    let place = Place::new();
+    let seen = std::cell::RefCell::new(String::new());
+    let launchd = Launchd::installed(&place);
+    let look = || {
+        seen.replace(place.client(["status"]).end().out().into());
+    };
+    launchd
+        .hook
+        .replace(Some(("stopping the runner", Box::new(look))));
+    launchd.install(Runner).unwrap();
+    let reason = "diwork is being updated or removed there";
+    assert!(seen.borrow().contains(reason), "{}", seen.borrow());
+    let after = place.client(["status"]).end();
+    assert!(!after.out().contains(reason), "{after:?}");
+}
+
+#[test]
+fn a_runner_that_was_out_of_sight_is_compared_when_it_is_back() {
+    let place = Place::new();
+    let launchd = Launchd::installed(&place);
+    let stop_coordinator = || {
+        let target = format!("gui/1/{}", Coordinator.label());
+        launchd.launchctl(&["bootout", &target]).unwrap();
+        eventually("the end of the coordinator", || {
+            let gone = launchd.launchctl(&["print", &target]).unwrap().code == 113;
+            gone.then_some(())
+        });
+    };
+    launchd.relaunch(Runner, "0.0.9");
+    stop_coordinator();
+    launchd.install(Coordinator).unwrap();
+    assert_eq!(launchd.changes(), [UP_COORDINATOR, OUT_RUNNER, UP_RUNNER]);
+    let why = "the runner was restarted too, because it was diwork 0.0.9";
+    assert!(launchd.told().contains(why));
+    assert_eq!(place.client(["status"]).end().err(), "");
+
+    launchd.relaunch(Runner, "99.0.0");
+    stop_coordinator();
+    launchd.install(Coordinator).unwrap();
+    assert_eq!(launchd.changes(), [UP_COORDINATOR]);
+    assert!(
+        launchd
+            .told()
+            .contains("the runner is diwork 99.0.0, which is newer")
+    );
+
+    launchd.relaunch(Runner, "0.0.9");
+    let client = place.run(&format!("{WAIT_FOR_GO}; exit 7"));
+    place.until_state("running");
+    stop_coordinator();
+    launchd.install(Coordinator).unwrap();
+    assert_eq!(launchd.changes(), [UP_COORDINATOR]);
+    assert!(launchd.told().contains("the runner was not updated yet"));
+    assert_eq!(launchd.record()["behind"], json!([Runner.label()]));
+    place.go();
+    assert_eq!(client.end().code, Some(7));
 }
 
 #[test]

@@ -32,6 +32,7 @@ use crate::config::tasks::git_root;
 use crate::config::{RunnerConfig, load_runner, resolve};
 use crate::paths;
 use crate::proto::{ClientRequest, Request, Response, Snapshot, Submit};
+use crate::runner::RUN_VARIABLE;
 use crate::service::Service;
 use crate::version::{mismatch, version};
 use crate::wire::{Lines, WireError, send};
@@ -116,6 +117,9 @@ impl Conn {
     /// that does not have them.
     pub async fn open_and_compare(socket: &Path) -> anyhow::Result<Conn> {
         let mut conn = Conn::open_or_start(socket).await?;
+        if is_nested() {
+            return Ok(conn);
+        }
         let Ok(Ok(snapshot)) = timeout(ANSWER_WITHIN, conn.snapshot()).await else {
             // The answer may still come, or the connection may be closed. What is wrong
             // is said when the real request fails.
@@ -232,8 +236,17 @@ fn last_line(log: &Path) -> Option<String> {
     Some(line.replace(char::is_control, "\u{fffd}"))
 }
 
+/// Whether a run has called this. The call that started the run has already said what
+/// there is to say about versions.
+fn is_nested() -> bool {
+    std::env::var_os(RUN_VARIABLE).is_some_and(|run| !run.is_empty())
+}
+
 /// Says so when a service has another version than this program. Once for each command.
 fn compare_versions(snapshot: &Snapshot) {
+    if is_nested() {
+        return;
+    }
     let installed = is_service(std::env::var_os("DIWORK_STATE_DIR").as_deref());
     if let Some(message) = mismatch(snapshot, version(), installed) {
         say(&message);

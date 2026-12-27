@@ -85,7 +85,7 @@ impl State {
             Input::RunnerUp(hello) => self.runner_up(hello, now),
             Input::RunnerOutdated { runner, version } => {
                 if let Some(r) = self.runners.get_mut(&runner).filter(|r| !r.online) {
-                    r.outdated = Some(version);
+                    r.outdated = Some((version, now.steady));
                     self.refresh_blocked(&runner, now);
                 }
             }
@@ -429,6 +429,7 @@ impl State {
         for run in abandoned {
             self.cancel(&run, "the client did not come back", now);
         }
+        self.forget_turned_away(now);
         self.schedule(now);
         for i in 0..self.runs.len() {
             let run = &self.runs[i];
@@ -439,6 +440,23 @@ impl State {
                 let reason = format!("did not start within {limit} s");
                 self.end(i, RunState::Cancelled, Some(reason), now);
             }
+        }
+    }
+
+    /// A runner that has stopped trying is just offline.
+    fn forget_turned_away(&mut self, now: Now) {
+        let keep = self.timing.turned_away;
+        let is_gone = |r: &&mut Runner| {
+            let since = r.outdated.as_ref().map(|(_, at)| *at);
+            since.is_some_and(|at| now.steady.saturating_duration_since(at) >= keep)
+        };
+        let mut names = Vec::new();
+        for runner in self.runners.values_mut().filter(is_gone) {
+            runner.outdated = None;
+            names.push(runner.name().to_string());
+        }
+        for name in names {
+            self.refresh_blocked(&name, now);
         }
     }
 

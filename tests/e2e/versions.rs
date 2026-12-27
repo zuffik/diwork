@@ -66,3 +66,20 @@ fn a_program_that_is_behind_is_told_to_update_itself() {
     assert!(ended.err().contains("which -a diwork"), "{ended:?}");
     assert!(!ended.err().contains("runner box"), "{ended:?}");
 }
+
+#[test]
+fn a_call_inside_of_a_run_does_not_say_it_again() {
+    let place = of_version("0.0.9", "0.0.9");
+    let script = "\"$diwork\" . 'echo in'; \"$diwork\" status >/dev/null; \
+                  \"$diwork\" --detach . true >/dev/null";
+    let mut command = place.diwork();
+    command.args(["work", script]);
+    command.env("diwork", super::harness::binary());
+    let ended = super::harness::Client::start(command).end();
+    assert_eq!((ended.code, ended.out()), (Some(0), "in\n"), "{ended:?}");
+    assert_eq!(
+        ended.err().matches("this is diwork").count(),
+        1,
+        "{ended:?}"
+    );
+}

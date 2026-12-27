@@ -10,7 +10,7 @@ There are three files, all in [TOML](https://toml.io) and all with their own pur
 
 Only `runner.toml` is required, on every machine with a runner. `diwork runner install`
 creates it. In one that exists, it sets only `coordinator`, and only if you choose another
-one. Running it again checks the file and restarts the runner. It refuses while something
+one. Without that key, the coordinator is the one on this machine, and nothing is asked. Running it again checks the file and restarts the runner. It refuses while something
 runs, unless you add `--force`, which ends those runs.
 
 **diwork does not set up machines.** Compilers, SDKs, Node, Docker, logins and environment
@@ -62,7 +62,8 @@ updates. Only a program from a build directory of cargo is copied, to
 
 **Updating.** Both services should have the same version. If an installation finds the other
 service on this machine with an older version, or replaces the copy that it uses, it restarts
-that one too and says so. If that would end runs, `diwork coordinator install` leaves the
+that one too and says so. If the other service is newer, it refuses, as an older program
+may not understand what a newer one has stored. If that would end runs, `diwork coordinator install` leaves the
 runner as it is and says that `diwork runner install` is still to be done; with `--force` it
 does not wait. The same holds if a coordinator hangs, so that nobody knows what runs. When a service has another version than the `diwork` that you call, that is
 said on stderr, together with the command that solves it.

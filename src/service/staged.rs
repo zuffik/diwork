@@ -120,6 +120,14 @@ pub(super) fn sweep(target: &Path) {
     }
 }
 
+/// The same beside the file that `target` leads to, if it is a link.
+pub(super) fn sweep_behind(target: &Path) {
+    sweep(target);
+    if let Ok(real) = target.canonicalize() {
+        sweep(&real);
+    }
+}
+
 fn is_alive(pid: i32) -> bool {
     let there = unsafe { libc::kill(pid, 0) } == 0;
     there || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)

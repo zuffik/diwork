@@ -7,7 +7,7 @@ use anyhow::{Context, bail, ensure};
 use super::program::copied;
 use super::record::Record;
 use super::runs::Runs;
-use super::staged::sweep;
+use super::staged::{sweep, sweep_behind};
 use super::{Mac, Service};
 
 impl Mac<'_> {
@@ -30,7 +30,7 @@ impl Mac<'_> {
         let mut removed = is_installed;
         sweep(&self.list_of(service));
         if service == Service::Runner {
-            sweep(&self.runner_toml());
+            sweep_behind(&self.runner_toml());
         }
         // The list last, so that a removal that has failed can be repeated.
         if is_last {

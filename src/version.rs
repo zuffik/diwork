@@ -4,11 +4,14 @@ use std::sync::OnceLock;
 
 use crate::proto::Snapshot;
 
-/// The version of this program. For tests, `DIWORK_TEST_VERSION` sets another one.
+/// The version of this program. For tests, `DIWORK_TEST_VERSION` sets another one, but
+/// never in a release build.
 pub fn version() -> &'static str {
     static VERSION: OnceLock<String> = OnceLock::new();
     VERSION.get_or_init(|| {
-        let chosen = std::env::var("DIWORK_TEST_VERSION").ok();
+        let is_test = cfg!(debug_assertions);
+        let chosen = is_test.then(|| std::env::var("DIWORK_TEST_VERSION").ok());
+        let chosen = chosen.flatten();
         let chosen = chosen.filter(|v| !v.is_empty());
         chosen.unwrap_or_else(|| env!("CARGO_PKG_VERSION").into())
     })

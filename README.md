@@ -79,10 +79,16 @@ Then it shows what it does, and ends with:
 │
 ◇  the runner mac is online with 8 slots
 │
-●  the settings of this machine are new, have a look at ~/.config/diwork/runner.toml
+●  the settings of this machine are new, have a look at /Users/me/.config/diwork/runner.toml
+│
+●  the logs are in /Users/me/.local/state/diwork
+│
+●  /Users/me/.local/bin is not on your PATH. Add this line to the file that your shell reads at its start, for zsh ~/.zshrc: export PATH="$HOME/.local/bin:$PATH"
 │
 └  the runner of diwork 0.1.0 is installed
 ```
+
+The line about `PATH` is left out if the directory is there already.
 
 If it finds no coordinator, it installs nothing. In a script, name the coordinator:
 `diwork runner install --coordinator local`.

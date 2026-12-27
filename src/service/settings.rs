@@ -17,7 +17,7 @@ pub(super) struct Settings {
     pub path: PathBuf,
     /// None when there is no such file.
     text: Option<String>,
-    /// The coordinator that it names.
+    /// The coordinator that it names, or that it means by naming none.
     pub chosen: Option<String>,
 }
 
@@ -42,13 +42,12 @@ impl Settings {
                 _ => Err(e).with_context(|| path.display().to_string()),
             };
         }
-        load_runner(&path)?;
+        let coordinator = load_runner(&path)?.coordinator;
         let text = read(&path)?;
-        let places: Places = toml::from_str(&text)?;
         Ok(Settings {
             path,
             text: Some(text),
-            chosen: places.coordinator.map(Spanned::into_inner),
+            chosen: Some(coordinator),
         })
     }
 

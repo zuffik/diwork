@@ -15,6 +15,8 @@ use crate::runner;
 use crate::scheduler::HELD;
 use crate::version::version;
 
+/// A runner tries it every second.
+const CONNECTS_WITHIN: Duration = Duration::from_secs(5);
 const ANSWER_WITHIN: Duration = Duration::from_secs(5);
 
 /// The runs that would end with the runner.
@@ -245,6 +247,21 @@ impl Mac<'_> {
             self.not_too_long(begin, &why, log)?;
             sleep(LOOK_AGAIN).await;
         }
+    }
+
+    /// The version of the runner of this machine, once it has tried to connect to a
+    /// coordinator that has just started.
+    pub(super) async fn version_of_runner(&self) -> anyhow::Result<Option<String>> {
+        let begin = Instant::now();
+        while begin.elapsed() < CONNECTS_WITHIN.min(self.online_within) {
+            if let Ok(Some(snapshot)) = self.ask_snapshot().await
+                && let Some(version) = snapshot.runners.into_iter().find_map(|r| r.version)
+            {
+                return Ok(Some(version));
+            }
+            sleep(LOOK_AGAIN).await;
+        }
+        Ok(None)
     }
 
     /// Waits until the runner is connected and returns its slots.

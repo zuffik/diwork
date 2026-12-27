@@ -1974,6 +1974,31 @@ async fn old_protocol_runner_is_refused_with_a_clear_message() {
 }
 
 #[tokio::test]
+async fn a_runner_that_was_turned_away_counts_only_while_it_tries() {
+    let dir = state_dir();
+    let timing = Timing {
+        turned_away: Duration::from_millis(300),
+        ..fast()
+    };
+    let _coordinator = Coordinator::start_with(dir.path(), timing).await;
+    drop(box_with_8(dir.path()).await);
+    until(dir.path(), |s| !s.runners[0].online).await;
+    let old = json!({"type":"runner_hello","protocol":0,"version":"0.0.9",
+        "config":{"name":"box"}});
+    let is_known = |s: &Snapshot| s.runners[0].version.as_deref() == Some("0.0.9");
+    for _ in 0..3 {
+        let mut peer = Peer::connect(dir.path()).await;
+        peer.send(&old).await;
+        assert!(matches!(peer.recv().await, Response::Error { .. }));
+        assert!(is_known(&status(dir.path()).await));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    let now = until(dir.path(), |s| !is_known(s)).await;
+    let runner = &now.runners[0];
+    assert_eq!((&runner.version, &runner.blocked), (&None, &None));
+}
+
+#[tokio::test]
 async fn the_versions_of_the_services_are_known_while_they_are_connected() {
     let dir = state_dir();
     let _coordinator = Coordinator::start(dir.path()).await;

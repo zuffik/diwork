@@ -50,6 +50,9 @@ pub struct Timing {
     pub keep_ended: Duration,
     /// The shortest time between two reasons announced for one waiting run.
     pub announce_every: Duration,
+    /// How long a runner that was turned away counts as one that is trying. It comes
+    /// again every minute.
+    pub turned_away: Duration,
 }
 
 impl Default for Timing {
@@ -59,6 +62,7 @@ impl Default for Timing {
             restart_grace: Duration::from_secs(60),
             keep_ended: Duration::from_secs(60),
             announce_every: Duration::from_secs(5),
+            turned_away: Duration::from_secs(150),
         }
     }
 }
@@ -296,8 +300,9 @@ pub struct Runner {
     pub held: bool,
     /// The diwork that it runs, while it is connected.
     pub version: Option<String>,
-    /// The version it was turned away with.
-    pub outdated: Option<String>,
+    /// The version it was turned away with, and when. Forgotten when it does not try
+    /// any more.
+    pub outdated: Option<(String, Instant)>,
     /// As last announced.
     pub blocked: Option<String>,
 }
@@ -324,9 +329,10 @@ impl Runner {
 
     pub fn info(&self, active: &[Active]) -> RunnerInfo {
         let view = self.view();
+        let turned_away = || self.outdated.as_ref().map(|(version, _)| version.clone());
         RunnerInfo {
             online: self.online,
-            version: self.version.clone().or_else(|| self.outdated.clone()),
+            version: self.version.clone().or_else(turned_away),
             draining: view.draining,
             slots: view.slots,
             used: used(&view, active),
@@ -356,7 +362,7 @@ impl Runner {
     }
 
     pub fn why_blocked(&self) -> Option<String> {
-        if let Some(version) = &self.outdated {
+        if let Some((version, _)) = &self.outdated {
             return Some(format!("runs diwork {version}, which needs an update"));
         }
         // It ends by itself, and `draining` has a field of its own.
