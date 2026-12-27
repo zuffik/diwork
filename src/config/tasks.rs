@@ -23,6 +23,16 @@ pub enum Kind {
 }
 
 impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Test => "test",
+            Kind::E2e => "e2e",
+            Kind::Build => "build",
+            Kind::Check => "check",
+            Kind::Other => "other",
+        }
+    }
+
     pub fn default_weight(self) -> u32 {
         match self {
             Kind::Test | Kind::Other => 1,

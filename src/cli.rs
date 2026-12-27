@@ -1,6 +1,6 @@
 //! The arguments, and what each command starts.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::exit;
 use std::time::Duration;
@@ -30,6 +30,14 @@ usage: diwork [options] <dir> \"command\"
   --detach           print the id of the run and do not wait for it
   --force            start it without regard to slots, load and other programs
   --why              only show where it would start, or why it would not
+
+diwork status [--json]       what runs where, and why something waits
+diwork events [--json]       what happens, as it happens
+diwork logs [-f] <run>       the output of a run, with -f up to its end
+diwork wait <run>            wait for the end of a run and take its exit code
+diwork cancel <run>          end a run
+diwork runner list           the machines that run commands
+diwork runner drain <name>   start nothing new there, until: runner resume <name>
 ";
 
 /// One command to run, as given.
@@ -50,6 +58,13 @@ enum Action {
     Coordinator,
     Runner,
     Run(RunArgs),
+    Status { json: bool },
+    Events { json: bool },
+    Logs { run: String, follow: bool },
+    Cancel { run: String },
+    Wait { run: String },
+    Runners,
+    Drain { runner: String, on: bool },
 }
 
 /// Never returns: a runtime that is dropped would wait for threads that hang.
@@ -77,8 +92,23 @@ pub fn main() -> ! {
             let (request, socket) = client::prepare(args)?;
             until_done(client::run::run(request, socket))
         }
+        Action::Status { json } => until_done(client::status::status(json, &client::socket()?)),
+        Action::Events { json } => until_done(client::events::events(json, &client::socket()?)),
+        Action::Logs { run, follow } => {
+            until_done(client::existing::logs(run, follow, client::socket()?))
+        }
+        Action::Cancel { run } => until_done(client::existing::cancel(run, client::socket()?)),
+        Action::Wait { run } => until_done(client::existing::wait(run, client::socket()?)),
+        Action::Runners => until_done(client::status::runners(&client::socket()?)),
+        Action::Drain { runner, on } => {
+            until_done(client::status::drain(runner, on, &client::socket()?))
+        }
     });
     exit(code.unwrap_or_else(|e| {
+        if e.is::<client::Closed>() {
+            // That is how a command ends then.
+            return 128 + libc::SIGPIPE;
+        }
         say(&format!("{e:#}"));
         FAILED
     }))
@@ -101,16 +131,58 @@ fn parse(args: Vec<OsString>) -> anyhow::Result<Action> {
         bail!("expected <dir> \"command\", see diwork --help");
     };
     // A subcommand wins over a directory of the same name.
-    if first == "daemon" {
-        let service = args.next();
-        let service = service.as_deref().and_then(OsStr::to_str);
-        return match (service, args.next()) {
-            (Some("coordinator"), None) => Ok(Action::Coordinator),
-            (Some("runner"), None) => Ok(Action::Runner),
-            _ => bail!("expected coordinator or runner after daemon"),
-        };
+    let usage = match first.to_str() {
+        Some("daemon") => "coordinator or runner after daemon",
+        Some("status") => "diwork status [--json]",
+        Some("events") => "diwork events [--json]",
+        Some("logs") => "diwork logs [-f] <run>",
+        Some("cancel") => "diwork cancel <run>",
+        Some("wait") => "diwork wait <run>",
+        Some("runner") => "diwork runner list, runner drain <name> or runner resume <name>",
+        _ => return parse_run(std::iter::once(first).chain(args)),
+    };
+    let args: Vec<String> = std::iter::once(first)
+        .chain(args)
+        .map(text)
+        .collect::<anyhow::Result<_>>()?;
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if args.iter().any(|a| ["--help", "-h"].contains(a)) {
+        return Ok(Action::Help);
     }
-    parse_run(std::iter::once(first).chain(args))
+    parse_command(&args).with_context(|| format!("expected {usage}"))
+}
+
+fn parse_command(args: &[&str]) -> Option<Action> {
+    // More likely a wrong option than a name.
+    let name = |name: &str| (!name.starts_with('-')).then(|| name.to_string());
+    Some(match *args {
+        ["daemon", "coordinator"] => Action::Coordinator,
+        ["daemon", "runner"] => Action::Runner,
+        ["status"] => Action::Status { json: false },
+        ["status", "--json"] => Action::Status { json: true },
+        ["events"] => Action::Events { json: false },
+        ["events", "--json"] => Action::Events { json: true },
+        ["logs", "-f", run] | ["logs", run, "-f"] => Action::Logs {
+            run: name(run)?,
+            follow: true,
+        },
+        ["logs", run] => Action::Logs {
+            run: name(run)?,
+            follow: false,
+        },
+        ["cancel", run] => Action::Cancel { run: name(run)? },
+        ["wait", run] => Action::Wait { run: name(run)? },
+        ["runner", "list"] => Action::Runners,
+        ["runner", "drain", runner] => Action::Drain {
+            runner: name(runner)?,
+            on: true,
+        },
+        ["runner", "resume", runner] => Action::Drain {
+            runner: name(runner)?,
+            on: false,
+        },
+        _ => return None,
+    })
 }
 
 fn parse_run(mut args: impl Iterator<Item = OsString>) -> anyhow::Result<Action> {

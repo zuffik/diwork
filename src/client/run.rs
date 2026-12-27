@@ -19,23 +19,19 @@ use tokio::sync::oneshot;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 use super::print::{self, Messages, Output, Printing, Room};
-use super::{Conn, Incoming, say};
+use super::{Conn, Incoming, QUIET, RETRY, refusal, say};
 use crate::cli::FAILED;
 use crate::proto::{Request, Response, RunId, RunInfo, RunState};
 
 /// How long the client tries to get back to the coordinator. Time asleep does not
 /// count.
 const GIVE_UP: Duration = Duration::from_secs(10 * 60);
-/// Between two attempts.
-const RETRY: Duration = Duration::from_millis(250);
 /// How long the client, told to end, tries to say so to the coordinator. Without
 /// having heard it, that one cancels the run when the client does not come back.
 const HEARD_WITHIN: Duration = Duration::from_secs(10);
 /// How long the client stays after it was told to end. Longer than a runner takes
 /// to end a command that does not want to: 10 s, and 5 s more.
 const LEAVE_WITHIN: Duration = Duration::from_secs(20);
-/// A restart of the coordinator or the runner is over before this, so nobody has to know.
-const QUIET: Duration = Duration::from_secs(5);
 
 /// Runs what was asked for and returns the exit code of the client.
 pub async fn run(request: Request, socket: PathBuf) -> anyhow::Result<i32> {
@@ -86,13 +82,6 @@ async fn why(mut conn: Conn, request: Request) -> anyhow::Result<i32> {
     }
 }
 
-fn refusal(answer: Response) -> String {
-    match answer {
-        Response::Error { message, .. } => message,
-        _ => "the coordinator gave an unexpected answer".into(),
-    }
-}
-
 /// Stays until the run has ended and its output is printed, or until told to leave.
 async fn follow(
     run: RunId,
@@ -109,6 +98,8 @@ async fn follow(
     let follower = Follower {
         run: run.clone(),
         socket: socket.clone(),
+        owner: true,
+        what: Follow::Output,
         next: 0,
         gap_at: None,
         waiting: None,
@@ -270,9 +261,80 @@ async fn cancel(socket: &Path, run: &str) {
     }
 }
 
+/// What somebody wants to have of a run.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Follow {
+    /// Its output, and then its result.
+    Output,
+    /// Its result, as soon as it is known.
+    End,
+}
+
+/// Follows a run without owning it, so a signal simply ends the client. Returns
+/// the exit code of the client, which for the output says whether it is all there.
+pub(super) async fn attach(
+    run: RunId,
+    mut conn: Conn,
+    socket: PathBuf,
+    what: Follow,
+) -> anyhow::Result<i32> {
+    let Printing {
+        output,
+        mut output_done,
+        messages,
+        messages_done,
+    } = print::start()?;
+    let follower = Follower {
+        run: run.clone(),
+        socket,
+        owner: false,
+        what,
+        next: 0,
+        gap_at: None,
+        waiting: None,
+        away: None,
+        ended: None,
+        incomplete: false,
+        output,
+        messages: messages.clone(),
+    };
+    // If this fails, the follower connects again.
+    let _ = conn.send(follower.request()).await;
+    let work = async {
+        let end = tokio::select! {
+            biased;
+            broken = &mut output_done => return unprinted(broken, None),
+            end = follower.follow(conn) => end,
+        };
+        match output_done.await {
+            Ok(Ok(())) => {}
+            broken => return unprinted(broken, None),
+        }
+        match end {
+            End::Over(_) if what == Follow::Output => (0, None),
+            // Said when it was found out.
+            End::Incomplete(_) => (FAILED, None),
+            end => verdict(&run, end, None),
+        }
+    };
+    let (code, message) = tokio::select! {
+        done = work => done,
+        closed = print::stdout_closed(), if what == Follow::Output => return Err(closed.into()),
+    };
+    if let Some(message) = message {
+        messages.say(message);
+    }
+    drop(messages);
+    let _ = messages_done.await;
+    Ok(code)
+}
+
 struct Follower {
     run: RunId,
     socket: PathBuf,
+    /// The run is cancelled when the client does not come back.
+    owner: bool,
+    what: Follow,
     /// Where the output goes on that has not arrived yet.
     next: u64,
     /// Where output was missing, and was asked for again.
@@ -363,22 +425,24 @@ impl Follower {
         }
     }
 
+    fn request(&self) -> Request {
+        Request::Attach {
+            run: self.run.clone(),
+            owner: self.owner,
+            offset: self.next,
+        }
+    }
+
     /// Connects again. Counts only once something has arrived.
     async fn come_back(&self) -> (Conn, Incoming) {
         let begin = Instant::now();
         let mut said = false;
         loop {
-            if let Ok(mut conn) = Conn::open(&self.socket).await {
-                let attach = Request::Attach {
-                    run: self.run.clone(),
-                    owner: true,
-                    offset: self.next,
-                };
-                if conn.send(attach).await.is_ok()
-                    && let Some(message) = conn.next().await
-                {
-                    return (conn, message);
-                }
+            if let Ok(mut conn) = Conn::open(&self.socket).await
+                && conn.send(self.request()).await.is_ok()
+                && let Some(message) = conn.next().await
+            {
+                return (conn, message);
             }
             if !said && begin.elapsed() >= QUIET {
                 said = true;
@@ -437,6 +501,10 @@ impl Follower {
             return Heard::Gap;
         };
         match message {
+            Response::Log { next, .. } if self.what == Follow::End => {
+                self.runner_is_back();
+                self.next = next;
+            }
             Response::Log {
                 offset,
                 next,
@@ -453,7 +521,7 @@ impl Follower {
             Response::Run(info) => match info.state {
                 RunState::Queued | RunState::Assigned | RunState::Running => self.going(info),
                 // Not the last word: its output waits for the runner.
-                _ if info.runner_offline => {
+                _ if info.runner_offline && self.what == Follow::Output => {
                     self.ended = Some(Box::new(info.clone()));
                     self.going(info);
                 }
@@ -461,6 +529,7 @@ impl Follower {
                 _ => return Heard::End(End::Over(Box::new(info))),
             },
             // The result still follows.
+            Response::Error { code, .. } if code == "log" && self.what == Follow::End => {}
             Response::Error { code, message } if code == "log" => {
                 self.incomplete = true;
                 self.messages
@@ -647,6 +716,8 @@ mod tests {
         let printing = print::start().unwrap();
         let follower = Follower {
             run: "r-1".into(),
+            owner: true,
+            what: Follow::Output,
             socket: dir.path().join("diwork.sock"),
             next: 0,
             gap_at: None,

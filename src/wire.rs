@@ -84,6 +84,19 @@ impl<R: AsyncBufRead + Unpin> Lines<R> {
 
     /// The next message, or `None` once the other side has closed.
     pub async fn next<T: DeserializeOwned>(&mut self) -> Result<Option<T>, WireError> {
+        let Some(line) = self.next_line().await? else {
+            return Ok(None);
+        };
+        let message = serde_json::from_slice(&line);
+        message.map(Some).map_err(|e| WireError::Invalid {
+            category: e.classify(),
+            line: e.line(),
+            column: e.column(),
+        })
+    }
+
+    /// The next line as it came, without its newline. The last one may be cut.
+    pub async fn next_line(&mut self) -> Result<Option<Vec<u8>>, WireError> {
         loop {
             if self.too_long {
                 return Err(WireError::TooLong);
@@ -109,14 +122,8 @@ impl<R: AsyncBufRead + Unpin> Lines<R> {
                 break;
             }
         }
-        let message = serde_json::from_slice(&self.line);
         // Not `clear`: a large message must not keep its memory.
-        self.line = Vec::new();
-        message.map(Some).map_err(|e| WireError::Invalid {
-            category: e.classify(),
-            line: e.line(),
-            column: e.column(),
-        })
+        Ok(Some(std::mem::take(&mut self.line)))
     }
 }
 

@@ -1,0 +1,536 @@
+# The socket API
+
+The coordinator of diwork listens on a unix socket. Everything the `diwork` command
+shows comes from there, and any other program may use the same socket: to show what
+runs and why something waits, to read output, or to start and cancel runs.
+
+This is version 1 of the API. [`examples/watch.rs`](../examples/watch.rs) is a small
+client in about a hundred lines.
+
+- [Connecting](#connecting)
+- [Messages](#messages)
+- [The state: `status`](#the-state-status)
+- [Events: `subscribe`](#events-subscribe)
+- [Output: `logs`](#output-logs)
+- [Running commands: `submit`, `why`, `attach`, `cancel`](#running-commands)
+- [Runners: `drain`](#runners-drain)
+- [Errors](#errors)
+- [Compatibility](#compatibility)
+- [What is not public](#what-is-not-public)
+
+## Connecting
+
+The socket is `diwork.sock` in the state directory:
+
+- `$DIWORK_STATE_DIR/diwork.sock` if that variable is set and not empty,
+- otherwise `~/.local/state/diwork/diwork.sock`.
+
+**Whoever can open the socket can run any command as the user who owns it.** There is
+no other check. The socket has the mode 0600 and its directory 0700, so by default
+that is only the user (and root). Do not loosen this, and do not forward the socket to
+a place that others can reach.
+
+If there is no such file, or the connection is refused, the coordinator is not running.
+It may be restarting: try again, for example every second.
+
+To look at it by hand (`cat` keeps the connection open, end it with Ctrl+C):
+
+```sh
+(echo '{"api":1,"type":"subscribe"}'; cat) | nc -U ~/.local/state/diwork/diwork.sock
+```
+
+`diwork status --json` and `diwork events --json` print the same messages.
+
+## Messages
+
+Each message is one JSON object on one line, in UTF-8, ended by a newline (`\n`). A
+newline inside of a text is written as `\n` in JSON, so a line is always a whole
+message. **Examples here are sometimes broken into several lines to be readable. On
+the socket they are not.**
+
+A line may have at most 16 MiB (16,777,216 bytes) without its newline. This holds in
+both directions. A longer request is answered with the error `bad_request`.
+
+A request has a `type` and should have `api`, the version it was written for. Without
+`api` it counts as version 1.
+
+A connection takes one request after another. Send the next one when the answer to the
+last one is complete:
+
+| Request | Its answer is complete after |
+|---|---|
+| `status`, `why`, `cancel`, `drain` | one message |
+| `submit` with `detach` | one message |
+| `submit` without `detach`, `attach` | the last `run`, or an `error` instead of the first message |
+| `logs` | `log_end` or `error` |
+| `subscribe` | never |
+
+Sending anything during a longer answer ends the connection, and so does closing your
+side of it for writing. That is also how to stop such an answer: close the connection.
+
+Times are RFC 3339 in UTC with whole seconds, like `2026-01-01T17:40:03Z`. A field that
+does not apply is left out, unless this page says that it is null.
+
+## The state: `status`
+
+```json request
+{"api":1,"type":"status"}
+```
+
+The answer is a snapshot:
+
+```json response
+{"type":"snapshot","api":1,"seq":811,
+ "runners":[
+   {"name":"mac","online":true,"slots":8,"used":7,"blocked":null,
+    "capabilities":["node","xcode"],
+    "external":[{"name":"editor","slots":3,"block_from":4}]},
+   {"name":"attic","online":false,"draining":true,"slots":4,"used":0,"blocked":"draining",
+    "external":[]}],
+ "runs":[
+   {"run":"r-91bc04d2","project":"shop","dir":"/work/shop","id":"ios","kind":"build",
+    "state":"running","runner":"mac","weight":4,
+    "submitted_at":"2026-01-01T17:35:48Z","started_at":"2026-01-01T17:35:50Z"},
+   {"run":"r-0c5e77a1","project":"game","dir":"/work/game","id":"build","kind":"build",
+    "state":"queued","weight":4,"submitted_at":"2026-01-01T17:36:10Z",
+    "waiting_for":"mac: waiting for editor to close"}]}
+```
+
+`seq` is the number of the last event that is already part of this snapshot.
+
+`runners` has every machine that has ever connected:
+
+| Field | Meaning |
+|---|---|
+| `name` | its name, which identifies it |
+| `online` | whether it is connected |
+| `draining` | true when nothing new may start there, see [`drain`](#runners-drain). Left out when false |
+| `slots` | how many slots it has |
+| `used` | how many are taken, by runs and by programs outside of diwork. May be more than `slots` |
+| `blocked` | why nothing new starts there, apart from full slots, or null. For example `draining`, `memory is low`, `memory is critically low`, `load is too high`. A text for people |
+| `capabilities` | what it offers to runs that need something. Left out when empty |
+| `external` | programs outside of diwork that take slots now: `name`, `slots`, and `block_from`, the weight from which runs do not start beside it |
+
+`runs` has the runs that wait (oldest first), the active ones, and those that have
+ended within the last minute, in the order they were submitted:
+
+| Field | Meaning |
+|---|---|
+| `run` | its id: `r-` and 8 hexadecimal digits |
+| `project`, `id` | names for people: the project and the task or label |
+| `dir` | the directory of the command |
+| `kind` | `test`, `e2e`, `build`, `check` or `other` |
+| `state` | see below |
+| `runner` | where it was assigned. Not there while it waits |
+| `runner_offline` | true when that runner is not connected, so nothing is known about how the run goes. Left out when false |
+| `weight` | how many slots it takes |
+| `submitted_at`, `started_at` | times. `started_at` only once the command has started |
+| `waiting_for` | why a queued run has not started. A text for people |
+| `exit_code` | the code of the command, only when `state` is `finished`. 128+n when signal n ended it |
+| `duration_s` | how many seconds the command ran, as a decimal number |
+| `reason` | why it was cancelled or lost. With an `exit_code`: what else went wrong. A text for people |
+
+The states:
+
+| State | Meaning |
+|---|---|
+| `queued` | waits |
+| `assigned` | has its slots, the command is about to start |
+| `running` | the command runs |
+| `finished` | the command ended by itself, with any exit code |
+| `cancelled` | it was cancelled, ran out of time, or could not be started |
+| `lost` | its runner was restarted without it. How it ended is not known |
+
+The last three are final. An `assigned` run can go back to `queued`.
+
+## Events: `subscribe`
+
+```json request
+{"api":1,"type":"subscribe"}
+```
+
+First comes a snapshot like the one above, then every change as it happens, with
+nothing missing in between. There is no need to ask again and again.
+
+All events have `seq`, `ts` (when it happened) and `type`.
+
+### Runs
+
+All of them have `run`, `project`, `id`, `kind` and `weight`, and the other fields with
+the same meaning as in the snapshot when they apply.
+
+`run.queued`: a run waits. It is sent again when the reason in `waiting_for` changes, at
+most every 5 seconds for one run. It may also mean that a runner gave the run back,
+which is then in `runner`; the run waits again and belongs to no runner.
+
+```json event
+{"seq":812,"ts":"2026-01-01T17:36:10Z","type":"run.queued","run":"r-0c5e77a1",
+ "project":"game","id":"build","kind":"build","weight":4,
+ "waiting_for":"mac: waiting for editor to close"}
+```
+
+`run.assigned`: it got a runner. Its slots are taken from now on.
+
+```json event
+{"seq":813,"ts":"2026-01-01T17:38:00Z","type":"run.assigned","run":"r-0c5e77a1",
+ "project":"game","id":"build","kind":"build","runner":"mac","weight":4}
+```
+
+`run.started`: the command runs.
+
+```json event
+{"seq":814,"ts":"2026-01-01T17:38:00Z","type":"run.started","run":"r-0c5e77a1",
+ "project":"game","id":"build","kind":"build","runner":"mac","weight":4}
+```
+
+`run.finished`: the command ended by itself.
+
+```json event
+{"seq":815,"ts":"2026-01-01T17:40:03Z","type":"run.finished","run":"r-91bc04d2",
+ "project":"shop","id":"ios","kind":"build","runner":"mac","weight":4,
+ "exit_code":0,"duration_s":253.1}
+```
+
+`run.cancelled`: it was ended, or never started. `reason` says why.
+
+```json event
+{"seq":816,"ts":"2026-01-01T17:41:00Z","type":"run.cancelled","run":"r-0c5e77a1",
+ "project":"game","id":"build","kind":"build","runner":"mac","weight":4,
+ "duration_s":180.0,"reason":"timeout"}
+```
+
+`run.lost`: its runner was restarted without it. It is never started again by itself.
+
+```json event
+{"seq":817,"ts":"2026-01-01T17:42:00Z","type":"run.lost","run":"r-5d20aa3f",
+ "project":"shop","id":"unit","kind":"test","runner":"mac","weight":1,
+ "reason":"mac came back without it"}
+```
+
+### Runners
+
+`runner.online` and `runner.offline`: it has connected, or is no longer connected. Its
+runs stay assigned to it while it is away. After `runner.offline`, what was known about
+`blocked` no longer holds; if it still does, `runner.blocked` follows.
+
+```json event
+{"seq":818,"ts":"2026-01-01T17:43:00Z","type":"runner.online","runner":"mac"}
+```
+
+```json event
+{"seq":819,"ts":"2026-01-01T17:44:00Z","type":"runner.offline","runner":"mac"}
+```
+
+`runner.blocked`: nothing new starts there, or the reason has changed. The `reason` is
+the new value of `blocked` in the snapshot.
+
+```json event
+{"seq":820,"ts":"2026-01-01T17:45:00Z","type":"runner.blocked","runner":"mac",
+ "reason":"memory is low"}
+```
+
+`runner.free`: that is over, `blocked` is null again.
+
+```json event
+{"seq":821,"ts":"2026-01-01T17:46:00Z","type":"runner.free","runner":"mac"}
+```
+
+### Programs outside of diwork
+
+`external.started`: such a program takes slots now. It is sent again when their number
+changes.
+
+```json event
+{"seq":822,"ts":"2026-01-01T17:47:00Z","type":"external.started","runner":"mac",
+ "name":"editor","slots":3}
+```
+
+`external.stopped`: it no longer takes any.
+
+```json event
+{"seq":823,"ts":"2026-01-01T17:48:00Z","type":"external.stopped","runner":"mac",
+ "name":"editor","slots":3}
+```
+
+### What events do not tell
+
+Events have no `dir`, `used`, `slots` or `capabilities`, and a run that takes more slots
+than expected causes none. When you need these, ask for `status` on another connection
+after an event. Compare `seq`: a snapshot with a lower one than your last event is older
+than what you already know.
+
+### Less than everything
+
+`project`, `runner` and `run` limit both the snapshot and the events. Together they all
+have to match.
+
+```json request
+{"api":1,"type":"subscribe","project":"shop"}
+```
+
+```json request
+{"api":1,"type":"subscribe","runner":"mac"}
+```
+
+```json request
+{"api":1,"type":"subscribe","run":"r-91bc04d2"}
+```
+
+With `project` or `run`, nothing comes about runners and programs. With `runner`, a run
+is left out as long as it has no runner.
+
+### Coming back: `seq` and `since`
+
+`seq` only ever grows, also over restarts of the coordinator. Numbers may be skipped:
+because of a filter, and after a restart. A gap does not mean that something was lost.
+
+When the connection has ended, connect again and send the highest `seq` that you have
+seen, from an event or from a snapshot:
+
+```json request
+{"api":1,"type":"subscribe","since":823}
+```
+
+- If all later events are still known, only they come, without a snapshot. If there
+  were none, nothing comes until something happens.
+- Otherwise a snapshot comes first. It replaces everything you knew. This is always so
+  after a restart of the coordinator, and when more than 10,000 events were missed.
+
+So handle a snapshot at any time as "forget the old state, this is the new one".
+
+### Slow readers
+
+A program that does not read holds up nobody. At most 1024 events wait for it; then
+the connection is closed, perhaps in the middle of a line. Ignore a last line that is
+not complete, and come back with `since`.
+
+## Output: `logs`
+
+```json request
+{"api":1,"type":"logs","run":"r-91bc04d2","offset":0,"follow":false}
+```
+
+`offset`, `follow` and `run` are all required. The answer is the output there is, in
+pieces, and then `log_end`. With `"follow":true` it goes on to the end of the run. This
+works for any run whose runner still has its log, also long after it has ended.
+
+```json response
+{"type":"log","offset":0,"next":39,"stream":"out","data_b64":"aGVsbG8K"}
+```
+
+```json response
+{"type":"log","offset":39,"next":82,"stream":"err","data_b64":"d2FybmluZwo="}
+```
+
+```json response
+{"type":"log_end"}
+```
+
+- `stream` is `out` or `err`. The pieces come in the order in which they were read from
+  the command.
+- `data_b64` is Base64 (the standard alphabet, with padding) of the raw bytes. They may
+  be anything: not text at all, or a UTF-8 character that is cut between two pieces of
+  the same stream. Join the bytes before you decode them as text. A piece has at most
+  64 KiB of them.
+- `offset` and `next` are places in the log, not numbers of bytes of output. To go on
+  after a lost connection, use `next` of the last piece you have as `offset`. Any other
+  number except 0 is an error. `offset` of each piece is `next` of the one before it.
+
+If something cannot be read, an `error` comes instead of `log_end`: `log` or
+`runner_offline`.
+
+The output is only fetched as fast as you read it. A slow reader is not disconnected
+here, and the command does not wait for it.
+
+## Running commands
+
+### `submit`
+
+```json request
+{"api":1,"type":"submit","origin":"mac","dir":"/work/shop","project":"shop",
+ "command":"make ios","detach":true,
+ "env":{"PATH":"/usr/local/bin:/usr/bin:/bin","LANG":"en_US.UTF-8"},
+ "task":{"id":"ios","kind":"build","weight":4,"timeout_s":3600,"described":false}}
+```
+
+| Field | Meaning |
+|---|---|
+| `origin` | the name of the machine that `dir` is on, as in its `runner.toml` |
+| `dir` | an absolute path, without symbolic links: two runs never share a directory, and the paths are compared as they are |
+| `project` | a name for people and for filters |
+| `command` | what `bash -c` runs |
+| `env` | the variables of the command. The runner adds only those from its own `runner.toml` |
+| `detach` | true: the run does not depend on this connection. Default false |
+| `force` | true: start it without regard to slots, load and other programs. Default false |
+| `max_wait_s` | cancel it if it has not started after this many seconds. Default: wait forever |
+| `task` | see below |
+
+The task:
+
+| Field | Meaning |
+|---|---|
+| `id` | the name of the task, or any label |
+| `kind` | `test`, `e2e`, `build`, `check` or `other` |
+| `weight` | how many slots it takes, at least 1 |
+| `timeout_s` | end it after it has run for this many seconds |
+| `described` | false: it may run only on the machine `origin`. True: on any that has what it `needs` |
+| `weight_on` | another weight on some runners, like `{"attic":2}`. Optional |
+| `needs` | capabilities that the runner must have. Optional |
+| `prefer` | names of runners to wait for, as long as one of them is online. Optional |
+| `on` | the name of the only runner that may take it. Optional |
+| `locks` | names. Two runs with the same lock never run on one runner at the same time. Optional |
+| `keep_children` | true: do not end the processes that the command leaves behind. Default false |
+
+`diwork` reads `diwork.toml` before it submits. The socket does not: `task` is used as
+it is.
+
+The variables in `env` never appear in a snapshot, an event or an answer. The
+coordinator keeps them on its disk until the command starts.
+
+The answer has the id of the run:
+
+```json response
+{"type":"accepted","run":"r-91bc04d2"}
+```
+
+If the connection ends before this answer, it is not known whether the command was
+queued. Do not simply submit it again, or it may run twice. `status` shows what is there.
+
+Without `detach`, this connection **owns** the run: when it closes, the run is
+cancelled. After `accepted`, the run is followed on it to its end. These messages may
+come:
+
+`run`, whenever something about the run changes, with the same fields as in a snapshot:
+
+```json response
+{"type":"run","run":"r-91bc04d2","project":"shop","dir":"/work/shop","id":"ios",
+ "kind":"build","state":"running","runner":"mac","weight":4,
+ "submitted_at":"2026-01-01T17:35:48Z","started_at":"2026-01-01T17:35:50Z"}
+```
+
+`log`, as for `logs`, and at the end `log_end` and a last `run` with the result:
+
+```json response
+{"type":"run","run":"r-91bc04d2","project":"shop","dir":"/work/shop","id":"ios",
+ "kind":"build","state":"finished","runner":"mac","weight":4,
+ "submitted_at":"2026-01-01T17:35:48Z","started_at":"2026-01-01T17:35:50Z",
+ "exit_code":0,"duration_s":253.1}
+```
+
+Two things to know when output is late or missing:
+
+- An `error` with the code `log` before `log_end` means that some of the output is
+  missing. The result still follows. `diwork` itself does not treat such a run as a
+  success.
+- A `run` in a final state that has `"runner_offline":true` is not the last message. It
+  has the result, but the rest of the output waits for the runner to come back. That
+  may take any time, so decide yourself how long to wait.
+
+### `attach`
+
+Follows a run that exists, like the connection that submitted it:
+
+```json request
+{"api":1,"type":"attach","run":"r-91bc04d2","owner":false,"offset":39}
+```
+
+- `owner`: true makes this connection the owner of the run, in place of the one before.
+  Use this only to come back to your own run after a lost connection. After a restart of
+  the coordinator, an owner has 60 seconds to do so, or the run is cancelled. For a run
+  submitted with `detach` it has no effect. **With false, closing the connection never
+  harms the run.**
+- `offset`: where the output goes on, as for `logs`. Default 0, all of it.
+
+### `cancel`
+
+```json request
+{"api":1,"type":"cancel","run":"r-91bc04d2"}
+```
+
+```json response
+{"type":"ok"}
+```
+
+This only means that it was asked for. A command that runs gets SIGTERM, and SIGKILL
+after 10 seconds. The event `run.cancelled` says when it is over. If the command ends by
+itself in that moment, it is `run.finished`.
+
+### `why`
+
+Has the fields of `submit`, and answers what would happen to it now. Nothing is queued.
+
+```json request
+{"api":1,"type":"why","origin":"mac","dir":"/work/game","project":"game",
+ "command":"make","task":{"id":"build","kind":"build","weight":4,"timeout_s":3600,
+ "described":true,"needs":["node"]}}
+```
+
+It would start at once:
+
+```json response
+{"type":"why","runner":"mac","reason":"mac: can start now with 4 slots"}
+```
+
+It would not:
+
+```json response
+{"type":"why","reason":"mac: 1 of 4 slots free"}
+```
+
+## Runners: `drain`
+
+Nothing new starts on a runner that drains; what runs there goes on. This is remembered
+over restarts. `"on":false` ends it.
+
+```json request
+{"api":1,"type":"drain","runner":"mac","on":true}
+```
+
+The answer is `ok`, also when nothing has changed.
+
+## Errors
+
+```json response
+{"type":"error","code":"unknown_run","message":"there is no run r-00000000"}
+```
+
+Decide by `code`. The `message` is for people and may change.
+
+| Code | Meaning | The connection |
+|---|---|---|
+| `bad_request` | not JSON, too long, an unknown `type`, or a field is missing or has a wrong type | is closed |
+| `unsupported_api` | the coordinator does not speak the version in `api` | is closed |
+| `invalid_submit` | a weight of 0, or `dir` is not an absolute path | stays |
+| `unknown_run` | there never was such a run | stays |
+| `damaged_run` | the run has ended, but what was stored about it cannot be read | stays |
+| `run_ended` | `cancel` for a run that has already ended | stays |
+| `unknown_runner` | `drain` for a runner that has never connected | stays |
+| `runner_offline` | `logs`: the runner that has the output is not connected | stays |
+| `log` | some of the output cannot be read, was not stored, or did not come within 60 seconds. For `logs` this is the end of the answer, after `submit` and `attach` the result follows | stays |
+| `runner_protocol` | only for runners: its version does not fit | is closed |
+| `runner_name` | only for runners: one with this name is connected | is closed |
+
+When the coordinator ends, connections are closed without an error.
+
+## Compatibility
+
+Within version 1, fields, events, types of messages, error codes, states and kinds are
+only ever added. What is there keeps its name and meaning. So:
+
+- Ignore fields that you do not know.
+- Ignore events and messages with a `type` that you do not know, but remember their `seq`.
+- Show a state or a kind that you do not know as it is, and treat such a state as not
+  final.
+- Do not take texts for people apart: `message`, `reason`, `waiting_for`, `blocked`.
+- Do not rely on the order of fields.
+
+A change that breaks this gets a new number in `api`. A coordinator that does not speak
+yours says `unsupported_api`.
+
+## What is not public
+
+Runners use the same socket. They begin with a request of the type `runner_hello`, and
+what follows is internal: it has a version of its own and may change at any time. Do not
+send it. A connection that does counts as a runner, and would be given commands to run.
+
+The files in the state directory, the database among them, are internal as well.

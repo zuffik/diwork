@@ -1,0 +1,439 @@
+//! The commands that look at what is there, and the example for other programs.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
+use std::process::Command;
+
+use libc::{SIGINT, SIGKILL, SIGPIPE, SIGTERM};
+use serde_json::{Value, json};
+
+use super::WAIT_FOR_GO;
+use super::harness::{Client, Ended, MOMENT, Place, eventually, wait};
+
+/// Starts a detached run and returns its id.
+fn detached(place: &Place, command: &str) -> String {
+    let ended = place.client(["--detach", "work", command]).end();
+    assert_eq!(ended.code, Some(0), "{ended:?}");
+    ended.out().trim_end().to_string()
+}
+
+fn state(place: &Place, run: &str) -> Value {
+    let runs = place.runs();
+    let run = runs.iter().find(|r| r["run"] == run).unwrap();
+    run["state"].clone()
+}
+
+#[track_caller]
+fn quiet(ended: &Ended) {
+    assert_eq!((ended.code, ended.out(), ended.err()), (Some(0), "", ""));
+}
+
+// --- status and runners --------------------------------------------------
+
+#[test]
+fn status_is_plain_text_or_the_snapshot_as_it_came() {
+    let place = Place::running();
+    let status = |args: &[&str]| {
+        let ended = place.client(["status"].iter().chain(args)).end();
+        assert_eq!((ended.code, ended.err()), (Some(0), ""));
+        ended.out().to_string()
+    };
+    assert_eq!(status(&[]), "box  0/8   idle\n");
+    detached(&place, WAIT_FOR_GO);
+    place.until_state("running");
+    let waiting = detached(&place, "true");
+    let text = status(&[]);
+    assert!(text.starts_with("box  1/8   work until (other, "), "{text}");
+    let reason = "\nwaiting    work true (other, 1) · directory in use by r-";
+    assert!(text.contains(reason), "{text}");
+
+    let line = status(&["--json"]);
+    assert_eq!(line.matches('\n').count(), 1);
+    let snapshot: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(snapshot["type"], "snapshot");
+    assert_eq!(snapshot["runs"][1]["run"], waiting);
+    place.go();
+}
+
+#[test]
+fn status_json_keeps_what_this_version_does_not_know() {
+    let place = Place::new();
+    let listener = UnixListener::bind(place.path("state/diwork.sock")).unwrap();
+    let line = r#"{"new":[1, 2],"type":"snapshot","api":1,"seq":1,"runs":[],"runners":[]}"#;
+    let mut client = place.client(["status", "--json"]);
+    let mut stream = accept(&listener);
+    writeln!(stream, "{line}").unwrap();
+    assert!(wait(&mut client.child).success());
+    assert_eq!(client.read("out"), format!("{line}\n").as_bytes());
+}
+
+#[test]
+fn a_drained_runner_starts_nothing_until_it_is_resumed() {
+    let place = Place::running();
+    // What follows is what this machine can do.
+    let list = || place.client(["runner", "list"]).end().out().to_string();
+    assert!(list().starts_with("box  online  0/8  "), "{}", list());
+    quiet(&place.client(["runner", "drain", "box"]).end());
+    assert!(list().starts_with("box  draining  0/8  "), "{}", list());
+    let status = place.client(["status"]).end();
+    assert_eq!(status.out(), "box  0/8   draining\n");
+    let run = detached(&place, "true");
+    std::thread::sleep(MOMENT);
+    assert_eq!(state(&place, &run), "queued");
+    quiet(&place.client(["runner", "resume", "box"]).end());
+    assert_eq!(place.client(["wait", &run]).end().code, Some(0));
+    for command in ["drain", "resume"] {
+        let ended = place.client(["runner", command, "attic"]).end();
+        ended.failed_with("there is no runner attic");
+    }
+}
+
+// --- one run -------------------------------------------------------------
+
+#[test]
+fn wait_returns_the_run_exit_code() {
+    let place = Place::running();
+    let run = detached(&place, &format!("echo output; {WAIT_FOR_GO}; exit 7"));
+    let mut waiting = place.client(["wait", &run]);
+    place.until_state("running");
+    std::thread::sleep(MOMENT);
+    assert!(waiting.is_running());
+    place.go();
+    // Also for a run that has already ended.
+    for ended in [waiting.end(), place.client(["wait", &run]).end()] {
+        assert_eq!((ended.code, ended.out(), ended.err()), (Some(7), "", ""));
+    }
+
+    let run = detached(&place, "exec sleep 100");
+    let waiting = place.client(["wait", &run]);
+    place.until_state("running");
+    quiet(&place.client(["cancel", &run]).end());
+    waiting
+        .end()
+        .failed_with(&format!("{run} was ended: cancelled"));
+    let unknown = place.client(["wait", "r-00000000"]).end();
+    unknown.failed_with("there is no run r-00000000");
+}
+
+#[test]
+fn the_result_is_known_also_when_the_runner_is_away() {
+    let place = Place::running();
+    let run = detached(&place, "exit 7");
+    place.until_state("finished");
+    place.end("runner", SIGTERM);
+    assert_eq!(place.client(["wait", &run]).end().code, Some(7));
+    let ended = place.client(["logs", &run]).end();
+    ended.failed_with("box, which has the output, is not connected");
+}
+
+#[test]
+fn logs_follow_ends_with_the_run() {
+    let place = Place::running();
+    let command = format!("printf 'a\\377'; echo b >&2; {WAIT_FOR_GO}; printf end; exit 3");
+    let run = detached(&place, &command);
+    let mut following = place.client(["logs", "-f", &run]);
+    eventually("the first output", || {
+        (following.read("out") == b"a\xff").then_some(())
+    });
+    // Without -f it ends although the run goes on.
+    let now = place.client(["logs", &run]).end();
+    let expected = |out: &[u8]| Ended {
+        code: Some(0),
+        out: out.into(),
+        err: b"b\n".into(),
+    };
+    assert_eq!(now, expected(b"a\xff"));
+    assert!(following.is_running());
+    place.go();
+    assert_eq!(following.end(), expected(b"a\xffend"));
+    assert_eq!(place.client(["logs", &run]).end(), expected(b"a\xffend"));
+}
+
+#[test]
+fn logs_that_are_not_there_are_125() {
+    let place = Place::running();
+    let run = detached(&place, "echo x; rm \"$DIWORK_STATE_DIR\"/logs/*");
+    place.until_state("finished");
+    for args in [&["logs", &run][..], &["logs", "-f", &run]] {
+        let ended = place.client(args).end();
+        ended.failed_with("some output is missing: ");
+    }
+}
+
+#[test]
+fn cancel_of_an_unknown_run_is_125() {
+    let place = Place::running();
+    let ended = place.client(["cancel", "r-00000000"]).end();
+    ended.failed_with("there is no run r-00000000");
+    let run = detached(&place, "true");
+    place.until_state("finished");
+    let ended = place.client(["cancel", &run]).end();
+    ended.failed_with(&format!("{run} has already ended"));
+}
+
+#[test]
+fn the_beginning_of_an_id_is_enough_when_only_one_run_has_it() {
+    let place = Place::running();
+    let run = detached(&place, "exec sleep 100");
+    // Too little to mean one run, even if there is only one.
+    for short in ["", "r", "r-"] {
+        let ended = place.client(["cancel", short]).end();
+        ended.failed_with("is not the id of a run");
+    }
+    let other = if run.starts_with("r-0") { "r-1" } else { "r-0" };
+    let ended = place.client(["cancel", other]).end();
+    ended.failed_with(&format!("{other} is not the beginning"));
+    quiet(&place.client(["cancel", &run[..6]]).end());
+    assert_eq!(place.until_state("cancelled")["run"], run);
+}
+
+#[test]
+fn whoever_only_looks_at_a_run_never_ends_it() {
+    let place = Place::running();
+    // Not detached, so it has an owner.
+    let owner = place.run(&format!("echo begin; {WAIT_FOR_GO}; exit 4"));
+    let run = place.until_state("running")["run"].clone();
+    let run = run.as_str().unwrap();
+    for signal in [SIGINT, SIGTERM, SIGKILL] {
+        let following = place.client(["logs", "-f", run]);
+        following.until_out("begin");
+        let waiting = place.client(["wait", run]);
+        std::thread::sleep(MOMENT);
+        following.signal(signal);
+        waiting.signal(signal);
+        following.end();
+        waiting.end();
+    }
+    std::thread::sleep(MOMENT);
+    assert_eq!(state(&place, run), "running");
+    place.go();
+    assert_eq!(owner.end().code, Some(4));
+}
+
+#[test]
+fn followers_survive_a_restart_of_the_coordinator() {
+    let place = Place::running();
+    let command = format!("echo begin; {WAIT_FOR_GO}; echo end; exit 6");
+    let run = detached(&place, &command);
+    let following = place.client(["logs", "-f", &run]);
+    let waiting = place.client(["wait", &run]);
+    following.until_out("begin\n");
+    // The other one shows nothing by which to tell that it is connected.
+    std::thread::sleep(MOMENT);
+    place.end("coordinator", SIGKILL);
+    std::thread::sleep(MOMENT);
+    place.start("coordinator");
+    place.go();
+    let ended = waiting.end();
+    assert_eq!((ended.code, ended.err()), (Some(6), ""));
+    let ended = following.end();
+    assert_eq!((ended.code, ended.out()), (Some(0), "begin\nend\n"));
+}
+
+// --- events --------------------------------------------------------------
+
+#[test]
+fn events_are_lines_with_the_local_time_or_what_came() {
+    let place = Place::running();
+    let raw = place.client(["events", "--json"]);
+    raw.until_out("\"snapshot\"");
+    let mut command = place.diwork();
+    command.arg("events").env("TZ", "XXX-3");
+    let lines = Client::start(command);
+    // It prints nothing until something happens.
+    eventually("both", || {
+        place.client(["runner", "drain", "box"]).end();
+        place.client(["runner", "resume", "box"]).end();
+        let out = lines.read("out");
+        out.ends_with(b"runner.free       box\n").then_some(())
+    });
+    let run = detached(&place, "exit 3");
+    let finished = format!("  run.finished      {run}  work exit (other, 1) · box · exit code 3");
+    lines.until_out(&finished);
+    raw.until_out("run.finished");
+
+    let out = String::from_utf8(raw.read("out")).unwrap();
+    let last: Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+    assert_eq!((&last["run"], &last["exit_code"]), (&json!(run), &json!(3)));
+    let ts = last["ts"].as_str().unwrap();
+    let hour = (ts[11..13].parse::<u32>().unwrap() + 3) % 24;
+    let out = String::from_utf8(lines.read("out")).unwrap();
+    let line = out.lines().last().unwrap();
+    assert!(line.starts_with(&format!("{hour:02}{}  ", &ts[13..19])));
+    assert_eq!(String::from_utf8(lines.read("err")).unwrap(), "");
+}
+
+/// Waits for a client and reads its request.
+fn accept(listener: &UnixListener) -> UnixStream {
+    listener.set_nonblocking(true).unwrap();
+    let (stream, _) = eventually("a client", || listener.accept().ok());
+    stream.set_nonblocking(false).unwrap();
+    stream
+}
+
+fn request(stream: &UnixStream) -> Value {
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).unwrap();
+    serde_json::from_str(&line).unwrap()
+}
+
+#[test]
+fn events_go_on_from_the_last_one_and_skip_what_they_cannot_read() {
+    let place = Place::new();
+    let listener = UnixListener::bind(place.path("state/diwork.sock")).unwrap();
+    let raw = place.client(["events", "--json"]);
+    let mut stream = accept(&listener);
+    assert_eq!(request(&stream), json!({"api": 1, "type": "subscribe"}));
+    let news = r#"{"seq":8,"ts":"x","type":"news.arrived", "x":[]}"#;
+    let snapshot = r#"{"type":"snapshot","api":1,"seq":7,"runners":[],"runs":[]}"#;
+    write!(stream, "{snapshot}\n{{nonsense\n{news}\n{{\"half").unwrap();
+    drop(stream);
+    let stream = accept(&listener);
+    assert_eq!(request(&stream)["since"], 8);
+    raw.until_err("diwork: connected to the coordinator again\n");
+    assert_eq!(raw.read("out"), format!("{snapshot}\n{news}\n").as_bytes());
+    drop((raw, stream));
+
+    let lines = place.client(["events"]);
+    let mut stream = accept(&listener);
+    request(&stream);
+    let known = r#"{"seq":9,"ts":"x","type":"runner.online","runner":"box","new":1}"#;
+    write!(stream, "{snapshot}\n{{nonsense\n{news}\n{known}\n").unwrap();
+    lines.until_out("box\n");
+    assert_eq!(lines.read("out"), b"x  runner.online     box\n");
+}
+
+#[test]
+fn events_reconnect_after_a_restart_and_say_so() {
+    let place = Place::running();
+    let events = place.client(["events", "--json"]);
+    events.until_out("snapshot");
+    place.end("coordinator", SIGTERM);
+    std::thread::sleep(MOMENT);
+    place.start("coordinator");
+    events.until_err("diwork: connected to the coordinator again\n");
+    events.until_err("diwork: some events in between may be missing\n");
+    let run = detached(&place, "true");
+    events.until_out(&run);
+}
+
+#[test]
+fn an_error_instead_of_events_is_125() {
+    let place = Place::new();
+    let listener = UnixListener::bind(place.path("state/diwork.sock")).unwrap();
+    let events = place.client(["events"]);
+    let mut stream = accept(&listener);
+    writeln!(
+        stream,
+        r#"{{"type":"error","code":"x","message":"no more"}}"#
+    )
+    .unwrap();
+    events.end().failed_with("diwork: no more\n");
+}
+
+// --- a closed stdout -----------------------------------------------------
+
+#[test]
+fn a_closed_stdout_ends_every_command_quietly() {
+    let place = Place::running();
+    let run = detached(&place, "echo begin; exec sleep 100");
+    place.until_state("running");
+    for args in [
+        &["status"][..],
+        &["status", "--json"],
+        &["runner", "list"],
+        &["logs", &run],
+        // These have nothing more to write, and notice it all the same.
+        &["logs", "-f", &run],
+        &["events"],
+        &["events", "--json"],
+    ] {
+        let mut command = place.diwork();
+        command.args(args);
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let ended = Client::start_with_stdout(command, writer.into()).end();
+        assert_eq!(ended.code, Some(128 + SIGPIPE), "{args:?}");
+        assert_eq!(ended.err(), "", "{args:?}");
+    }
+    assert_eq!(state(&place, &run), "running");
+}
+
+#[test]
+fn a_reader_that_leaves_later_is_noticed_without_an_event() {
+    let place = Place::running();
+    let mut command = place.diwork();
+    command.args(["events", "--json"]);
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    let events = Client::start_with_stdout(command, writer.into());
+    reader.read_exact(&mut [0]).unwrap();
+    drop(reader);
+    let ended = events.end();
+    assert_eq!((ended.code, ended.err()), (Some(128 + SIGPIPE), ""));
+}
+
+// --- arguments -----------------------------------------------------------
+
+#[test]
+fn wrong_arguments_of_a_command_show_how_it_is_used() {
+    let place = Place::new();
+    for (args, message) in [
+        (&["status", "-x"][..], "status [--json]"),
+        (&["events", "x"], "events [--json]"),
+        (&["logs"], "logs [-f] <run>"),
+        (&["logs", "-x"], "logs [-f] <run>"),
+        (&["cancel"], "cancel <run>"),
+        (&["wait", "a", "b"], "wait <run>"),
+        (&["runner"], "runner list"),
+        (&["runner", "drain"], "runner drain <name>"),
+    ] {
+        place.client(args).end().failed_with(message);
+    }
+    place
+        .client(["status"])
+        .end()
+        .failed_with("the coordinator is not running");
+}
+
+// --- the example ---------------------------------------------------------
+
+/// Builds the example next to the binary, unless it is up to date.
+fn watch() -> std::path::PathBuf {
+    // <target>/<profile>/diwork
+    let binary = Path::new(env!("CARGO_BIN_EXE_diwork"));
+    let profile = binary.parent().unwrap();
+    let mut cargo = Command::new(env!("CARGO"));
+    cargo.current_dir(env!("CARGO_MANIFEST_DIR"));
+    cargo.args(["build", "--quiet", "--offline", "--example", "watch"]);
+    if profile.ends_with("release") {
+        cargo.arg("--release");
+    }
+    cargo.arg("--target-dir").arg(profile.parent().unwrap());
+    assert!(cargo.status().unwrap().success());
+    profile.join("examples/watch")
+}
+
+#[test]
+fn watch_example_reconnects_after_a_restart() {
+    let example = watch();
+    let place = Place::running();
+    let first = detached(&place, WAIT_FOR_GO);
+    place.until_state("running");
+    let watching = Client::start(place.command(&example));
+    watching.until_out("box: 1 of 8 slots");
+    watching.until_out(&first);
+    let count = |text: &str| {
+        let out = String::from_utf8(watching.read("out")).unwrap();
+        out.matches(text).count()
+    };
+    let snapshots = count("box: 1 of 8 slots");
+    place.end("coordinator", SIGKILL);
+    std::thread::sleep(MOMENT);
+    place.start("coordinator");
+    eventually("the state again", || {
+        (count("box: ") > snapshots).then_some(())
+    });
+    place.go();
+    watching.until_out(&format!("run.finished {first}"));
+}

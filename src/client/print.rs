@@ -4,11 +4,14 @@
 
 use std::fs::File;
 use std::io::{self, ErrorKind, Write};
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::Builder;
+use std::time::Duration;
 
+use anyhow::Context;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::time::sleep;
 
 use crate::proto::Stream;
 
@@ -58,6 +61,52 @@ impl Messages {
     }
 }
 
+/// Nobody reads stdout or stderr any more. The client ends without a word then.
+#[derive(Debug)]
+pub struct Closed;
+
+impl std::fmt::Display for Closed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("nobody reads the output")
+    }
+}
+
+impl std::error::Error for Closed {}
+
+/// Writes at once, and waits for a slow reader.
+pub fn to_stdout(data: &[u8]) -> anyhow::Result<()> {
+    write_to(io::stdout().as_fd(), data)
+}
+
+pub fn to_stderr(data: &[u8]) -> anyhow::Result<()> {
+    write_to(io::stderr().as_fd(), data)
+}
+
+fn write_to(fd: BorrowedFd<'_>, data: &[u8]) -> anyhow::Result<()> {
+    let written = unbuffered(fd).and_then(|mut to| write(&mut to, data));
+    match written {
+        Err(e) if e.kind() == ErrorKind::BrokenPipe => Err(Closed.into()),
+        result => result.context("cannot write the output"),
+    }
+}
+
+/// Returns once nobody can read stdout any more, also while nothing is written.
+pub async fn stdout_closed() -> Closed {
+    loop {
+        let mut out = libc::pollfd {
+            fd: io::stdout().as_raw_fd(),
+            // Without it, macOS does not tell of the other end.
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let found = unsafe { libc::poll(&mut out, 1, 0) };
+        if found == 1 && out.revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+            return Closed;
+        }
+        sleep(Duration::from_millis(250)).await;
+    }
+}
+
 pub type Printed = oneshot::Receiver<io::Result<()>>;
 
 /// What the threads print, and how to hear that they are done: when they have
@@ -70,10 +119,15 @@ pub struct Printing {
 }
 
 pub fn start() -> io::Result<Printing> {
-    // Without the buffers of the standard library.
-    let out = File::from(io::stdout().as_fd().try_clone_to_owned()?);
-    let err = File::from(io::stderr().as_fd().try_clone_to_owned()?);
-    start_on(out, err)
+    start_on(
+        unbuffered(io::stdout().as_fd())?,
+        unbuffered(io::stderr().as_fd())?,
+    )
+}
+
+/// The same file without the buffer of the standard library.
+fn unbuffered(fd: BorrowedFd<'_>) -> io::Result<File> {
+    Ok(File::from(fd.try_clone_to_owned()?))
 }
 
 fn start_on(

@@ -2,6 +2,7 @@
 //! of its own. Every test has its own directories. The processes that the runner
 //! sees outside of runs come from a file.
 
+mod commands;
 mod harness;
 
 use std::ffi::OsString;

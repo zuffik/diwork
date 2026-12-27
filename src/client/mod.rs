@@ -2,8 +2,11 @@
 //!
 //! What diwork itself has to say goes to stderr and starts with `diwork: `.
 
+pub mod events;
+pub mod existing;
 mod print;
 pub mod run;
+pub mod status;
 
 use serde_json::Value;
 use serde_json::error::Category;
@@ -20,15 +23,21 @@ use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::time::{sleep, timeout};
 
+pub use print::Closed;
+
 use crate::cli::RunArgs;
 use crate::config::tasks::git_root;
 use crate::config::{load_runner, resolve};
 use crate::paths;
-use crate::proto::{ClientRequest, Request, Response, Submit};
+use crate::proto::{ClientRequest, Request, Response, Snapshot, Submit};
 use crate::wire::{Lines, WireError, send};
 
 /// How long a coordinator that was just started may take to listen.
 const START_WITHIN: Duration = Duration::from_secs(5);
+/// Between two attempts to connect again.
+const RETRY: Duration = Duration::from_millis(250);
+/// A restart of the coordinator or the runner is over before this, so nobody has to know.
+const QUIET: Duration = Duration::from_secs(5);
 
 /// Prints a message of diwork. Whoever does not listen misses it.
 pub fn say(message: &str) {
@@ -123,6 +132,18 @@ impl Conn {
         }
     }
 
+    /// The next line as it came, or None when the connection is gone.
+    async fn next_line(&mut self) -> Option<Vec<u8>> {
+        self.lines.next_line().await.ok().flatten()
+    }
+
+    async fn snapshot(&mut self) -> anyhow::Result<Snapshot> {
+        match self.ask(Request::Status).await? {
+            Response::Snapshot(snapshot) => Ok(snapshot),
+            other => bail!(refusal(other)),
+        }
+    }
+
     /// Returns once the coordinator is gone, even if what it sent before was not
     /// read yet.
     pub async fn closed(&self) {
@@ -147,6 +168,14 @@ impl Conn {
     }
 }
 
+/// What to say about an answer that is not the one asked for.
+fn refusal(answer: Response) -> String {
+    match answer {
+        Response::Error { message, .. } => message,
+        _ => "the coordinator gave an unexpected answer".into(),
+    }
+}
+
 /// Whether the coordinator is the one that launchd takes care of. A state
 /// directory chosen by hand belongs to one that somebody started by hand.
 fn is_service(state_dir: Option<&OsStr>) -> bool {
@@ -165,9 +194,13 @@ fn kickstart() -> Command {
     command
 }
 
+pub fn socket() -> anyhow::Result<PathBuf> {
+    Ok(paths::state_dir()?.join("diwork.sock"))
+}
+
 /// Turns the arguments into a request and finds the socket to send it to.
 pub fn prepare(args: RunArgs) -> anyhow::Result<(Request, PathBuf)> {
-    let socket = paths::state_dir()?.join("diwork.sock");
+    let socket = socket()?;
     let config = paths::config_dir()?;
     let dir = args.dir.display();
     // The same directory by another path must not count as another one.
