@@ -324,7 +324,8 @@ A command gets the variables of the terminal in which you called `diwork`, also 
 and those from `env` in `runner.toml`, which win. It gets nothing from the environment of
 the services. Variables that are not valid UTF-8 are left out with a message.
 
-diwork adds `DIWORK_RUN`, the id of the run. It wins over both.
+diwork adds `DIWORK_RUN`, the id of the run. It wins over both. `DIWORK_SCOPE` is for
+diwork itself.
 
 ## diwork inside of diwork
 
@@ -345,12 +346,17 @@ diwork: running inside r-91bc02aa, no slots of its own
 - The outer run must hold every lock that the inner command needs. If one is missing,
   `diwork` ends with 125 and names it: waiting for it could take forever. The same holds for
   `needs` that this machine does not have. Give the outer command these locks.
-- In another directory, the inner command keeps other runs out as long as it runs. If
-  another run is active there, `diwork` ends with 125 and names it instead of waiting.
+- In another directory, the inner command keeps other runs out as long as its `diwork`
+  runs. If another run is active there, `diwork` ends with 125 and names it instead of
+  waiting. Between commands inside of the same outer run there is no such protection,
+  neither by the directory nor by a lock: the outer run holds both for all of them.
 - The processes of the inner command belong to the outer run, and end with it at the
   latest, also with `keep_children = true`. What the inner command leaves behind ends with
   it, but diwork looks only every 2 seconds: something that a very short command left may
   stay until the outer run ends.
+- That is different for a program that is not part of the run but has its `DIWORK_RUN`: a
+  `shared` one, or one that has detached itself unseen. While the run is active, a command
+  that such a program starts with `diwork` runs inside of it too, but does not end with it.
 - `diwork status` and `diwork logs` show only the outer run, whose output has everything.
 - `--detach` puts the command into the queue as usual. Do not wait for it inside of the
   outer run. `--max-wait` has no effect inside, as nothing waits.
