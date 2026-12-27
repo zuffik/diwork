@@ -1,7 +1,10 @@
 //! Where diwork keeps its state and configuration.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::fs::{DirBuilder, File, OpenOptions, Permissions, TryLockError};
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 
@@ -36,6 +39,30 @@ fn dir(
         .filter(|v| !v.is_empty())
         .context("HOME is not set, so there is no default directory")?;
     Ok(PathBuf::from(home).join(under_home))
+}
+
+/// Makes sure that `dir` exists and that only this user can look into it.
+pub(crate) fn private_dir(dir: &Path) -> io::Result<()> {
+    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    std::fs::set_permissions(dir, Permissions::from_mode(0o700))
+}
+
+/// Locks a file, which is created, until the result is dropped. None when
+/// another process holds it.
+pub(crate) fn lock(path: &Path) -> anyhow::Result<Option<File>> {
+    let context = || format!("cannot lock {}", path.display());
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)
+        .with_context(context)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(e).with_context(context),
+    }
 }
 
 #[cfg(test)]

@@ -27,10 +27,10 @@ const OPEN_FILES: rlim_t = 65536;
 /// the output is read only this much longer.
 const READ_REST: Duration = Duration::from_secs(2);
 /// How often to look whether processes that got a signal are gone.
-const LOOK_EVERY: Duration = Duration::from_millis(50);
+pub(super) const LOOK_EVERY: Duration = Duration::from_millis(50);
 /// Even SIGKILL cannot end a process stuck in the system. The run ends without
 /// it after this long.
-const KILL_PATIENCE: Duration = Duration::from_secs(5);
+pub(super) const KILL_PATIENCE: Duration = Duration::from_secs(5);
 
 /// Gives the living processes known to belong to a run: pid and start time.
 /// Every call looks again. It may block.
@@ -174,12 +174,18 @@ fn set_limits(nice: i32) -> io::Result<()> {
     Ok(())
 }
 
+/// On macOS a new pipe is for a moment inherited by whatever starts just then, so
+/// two programs must not start at once: one would hold the pipes of the other open.
+static STARTING: Mutex<()> = Mutex::new(());
+
+/// Starts a program that is not a run, without making it hold the pipes of one.
+pub(super) fn start_helper(command: &mut Command) -> io::Result<Child> {
+    let _one_at_a_time = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
+    command.spawn()
+}
+
 /// Starts the command and returns the other ends of its stdout and stderr.
 fn start(mut command: Command) -> io::Result<(Child, Receiver, Receiver)> {
-    // On macOS a new pipe is for a moment inherited by whatever starts just then,
-    // so two commands must not start at once: one would hold the pipes of the
-    // other open.
-    static STARTING: Mutex<()> = Mutex::new(());
     let _one_at_a_time = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
 
     let (out, out_writer) = io::pipe()?;
@@ -376,12 +382,12 @@ impl Main {
 }
 
 /// 0, 1 and negative numbers mean more than one process, or the whole system.
-fn may_signal(pid: i32) -> bool {
+pub(super) fn may_signal(pid: i32) -> bool {
     pid > 1 && pid != std::process::id() as i32
 }
 
 /// Whether the pid still belongs to the process that started at that time.
-fn is_same(pid: i32, start: u64) -> bool {
+pub(super) fn is_same(pid: i32, start: u64) -> bool {
     procs::start_time(pid) == Some(start)
 }
 

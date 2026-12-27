@@ -1,8 +1,8 @@
 //! The unix socket: who may listen on it, and what is said on a connection.
 
-use std::fs::{DirBuilder, File, OpenOptions, Permissions, TryLockError};
+use std::fs::Permissions;
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,6 +20,7 @@ use super::core::{Conn, Core, Filter, First, Missing};
 use super::logs::{Mode, closed, follow};
 use super::state::Timing;
 use super::store::Store;
+use crate::paths;
 use crate::proto::{
     API, ClientRequest, FromRunner, RUNNER_PROTOCOL, Request, Response, RunnerHello, Submit,
 };
@@ -47,11 +48,13 @@ pub async fn serve_until(
     timing: Timing,
     stop: impl Future<Output = ()>,
 ) -> anyhow::Result<()> {
-    prepare_dir(state_dir)
+    paths::private_dir(state_dir)
         .with_context(|| format!("cannot use the state directory {}", state_dir.display()))?;
     // Held until the end. Without it, two that start at once could both find a
     // stale socket.
-    let _lock = lock(&state_dir.join("coordinator.lock"))?;
+    let Some(_lock) = paths::lock(&state_dir.join("coordinator.lock"))? else {
+        bail!("a coordinator is already running");
+    };
     let socket = state_dir.join("diwork.sock");
     remove_stale(&socket).await?;
     let tick = timing.tick;
@@ -109,25 +112,6 @@ struct Closing<'a>(&'a Core);
 impl Drop for Closing<'_> {
     fn drop(&mut self) {
         self.0.close();
-    }
-}
-
-fn prepare_dir(dir: &Path) -> io::Result<()> {
-    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-    std::fs::set_permissions(dir, Permissions::from_mode(0o700))
-}
-
-fn lock(path: &Path) -> anyhow::Result<File> {
-    let file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(path)?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(TryLockError::WouldBlock) => bail!("a coordinator is already running"),
-        Err(TryLockError::Error(e)) => Err(e).context("cannot lock the state directory"),
     }
 }
 

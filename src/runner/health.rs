@@ -1,32 +1,50 @@
 //! Memory pressure and load of this machine.
 
 use crate::proto::Pressure;
+use crate::runner::trouble::Trouble;
 
 pub trait Health: Send {
     /// Memory pressure and the load average of the last minute.
     fn read(&mut self) -> (Pressure, f64);
 }
 
-/// The machine this runs on.
-pub struct SystemHealth;
+/// The machine this runs on. What it does not say counts as calm, or nothing
+/// would ever start.
+#[derive(Default)]
+pub struct SystemHealth {
+    pressure: Trouble,
+    load: Trouble,
+}
 
 impl Health for SystemHealth {
     fn read(&mut self) -> (Pressure, f64) {
-        (pressure(), load())
+        let pressure = self.pressure.unless(pressure(), || {
+            "cannot read the memory pressure, taking it for normal".into()
+        });
+        let load = self
+            .load
+            .unless(load(), || "cannot read the load, taking it for none".into());
+        (pressure.unwrap_or(Pressure::Normal), load.unwrap_or(0.0))
     }
 }
 
-/// 0 when the system does not say.
-fn load() -> f64 {
-    let mut average = [0.0];
-    match unsafe { libc::getloadavg(average.as_mut_ptr(), 1) } {
-        1 => average[0],
-        _ => 0.0,
+/// For tests: always calm.
+pub struct CalmHealth;
+
+impl Health for CalmHealth {
+    fn read(&mut self) -> (Pressure, f64) {
+        (Pressure::Normal, 0.0)
     }
+}
+
+fn load() -> Option<f64> {
+    let mut average = [0.0];
+    let read = unsafe { libc::getloadavg(average.as_mut_ptr(), 1) };
+    (read == 1).then_some(average[0])
 }
 
 #[cfg(target_os = "macos")]
-fn pressure() -> Pressure {
+fn pressure() -> Option<Pressure> {
     let mut code = 0u32;
     let mut size = size_of::<u32>();
     let result = unsafe {
@@ -38,16 +56,12 @@ fn pressure() -> Pressure {
             0,
         )
     };
-    if result == 0 {
-        pressure_from_code(code)
-    } else {
-        Pressure::Normal
-    }
+    (result == 0).then(|| pressure_from_code(code))
 }
 
 #[cfg(not(target_os = "macos"))]
-fn pressure() -> Pressure {
-    pressure_from_meminfo(&std::fs::read_to_string("/proc/meminfo").unwrap_or_default())
+fn pressure() -> Option<Pressure> {
+    pressure_from_meminfo(&std::fs::read_to_string("/proc/meminfo").ok()?)
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -59,19 +73,18 @@ fn pressure_from_code(code: u32) -> Pressure {
     }
 }
 
-/// Linux has no levels: under 1 GB available is critical. Not knowing is normal,
-/// or nothing would ever start.
+/// Linux has no levels: under 1 GB available is critical.
 #[cfg(any(not(target_os = "macos"), test))]
-fn pressure_from_meminfo(meminfo: &str) -> Pressure {
+fn pressure_from_meminfo(meminfo: &str) -> Option<Pressure> {
     const GB_IN_KB: u64 = 1024 * 1024;
     let available_kb = meminfo
         .lines()
         .find_map(|line| line.strip_prefix("MemAvailable:"))
-        .and_then(|rest| rest.trim().trim_end_matches(" kB").parse::<u64>().ok());
-    match available_kb {
-        Some(kb) if kb < GB_IN_KB => Pressure::Critical,
-        _ => Pressure::Normal,
-    }
+        .and_then(|rest| rest.trim().trim_end_matches(" kB").parse::<u64>().ok())?;
+    Some(match available_kb < GB_IN_KB {
+        true => Pressure::Critical,
+        false => Pressure::Normal,
+    })
 }
 
 #[cfg(test)]
@@ -90,18 +103,23 @@ mod tests {
         let meminfo = |kb: u32| format!("MemTotal: 8000000 kB\nMemAvailable:  {kb} kB\n");
         assert_eq!(
             pressure_from_meminfo(&meminfo(1024 * 1024 - 1)),
-            Pressure::Critical
+            Some(Pressure::Critical)
         );
         assert_eq!(
             pressure_from_meminfo(&meminfo(1024 * 1024)),
-            Pressure::Normal
+            Some(Pressure::Normal)
         );
-        assert_eq!(pressure_from_meminfo(""), Pressure::Normal);
+        assert_eq!(pressure_from_meminfo(""), None);
+    }
+
+    #[test]
+    fn this_machine_says_both() {
+        assert!(pressure().is_some() && load().is_some());
     }
 
     #[test]
     fn real_load_is_a_number() {
-        let (_, load) = SystemHealth.read();
+        let (_, load) = SystemHealth::default().read();
         assert!(load.is_finite() && load >= 0.0, "{load}");
     }
 }
