@@ -90,6 +90,11 @@ pub enum Request {
         runner: String,
         on: bool,
     },
+    /// Nothing new starts on these runners until this connection closes. For the
+    /// installer. What the user has said with `Drain` is another matter.
+    Hold {
+        runners: Vec<String>,
+    },
     /// The first message of a runner.
     RunnerHello(RunnerHello),
 }

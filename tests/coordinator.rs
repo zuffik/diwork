@@ -1878,6 +1878,64 @@ async fn a_damaged_run_harms_nobody_else() {
     assert_eq!(again.runs[..3], now.runs[..3]);
 }
 
+// --- a hold of the installer ----------------------------------------------
+
+#[tokio::test]
+async fn a_hold_ends_with_its_connection_and_leaves_the_drain_alone() {
+    let dir = state_dir();
+    let _coordinator = Coordinator::start(dir.path()).await;
+    let mut mac = box_with_8(dir.path()).await;
+    let hold = |runners: &[&str]| Request::Hold {
+        runners: runners.iter().map(|r| r.to_string()).collect(),
+    };
+    let drain = |on| Request::Drain {
+        runner: "box".into(),
+        on,
+    };
+    // Its own connection, as every command of the user has one.
+    let ask = async |request| {
+        let answer = Peer::connect(dir.path()).await.request(request).await;
+        assert_eq!(answer, Response::Ok);
+    };
+    let mut first = Peer::connect(dir.path()).await;
+    let mut second = Peer::connect(dir.path()).await;
+    assert_eq!(first.request(hold(&["box", "new"])).await, Response::Ok);
+    assert_eq!(second.request(hold(&["box"])).await, Response::Ok);
+    let (_client, run) = submitted(dir.path(), submit("app", 1)).await;
+    let reason = "diwork is being updated or removed there";
+    let now = until(dir.path(), |s| s.runs[0].waiting_for.is_some()).await;
+    assert_eq!(now.runs[0].waiting_for, Some(format!("box: {reason}")));
+    assert_eq!(now.runners[0].blocked.as_deref(), Some(reason));
+    assert!(!now.runners[0].draining);
+
+    // The user drains and resumes meanwhile, which ends no hold.
+    ask(drain(true)).await;
+    assert!(status(dir.path()).await.runners[0].draining);
+    ask(drain(false)).await;
+    drop(second);
+    // It also counts for one that connects only now.
+    let _new = runner(dir.path(), hello("new", 1)).await;
+    let new = until(dir.path(), |s| s.runners.len() == 2).await;
+    assert!(
+        new.runners
+            .iter()
+            .all(|r| r.blocked.as_deref() == Some(reason))
+    );
+    assert_eq!(new.runs[0].state, RunState::Queued);
+    drop(first);
+    assert_eq!(mac.start().await.0, run);
+    let now = until(dir.path(), |s| s.runners[0].blocked.is_none()).await;
+    assert!(!now.runners[0].draining);
+
+    // Nor does its end resume what the user has drained.
+    let mut third = Peer::connect(dir.path()).await;
+    assert_eq!(third.request(hold(&["box"])).await, Response::Ok);
+    ask(drain(true)).await;
+    drop(third);
+    let drained = |s: &Snapshot| s.runners[0].blocked.as_deref() == Some("draining");
+    until(dir.path(), drained).await;
+}
+
 // --- who may connect -----------------------------------------------------
 
 #[tokio::test]

@@ -26,6 +26,8 @@ pub struct State {
     /// By `order`: a new run goes to the end and none ever moves.
     runs: Vec<Run>,
     runners: BTreeMap<String, Runner>,
+    /// The runners that a connection holds. Not stored, as no connection survives.
+    holds: BTreeMap<u64, Vec<String>>,
     effects: Vec<Effect>,
 }
 
@@ -38,6 +40,7 @@ impl State {
             next_order: 1,
             runs: Vec::new(),
             runners: BTreeMap::new(),
+            holds: BTreeMap::new(),
             effects: Vec::new(),
         }
     }
@@ -116,6 +119,14 @@ impl State {
                     self.refresh_blocked(&runner, now);
                 }
             }
+            Input::Hold { holder, runners } => {
+                self.holds.entry(holder).or_default().extend(runners);
+                self.refresh_holds(now);
+            }
+            Input::Release(holder) => {
+                self.holds.remove(&holder);
+                self.refresh_holds(now);
+            }
             Input::Tick => {}
         }
         self.settle(now);
@@ -124,6 +135,10 @@ impl State {
 
     pub fn seq(&self) -> u64 {
         self.seq
+    }
+
+    pub fn is_holder(&self, holder: u64) -> bool {
+        self.holds.contains_key(&holder)
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -231,6 +246,8 @@ impl State {
             }
         }
         self.effects.push(Effect::PersistRunner(name.clone()));
+        // It may be new.
+        self.refresh_holds(now);
         let active = self.active();
         if let Some(runner) = self.runners.get_mut(&name) {
             runner.online = true;
@@ -558,6 +575,17 @@ impl State {
             reason: "the coordinator does not expect it to run".into(),
         };
         self.effects.push(Effect::ToRunner(runner.into(), kill));
+    }
+
+    fn refresh_holds(&mut self, now: Now) {
+        let names: Vec<String> = self.runners.keys().cloned().collect();
+        for name in names {
+            let held = self.holds.values().flatten().any(|held| *held == name);
+            if let Some(runner) = self.runners.get_mut(&name).filter(|r| r.held != held) {
+                runner.held = held;
+                self.refresh_blocked(&name, now);
+            }
+        }
     }
 
     fn refresh_blocked(&mut self, name: &str, now: Now) {

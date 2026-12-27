@@ -92,6 +92,7 @@ fn fits(cfg: &RunnerConfig, report: &RunnerReport, start: &Start, mut active: Ve
         online: true,
         // It has decided about that when it gave us the run.
         draining: false,
+        held: false,
         slots: cfg.slots,
         priority: cfg.priority,
         capabilities: cfg.capabilities.clone(),

@@ -59,7 +59,7 @@ last one is complete:
 
 | Request | Its answer is complete after |
 |---|---|
-| `status`, `why`, `cancel`, `drain` | one message |
+| `status`, `why`, `cancel`, `drain`, `hold` | one message |
 | `submit` with `detach` | one message |
 | `submit` without `detach`, `attach` | the last `run`, or an `error` instead of the first message |
 | `logs` | `log_end` or `error` |
@@ -564,6 +564,15 @@ over restarts. `"on":false` ends it.
 ```
 
 The answer is `ok`, also when nothing has changed.
+
+`hold` is what `diwork` uses while it updates or removes a runner. Nothing new starts on these
+runners until the connection that asked for it closes. It is not remembered, `draining` does
+not change, and `blocked` says why nothing starts. A runner that is not known yet is held
+from the moment it connects.
+
+```json request
+{"api":1,"type":"hold","runners":["mac"]}
+```
 
 ## Errors
 

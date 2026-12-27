@@ -10,7 +10,7 @@ use crate::proto::{
     Event, ExternalInfo, FinishedRun, Pressure, RunEvent, RunId, RunInfo, RunState, RunnerHello,
     RunnerInfo, RunnerPublic, RunnerReport, Submit, ToRunner,
 };
-use crate::scheduler::{Active, Queued, RunnerView, guard, used};
+use crate::scheduler::{Active, HELD, Queued, RunnerView, guard, used};
 
 /// The time on both clocks.
 #[derive(Debug, Clone, Copy)]
@@ -102,6 +102,12 @@ pub enum Input {
         runner: String,
         on: bool,
     },
+    /// Nothing new starts on these runners until the connection `holder` is gone.
+    Hold {
+        holder: u64,
+        runners: Vec<String>,
+    },
+    Release(u64),
     Tick,
 }
 
@@ -286,6 +292,8 @@ pub struct Runner {
     pub external: Vec<ExternalInfo>,
     pub pressure: Pressure,
     pub load_high: bool,
+    /// Its diwork is being replaced.
+    pub held: bool,
     /// The diwork that it runs, while it is connected.
     pub version: Option<String>,
     /// The version it was turned away with.
@@ -303,6 +311,7 @@ impl Runner {
             external: Vec::new(),
             pressure: Pressure::Normal,
             load_high: false,
+            held: false,
             version: None,
             outdated: None,
             blocked: None,
@@ -334,6 +343,7 @@ impl Runner {
             name: config.name.clone(),
             online: self.online && self.reported,
             draining: self.record.draining,
+            held: self.held,
             slots: config.slots,
             priority: config.priority,
             capabilities: config.capabilities.clone(),
@@ -348,6 +358,10 @@ impl Runner {
     pub fn why_blocked(&self) -> Option<String> {
         if let Some(version) = &self.outdated {
             return Some(format!("runs diwork {version}, which needs an update"));
+        }
+        // It ends by itself, and `draining` has a field of its own.
+        if self.held {
+            return Some(HELD.into());
         }
         if self.record.draining {
             return Some("draining".into());

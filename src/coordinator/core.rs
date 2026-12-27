@@ -561,13 +561,20 @@ impl Inner {
 }
 
 /// A connection. When it is dropped, for whatever reason, the runs it owns are
-/// cancelled and the runner it belongs to is offline.
+/// cancelled, the runner it belongs to is offline and what it holds is free.
 pub struct Conn {
     pub core: Arc<Core>,
     id: ConnId,
 }
 
 impl Conn {
+    /// Nothing new starts on these runners as long as this connection is there.
+    pub fn hold(&self, runners: Vec<String>) -> Result<(), Stopped> {
+        let holder = self.id;
+        let hold = Input::Hold { holder, runners };
+        self.core.lock()?.apply(hold)
+    }
+
     pub fn submit(&self, submit: Submit) -> Result<RunId, Stopped> {
         let mut inner = self.core.lock()?;
         let run = inner.new_run_id()?;
@@ -634,6 +641,9 @@ impl Drop for Conn {
             return;
         };
         let inner = &mut *inner;
+        if inner.state.is_holder(self.id) && inner.apply(Input::Release(self.id)).is_err() {
+            return;
+        }
         let mine = |(run, conn): (&RunId, &ConnId)| (*conn == self.id).then(|| run.clone());
         let runs: Vec<RunId> = inner.owners.iter().filter_map(mine).collect();
         for run in runs {

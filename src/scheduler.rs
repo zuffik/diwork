@@ -11,11 +11,16 @@ use crate::proto::{ExternalInfo, Pressure, RunId};
 /// A run that has waited this long for slots alone gets them held.
 const HOLD_AFTER: Duration = Duration::from_secs(5 * 60);
 
+/// Why nothing starts on a runner while the installer replaces or removes it.
+pub const HELD: &str = "diwork is being updated or removed there";
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunnerView {
     pub name: String,
     pub online: bool,
     pub draining: bool,
+    /// Its diwork is being replaced, see `HELD`.
+    pub held: bool,
     pub slots: u32,
     pub priority: i32,
     pub capabilities: BTreeSet<String>,
@@ -233,6 +238,9 @@ impl Plan {
     /// The first reason in the order of what the user can do about it.
     fn obstacle(&self, q: &Queued, r: &RunnerView) -> Option<Obstacle> {
         let name = &r.name;
+        if r.held {
+            return Some(Obstacle::Firm(format!("{name}: {HELD}")));
+        }
         if r.draining {
             return Some(Obstacle::Firm(format!("{name}: draining")));
         }
@@ -359,6 +367,7 @@ mod tests {
             name: name.into(),
             online: true,
             draining: false,
+            held: false,
             slots,
             priority: 0,
             capabilities: BTreeSet::new(),
@@ -879,6 +888,18 @@ mod tests {
         assert_eq!(outcome(run("a", 1), &runners, &[]), "box/1");
         for q in [run("a", 1), forced(run("a", 1))] {
             assert_eq!(outcome(q, &runners[..1], &[]), "wait: mac: draining");
+        }
+    }
+
+    #[test]
+    fn a_held_runner_gets_nothing_new() {
+        let held = RunnerView {
+            held: true,
+            ..mac(8)
+        };
+        for q in [run("a", 1), forced(run("a", 1))] {
+            let expected = format!("wait: mac: {HELD}");
+            assert_eq!(outcome(q, std::slice::from_ref(&held), &[]), expected);
         }
     }
 }

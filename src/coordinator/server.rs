@@ -196,6 +196,10 @@ async fn converse(conn: &Conn, lines: &mut Reader, w: &mut OwnedWriteHalf) -> io
                     false => error("unknown_runner", message),
                 }
             }
+            Request::Hold { runners } => {
+                conn.hold(runners).map_err(closed)?;
+                Response::Ok
+            }
             Request::Submit(submit) => match invalid(&submit) {
                 Some(why) => error("invalid_submit", why),
                 None => {
