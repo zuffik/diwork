@@ -9,7 +9,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 use std::time::Duration;
 
-use libc::{SIGKILL, SIGTERM, c_int, rlim_t};
+use libc::{SIGKILL, SIGTERM, c_int, pid_t, rlim_t};
 use tokio::io::AsyncReadExt;
 use tokio::net::unix::pipe::Receiver;
 use tokio::signal::unix::{Signal, SignalKind, signal};
@@ -89,14 +89,8 @@ pub fn spawn(
     });
     command.current_dir(&s.dir);
     command.env_clear().envs(&s.env).envs(env);
-    let prepare = move || {
-        // A new session also has a process group of its own, but no terminal.
-        if unsafe { libc::setsid() } == -1 {
-            return Err(io::Error::last_os_error());
-        }
-        set_limits(nice)
-    };
-    unsafe { command.pre_exec(prepare) };
+    let runner = std::process::id() as pid_t;
+    unsafe { command.pre_exec(move || prepare(runner, nice)) };
 
     // All that can fail is done before the command starts.
     let mut child_ended = signal(SignalKind::child())?;
@@ -166,7 +160,22 @@ pub fn spawn(
     Ok(running)
 }
 
-/// Between fork and exec, where only plain system calls are allowed.
+/// Between fork and exec, already in the directory of the command. Only plain
+/// system calls are allowed here.
+fn prepare(runner: pid_t, nice: i32) -> io::Result<()> {
+    // A new session also has a process group of its own, but no terminal.
+    if unsafe { libc::setsid() } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    set_limits(nice)?;
+    // Last, because entering the directory may have taken so long that the runner
+    // has ended. Nobody would look after the command then.
+    if unsafe { libc::getppid() } != runner {
+        return Err(io::Error::from_raw_os_error(libc::ECANCELED));
+    }
+    Ok(())
+}
+
 fn set_limits(nice: i32) -> io::Result<()> {
     unsafe {
         let mut limit: libc::rlimit = std::mem::zeroed();
@@ -509,6 +518,54 @@ mod tests {
         assert_eq!(*seen.borrow(), 0);
         let (records, next) = read_from(&path, 0, 1000).unwrap();
         assert_eq!((records.len(), next), (1, len));
+    }
+
+    /// What `prepare` says in a process whose parent, the runner, has ended or not.
+    fn prepared(runner_ends: bool) -> Option<i32> {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+
+        let (mut answer, writer) = io::pipe().unwrap();
+        // Only plain system calls in both processes: the test has other threads.
+        let runner = unsafe { libc::fork() };
+        assert_ne!(runner, -1);
+        if runner == 0 {
+            unsafe {
+                let runner = libc::getpid();
+                let child = libc::fork();
+                if child != 0 {
+                    if !runner_ends {
+                        libc::waitpid(child, std::ptr::null_mut(), 0);
+                    }
+                    libc::_exit(0);
+                }
+                // About 10 s, so that nothing stays if this goes wrong.
+                for _ in 0..10_000 {
+                    if !runner_ends || libc::getppid() != runner {
+                        break;
+                    }
+                    libc::usleep(1000);
+                }
+                let error = match prepare(runner, 0) {
+                    Ok(()) => 0,
+                    Err(e) => e.raw_os_error().unwrap_or(-1),
+                };
+                let error = error.to_ne_bytes();
+                libc::write(writer.as_raw_fd(), error.as_ptr().cast(), error.len());
+                libc::_exit(0);
+            }
+        }
+        drop(writer);
+        let mut error = [0; 4];
+        answer.read_exact(&mut error).unwrap();
+        unsafe { libc::waitpid(runner, std::ptr::null_mut(), 0) };
+        Some(i32::from_ne_bytes(error)).filter(|e| *e != 0)
+    }
+
+    #[test]
+    fn a_command_does_not_start_once_the_runner_has_ended() {
+        assert_eq!(prepared(false), None);
+        assert_eq!(prepared(true), Some(libc::ECANCELED));
     }
 
     #[test]

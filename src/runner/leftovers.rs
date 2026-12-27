@@ -119,9 +119,11 @@ pub async fn end_processes(
     }
     let begin = Instant::now();
     let mut termed = false;
+    let mut looked = true;
     while !runs.is_empty() {
         let procs = tokio::task::spawn_blocking(procs::all).await;
         let procs = procs.ok().flatten();
+        looked = procs.is_some();
         if let Some(procs) = &procs {
             tracker.update(procs, std::time::Instant::now());
         }
@@ -148,11 +150,19 @@ pub async fn end_processes(
         }
         sleep(look_again(begin)).await;
     }
-    for SavedRun { run, owned, .. } in &runs {
-        match owned.len() {
-            0 => eprintln!("diwork: {run}: it is not known whether all its processes ended"),
-            n => eprintln!("diwork: {run}: {n} of its processes could not be ended"),
+    for run in &runs {
+        if let Some(problem) = not_ended(run, looked) {
+            eprintln!("diwork: {}: {problem}", run.run);
         }
+    }
+}
+
+/// What to say about a run given up on. `looked`: the last look succeeded.
+fn not_ended(run: &SavedRun, looked: bool) -> Option<String> {
+    match run.owned.len() {
+        0 if looked => None,
+        0 => Some("it is not known whether all its processes ended".into()),
+        n => Some(format!("{n} of its processes could not be ended")),
     }
 }
 
@@ -191,6 +201,18 @@ mod tests {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_run_with_nothing_left_is_only_a_problem_when_the_last_look_failed() {
+        let mut run = saved().remove(0);
+        let some = "2 of its processes could not be ended";
+        assert_eq!(not_ended(&run, true).as_deref(), Some(some));
+        assert_eq!(not_ended(&run, false).as_deref(), Some(some));
+        run.owned.clear();
+        assert_eq!(not_ended(&run, true), None);
+        let unsure = "it is not known whether all its processes ended";
+        assert_eq!(not_ended(&run, false).as_deref(), Some(unsure));
     }
 
     #[test]
