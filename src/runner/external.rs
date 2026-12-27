@@ -149,7 +149,10 @@ impl Tracker {
             } else {
                 // A pid is not given out while a process group has its number. So
                 // the group is still ours unless it was empty in between, or
-                // another process with that pid shows that it was.
+                // another process with that pid shows that it was. This assumes
+                // that updates never pause for long while a run is tracked: in a
+                // long pause the group could end, and its number be given to a
+                // new group whose first process has ended again as well.
                 run.holds_group = run.holds_group
                     && !by_pid.contains_key(&run.pid)
                     && procs.iter().any(|p| p.pgid == run.pid);

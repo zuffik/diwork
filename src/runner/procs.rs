@@ -1,7 +1,9 @@
 //! One look at the processes of this user.
 //!
-//! Read straight from the system: ownership needs the parent, the process group
-//! and a precise start time of a process from one and the same moment.
+//! Read straight from the system, which gives the parent, the process group and
+//! the precise start time of one process together. The processes are read one
+//! after another, not all at one moment: some may start, end or change parents
+//! in between, so what a snapshot says about two of them may not fit together.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -44,6 +46,8 @@ pub struct SystemProcs {
     needs_args: BTreeSet<String>,
     cpu: CpuMeter,
     last: Vec<Proc>,
+    /// Reused for the arguments of every process.
+    args_buffer: Vec<u8>,
 }
 
 impl SystemProcs {
@@ -57,6 +61,7 @@ impl SystemProcs {
             needs_args,
             cpu: CpuMeter::default(),
             last: Vec::new(),
+            args_buffer: Vec::new(),
         }
     }
 }
@@ -74,7 +79,7 @@ impl ProcSource for SystemProcs {
             .zip(cores)
             .map(|(p, cpu_cores)| Proc {
                 args: if self.needs_args.contains(&p.exe) {
-                    os::args(p.pid).unwrap_or_default()
+                    os::args(p.pid, &mut self.args_buffer).unwrap_or_default()
                 } else {
                     String::new()
                 },
@@ -273,31 +278,49 @@ mod macos {
         }
     }
 
-    pub fn args(pid: i32) -> Option<String> {
+    pub fn args(pid: i32, buffer: &mut Vec<u8>) -> Option<String> {
+        parse_args(read_args(pid, buffer)?)
+    }
+
+    /// The memory in which a process got its arguments and environment.
+    fn read_args(pid: i32, buffer: &mut Vec<u8>) -> Option<&[u8]> {
+        // With too little room the system gives the end, which is environment.
+        // So there is always room for the most a process can have.
+        if buffer.is_empty() {
+            buffer.resize(max_args()?, 0);
+        }
+        let mut size = buffer.len();
         let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
-        let mut read = |buffer: *mut c_void, size: &mut usize| unsafe {
-            libc::sysctl(mib.as_mut_ptr(), 3, buffer, size, null_mut(), 0) == 0
-        };
-        let mut size = 0;
-        if !read(null_mut(), &mut size) {
-            return None;
-        }
-        let mut data = vec![0u8; size];
-        if !read(data.as_mut_ptr().cast(), &mut size) {
-            return None;
-        }
-        data.truncate(size);
-        parse_args(&data)
+        let data = buffer.as_mut_ptr().cast();
+        let result = unsafe { libc::sysctl(mib.as_mut_ptr(), 3, data, &mut size, null_mut(), 0) };
+        (result == 0).then(|| buffer.get(..size))?
+    }
+
+    fn max_args() -> Option<usize> {
+        let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
+        let mut max: c_int = 0;
+        let mut size = size_of::<c_int>();
+        let data = (&raw mut max).cast();
+        let result = unsafe { libc::sysctl(mib.as_mut_ptr(), 2, data, &mut size, null_mut(), 0) };
+        // The number of arguments comes on top.
+        (result == 0 && max > 0).then_some(max as usize + size_of::<c_int>())
     }
 
     /// The number of arguments, the path, zeros, the arguments and then the
     /// environment, which must not get out of here.
     fn parse_args(data: &[u8]) -> Option<String> {
+        /// The arguments start at a multiple of this, counted from the path.
+        const ALIGN: usize = 8;
         let (count, rest) = data.split_first_chunk::<4>()?;
         let count = usize::try_from(i32::from_ne_bytes(*count)).ok()?;
         let path_end = rest.iter().position(|b| *b == 0)?;
-        let rest = &rest[path_end..];
-        let first = rest.iter().position(|b| *b != 0)?;
+        let zeros = rest[path_end..].iter().position(|b| *b != 0)?;
+        let first = path_end + zeros;
+        // More zeros than the alignment needs: the first arguments are empty, and
+        // counting from the first one that is not would end in the environment.
+        if zeros > ALIGN || !first.is_multiple_of(ALIGN) {
+            return None;
+        }
         let args: Vec<_> = rest[first..]
             .split(|b| *b == 0)
             .take(count)
@@ -308,14 +331,58 @@ mod macos {
 
     #[cfg(test)]
     mod tests {
+        use std::os::unix::process::CommandExt;
+        use std::process::Command;
+
         use super::*;
 
         #[test]
         fn args_end_before_the_environment() {
             let mut data = 3i32.to_ne_bytes().to_vec();
-            data.extend(b"/opt/tool\0\0\0\0tool\0\0two words\0SECRET=1\0");
+            data.extend(b"/opt/tool\0\0\0\0\0\0\0tool\0\0two words\0SECRET=1\0");
             assert_eq!(parse_args(&data).unwrap(), "tool  two words");
             assert_eq!(parse_args(&[1, 0]), None);
+        }
+
+        #[test]
+        fn empty_first_arguments_never_let_the_environment_out() {
+            // From a path that needs no padding to one that needs the most.
+            for path in ["/opt/to", "/opt/too", "/opt/tool"] {
+                let padding = 8 - path.len() % 8;
+                for empty in 0..20 {
+                    let mut data = (empty as i32 + 1).to_ne_bytes().to_vec();
+                    data.extend(path.as_bytes());
+                    data.extend(vec![0; padding + empty]);
+                    data.extend(b"last\0SECRET=1\0");
+                    let expected = (empty == 0).then(|| "last".to_string());
+                    assert_eq!(parse_args(&data), expected, "{path} {empty}");
+                }
+            }
+        }
+
+        #[test]
+        fn a_real_process_with_an_empty_name_shows_nothing() {
+            let args = args_of_child(Command::new("/bin/sleep").arg0("").arg("60"));
+            assert_eq!(args, None);
+        }
+
+        #[test]
+        fn a_large_environment_does_not_push_the_arguments_out() {
+            let mut command = Command::new("/bin/sleep");
+            command.arg("60").env("LARGE", "x".repeat(500_000));
+            assert_eq!(args_of_child(&mut command).unwrap(), "/bin/sleep 60");
+        }
+
+        fn args_of_child(command: &mut Command) -> Option<String> {
+            let mut child = command.env("SECRET", "1").spawn().unwrap();
+            let mut buffer = Vec::new();
+            let args = args(child.id() as i32, &mut buffer);
+            // The second time it holds what was read before.
+            let again = super::args(child.id() as i32, &mut buffer);
+            child.kill().unwrap();
+            child.wait().unwrap();
+            assert_eq!(args, again);
+            args
         }
     }
 }
@@ -332,8 +399,8 @@ mod os {
         linux::list(Path::new(PROC))
     }
 
-    pub fn args(pid: i32) -> Option<String> {
-        linux::args(Path::new(PROC), pid)
+    pub fn args(pid: i32, buffer: &mut Vec<u8>) -> Option<String> {
+        linux::args(Path::new(PROC), pid, buffer)
     }
 
     pub fn start_time(pid: i32) -> Option<u64> {
@@ -344,6 +411,8 @@ mod os {
 /// Reads `/proc`. Also built for tests elsewhere, which give it another directory.
 #[cfg(any(not(target_os = "macos"), test))]
 mod linux {
+    use std::fs::File;
+    use std::io::Read;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
     use std::path::Path;
@@ -420,9 +489,11 @@ mod linux {
         Some(String::from_utf8_lossy(name).into_owned())
     }
 
-    pub fn args(root: &Path, pid: i32) -> Option<String> {
-        let data = std::fs::read(root.join(pid.to_string()).join("cmdline")).ok()?;
-        let data = data.strip_suffix(b"\0").unwrap_or(&data);
+    pub fn args(root: &Path, pid: i32, buffer: &mut Vec<u8>) -> Option<String> {
+        buffer.clear();
+        let mut file = File::open(root.join(pid.to_string()).join("cmdline")).ok()?;
+        file.read_to_end(buffer).ok()?;
+        let data = buffer.strip_suffix(b"\0").unwrap_or(buffer);
         let args: Vec<_> = data
             .split(|b| *b == 0)
             .map(String::from_utf8_lossy)
@@ -583,7 +654,7 @@ mod tests {
         assert_eq!(raw[0].cpu_ns, 200 * tick);
         assert_eq!(raw[1].exe, "short name");
         assert_eq!(
-            linux::args(root.path(), 42).unwrap(),
+            linux::args(root.path(), 42, &mut Vec::new()).unwrap(),
             "tool --flag two words"
         );
         // Also for a process that ended and was not reaped yet.
