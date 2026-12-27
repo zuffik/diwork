@@ -59,7 +59,7 @@ last one is complete:
 
 | Request | Its answer is complete after |
 |---|---|
-| `status`, `why`, `cancel`, `drain`, `nest` | one message |
+| `status`, `why`, `cancel`, `drain`, `nest`, `nest_end` | one message |
 | `submit` with `detach` | one message |
 | `submit` without `detach`, `attach` | the last `run`, or an `error` instead of the first message |
 | `logs` | `log_end` or `error` |
@@ -452,7 +452,8 @@ The task:
 it is.
 
 `submit` always queues. It is the program `diwork` that runs a command directly when it is
-called inside of a run. The socket hears of that command only with [`nest`](#nest).
+called inside of a run. The socket hears of that command only with
+[`nest`](#nest-and-nest_end).
 
 The variables in `env` never appear in a snapshot, an event or an answer. The
 coordinator keeps them on its disk until the command starts.
@@ -550,32 +551,45 @@ It would not:
 {"type":"why","reason":"mac: 1 of 4 slots free"}
 ```
 
-### `nest`
+### `nest` and `nest_end`
 
 For a program that starts a command as a part of the active run it belongs to itself, as
 `diwork` does inside of a run. It asks before it uses a directory that is not the one of
 that run:
 
 ```json request
-{"api":1,"type":"nest","run":"r-91bc04d2","origin":"mac","dir":"/work/engine"}
+{"api":1,"type":"nest","run":"r-91bc04d2","id":"5f0c7a1be2d94836","origin":"mac",
+ "dir":"/work/engine"}
 ```
 
-`origin` is the machine that `dir` is on. The answer never waits:
+`id` is any text that is different for each command. `origin` is the machine that `dir` is
+on. With `"why":true` it only asks, and nothing changes. The answer never waits:
 
-- `ok`: the directory counts as used by that run, and no other run starts there, **until
-  this connection closes**. Keep it open as long as the command runs. Several connections
-  may do this for the same run and directory; it is free when the last of them closes. The
-  end of the run frees it as well.
+- `ok`: the directory counts as used by that run, and no other run starts there. Several
+  commands of the run may use it at once. The same request again changes nothing.
 - The error `directory_in_use`: another run uses it, so do not start the command. Do not
   wait for it inside of the run either: two runs that wait for the directories of each
   other would never end.
 
+When the command **and all processes that belong to it** have ended, say so:
+
+```json request
+{"api":1,"type":"nest_end","run":"r-91bc04d2","id":"5f0c7a1be2d94836"}
+```
+
+The answer is always `ok`, also when there is nothing to end, so send it again if the
+connection ended before the answer. The directory is free after the last command there.
+
+Without `nest_end`, the directory stays in use until the run itself ends in any way.
+**Closing the connection frees nothing**, and neither does a restart of the coordinator: a
+client that was killed cannot say whether its command goes on.
+
 For the directory of the run itself the answer is `ok` and nothing changes. The command
 does not appear in `status`, only as the reason why another run waits.
 
-The coordinator does not end the command when the connection closes. After a restart of
-the coordinator, the directory stays in use for 60 seconds. Connect again and send the same
-request with `"again":true`, and it stays in use for as long as that connection is open.
+A coordinator from before these requests answers `bad_request`. `diwork` then ends with
+125 instead of running a nested command in another directory, until the coordinator is
+restarted with the new version.
 
 ## Runners: `drain`
 

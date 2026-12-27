@@ -103,16 +103,16 @@ pub enum Input {
         runner: String,
         on: bool,
     },
-    /// A connection says that a command inside of the run uses a directory.
+    /// A command inside of the run uses a directory.
     Nested {
         run: RunId,
-        by: u64,
-        used: UsedDir,
-        /// It said so before the coordinator was restarted.
-        again: bool,
+        nested: Nested,
     },
-    /// The connection is closed.
-    NestedGone(u64),
+    /// It has ended with all that belongs to it.
+    NestEnded {
+        run: RunId,
+        id: String,
+    },
     Tick,
 }
 
@@ -131,6 +131,14 @@ pub enum Effect {
 pub struct UsedDir {
     pub origin: String,
     pub dir: PathBuf,
+}
+
+/// A command inside of a run, in another directory.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Nested {
+    /// Chosen by its client.
+    pub id: String,
+    pub used: UsedDir,
 }
 
 /// What is kept about a run, on disk for good.
@@ -156,10 +164,11 @@ pub struct RunRecord {
     pub incomplete: bool,
     /// Why it is to be killed. It counts as active until its runner says it ended.
     pub cancel: Option<String>,
-    /// Directories used by commands inside of it, once for each of them. Stored, so
-    /// that nothing starts there before their clients are back after a restart.
+    /// Commands inside of it that use another directory. Only their clients know when
+    /// all has ended there, so what one that was killed has left here stays until the
+    /// end of the run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub nested: Vec<UsedDir>,
+    pub nested: Vec<Nested>,
 }
 
 impl RunRecord {
@@ -204,10 +213,6 @@ pub struct Run {
     pub observed: u32,
     /// Cancelled at this time unless its owner comes back.
     pub owner_due: Option<Instant>,
-    /// The connection of each entry in `record.nested`. None for one from before a
-    /// restart, which is dropped at `nested_due` unless its client comes back.
-    nested_by: Vec<Option<u64>>,
-    pub nested_due: Option<Instant>,
     /// Why it waits, as last announced. The snapshot shows the same, or a
     /// subscriber could be left with a reason that no event corrects.
     pub waiting_for: Option<String>,
@@ -226,8 +231,6 @@ impl Run {
         Run {
             known_since: now.steady,
             waited_before: since(record.submitted, now.wall),
-            nested_by: vec![None; record.nested.len()],
-            nested_due: None,
             record,
             env,
             observed: 0,
@@ -249,35 +252,6 @@ impl Run {
             true => self.record.weight.max(self.observed),
             false => self.record.weight,
         }
-    }
-
-    pub fn nest(&mut self, by: u64, used: UsedDir, again: bool) {
-        let entries = || self.record.nested.iter().zip(&self.nested_by);
-        let before = entries().position(|(u, by)| again && by.is_none() && *u == used);
-        match before {
-            Some(i) => self.nested_by[i] = Some(by),
-            None => {
-                self.record.nested.push(used);
-                self.nested_by.push(Some(by));
-            }
-        }
-    }
-
-    pub fn is_nested_by(&self, by: Option<u64>) -> bool {
-        self.nested_by.contains(&by)
-    }
-
-    /// Drops what this connection has said, or with None what no client has
-    /// confirmed since the restart.
-    pub fn unnest(&mut self, by: Option<u64>) {
-        let mut keep = self.nested_by.iter().map(|b| *b != by);
-        self.record.nested.retain(|_| keep.next().unwrap_or(false));
-        self.nested_by.retain(|b| *b != by);
-    }
-
-    pub fn unnest_all(&mut self) {
-        self.record.nested.clear();
-        self.nested_by.clear();
     }
 
     pub fn info(&self) -> RunInfo {

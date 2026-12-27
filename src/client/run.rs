@@ -28,7 +28,7 @@ use crate::proto::{Request, Response, RunId, RunInfo, RunState};
 const GIVE_UP: Duration = Duration::from_secs(10 * 60);
 /// How long the client, told to end, tries to say so to the coordinator. Without
 /// having heard it, that one cancels the run when the client does not come back.
-const HEARD_WITHIN: Duration = Duration::from_secs(10);
+pub(super) const HEARD_WITHIN: Duration = Duration::from_secs(10);
 /// How long the client stays after it was told to end. Longer than a runner takes
 /// to end a command that does not want to: 10 s, and 5 s more.
 const LEAVE_WITHIN: Duration = Duration::from_secs(20);

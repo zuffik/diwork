@@ -329,23 +329,95 @@ fn a_run_waits_for_the_nested_calls_in_its_directory() {
     assert_eq!(ended.code, Some(0), "{ended:?}");
 }
 
-#[test]
-fn a_killed_nested_client_frees_the_directory() {
+/// Kills a nested client whose command goes on in `other`, with `around` told to do so.
+/// The directory is not free before the outer run has ended.
+fn a_killed_client_frees_nothing(around: impl Fn(&Place, &dyn Fn())) {
     let place = Place::running();
-    let script = format!(
-        "\"$diwork\" ../other 'echo $$ >../work/pid; {UNTIL_GO}' & echo $! >client; \
-         wait $!; {WAIT_FOR_GO}"
-    );
-    let client = with_other(&place, &script);
+    let script = "\"$diwork\" ../other 'echo $$ >../work/pid; until [ -e ../work/end ]; do \
+                  sleep 0.05; done' & echo $! >client; wait $!; \
+                  until [ -e go ]; do sleep 0.05; done";
+    let client = with_other(&place, script);
     let (command, nested) = (place.process("pid"), place.process("client"));
-    let next = place.client(["other", "true"]);
     let inside = run_in(&place, "work")["run"].as_str().unwrap().to_string();
-    waits_for_other(&place, &format!("directory in use by {inside} on box"));
-    unsafe { libc::kill(nested.0, SIGKILL) };
-    assert_eq!(next.end().code, Some(0));
+    around(&place, &|| {
+        unsafe { libc::kill(nested.0, SIGKILL) };
+        ends(nested);
+    });
+    let next = place.client(["other", "echo ran"]);
+    let reason = format!("directory in use by {inside} on box");
+    waits_for_other(&place, &reason);
+    // Longer than anybody has to come back after a restart.
+    std::thread::sleep(Duration::from_secs(2));
+    waits_for_other(&place, &reason);
+    assert!(alive(command));
+    // Nobody is left to say that it has ended.
+    std::fs::write(place.work("end"), "").unwrap();
+    ends(command);
+    std::thread::sleep(MOMENT);
+    waits_for_other(&place, &reason);
     place.go();
     assert_eq!(client.end().code, Some(0));
-    ends(command);
+    assert_eq!(next.end().out(), "ran\n");
+}
+
+#[test]
+fn a_killed_nested_client_does_not_free_the_directory() {
+    a_killed_client_frees_nothing(|_, kill| kill());
+}
+
+#[test]
+fn a_nested_client_killed_around_a_restart_does_not_free_the_directory() {
+    let grace = [("DIWORK_TEST_GRACE_S", "1")];
+    a_killed_client_frees_nothing(|place, kill| {
+        kill();
+        place.end("coordinator", SIGKILL);
+        place.start_with("coordinator", &grace);
+    });
+    a_killed_client_frees_nothing(|place, kill| {
+        place.end("coordinator", SIGTERM);
+        kill();
+        place.start_with("coordinator", &grace);
+    });
+}
+
+#[test]
+fn a_nested_command_that_ends_without_a_coordinator_frees_the_directory_later() {
+    let place = Place::running();
+    let script = "\"$diwork\" ../other 'touch started; until [ -e go ]; do sleep 0.05; done; \
+                  echo $$ >../work/pid'; echo $?; until [ -e go ]; do sleep 0.05; done";
+    let client = with_other(&place, script);
+    appears(place.path("other/started"));
+    place.end("coordinator", SIGKILL);
+    std::fs::write(place.path("other/go"), "").unwrap();
+    appears(place.work("pid"));
+    std::thread::sleep(MOMENT);
+    place.start("coordinator");
+    // While the outer run goes on.
+    assert_eq!(place.client(["other", "true"]).end().code, Some(0));
+    place.go();
+    let ended = client.end();
+    assert_eq!((ended.code, ended.out()), (Some(0), "0\n"), "{ended:?}");
+}
+
+#[test]
+fn processes_that_a_nested_command_keeps_keep_the_directory_too() {
+    let place = Place::running();
+    std::fs::create_dir(place.path("other")).unwrap();
+    let project = "[tasks.kept]\nmatch = \"*\"\nkeep_children = true\n";
+    std::fs::write(place.path("other/diwork.toml"), project).unwrap();
+    let script = "\"$diwork\" ../other 'sleep 100 >/dev/null 2>&1 & echo $! >../work/pid; \
+                  sleep 1'; touch after; until [ -e go ]; do sleep 0.05; done";
+    let client = with_other(&place, script);
+    let kept = place.process("pid");
+    let inside = run_in(&place, "work")["run"].as_str().unwrap().to_string();
+    appears(place.work("after"));
+    let next = place.client(["other", "true"]);
+    waits_for_other(&place, &format!("directory in use by {inside} on box"));
+    assert!(alive(kept));
+    place.go();
+    assert_eq!(client.end().code, Some(0));
+    assert_eq!(next.end().code, Some(0));
+    assert!(!alive(kept));
 }
 
 #[test]
@@ -361,7 +433,7 @@ fn a_nested_call_keeps_its_directory_over_a_restart_of_the_coordinator() {
     let next = place.client(["other", "ls done"]);
     let reason = format!("directory in use by {inside} on box");
     waits_for_other(&place, &reason);
-    // Longer than it would be held for a client that does not come back.
+    // Longer than anybody has to come back.
     std::thread::sleep(Duration::from_secs(3));
     waits_for_other(&place, &reason);
     std::fs::write(place.path("other/go"), "").unwrap();

@@ -18,7 +18,7 @@ use tokio::time::MissedTickBehavior;
 
 use super::core::{Conn, Core, Filter, First, Missing, NotNested};
 use super::logs::{Mode, closed, follow};
-use super::model::UsedDir;
+use super::model::{Nested, UsedDir};
 use super::state::Timing;
 use super::store::Store;
 use crate::config::Kind;
@@ -199,12 +199,14 @@ async fn converse(conn: &Conn, lines: &mut Reader, w: &mut OwnedWriteHalf) -> io
             Request::Nest { dir, .. } if !dir.is_absolute() => error("invalid_submit", RELATIVE),
             Request::Nest {
                 run,
+                id,
                 origin,
                 dir,
-                again,
+                why,
             } => {
-                let nested = conn.nest(&run, UsedDir { origin, dir }, again);
-                match nested.map_err(closed)? {
+                let used = UsedDir { origin, dir };
+                let answer = core.nest(&run, Nested { id, used }, why);
+                match answer.map_err(closed)? {
                     Ok(()) => Response::Ok,
                     Err(NotNested::Missing(why)) => missing(&run, why),
                     Err(NotNested::NotRunning) => {
@@ -216,6 +218,10 @@ async fn converse(conn: &Conn, lines: &mut Reader, w: &mut OwnedWriteHalf) -> io
                         error("directory_in_use", message)
                     }
                 }
+            }
+            Request::NestEnd { run, id } => {
+                core.nest_end(&run, id).map_err(closed)?;
+                Response::Ok
             }
             Request::Submit(submit) => match invalid(&submit) {
                 Some(why) => error("invalid_submit", why),

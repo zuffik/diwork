@@ -346,14 +346,20 @@ diwork: running inside r-91bc02aa, no slots of its own
 - The outer run must hold every lock that the inner command needs. If one is missing,
   `diwork` ends with 125 and names it: waiting for it could take forever. The same holds for
   `needs` that this machine does not have. Give the outer command these locks.
-- In another directory, the inner command keeps other runs out as long as its `diwork`
-  runs. If another run is active there, `diwork` ends with 125 and names it instead of
-  waiting. Between commands inside of the same outer run there is no such protection,
-  neither by the directory nor by a lock: the outer run holds both for all of them.
+- In another directory, the inner command keeps other runs out until it and its processes
+  have ended. If its `diwork` is killed with `kill -9`, or if processes may be left, as with
+  `keep_children`, that lasts until the outer run ends. If another run is active there,
+  `diwork` ends with 125 and names it instead of waiting.
+- After an update, `diwork` also ends with 125 in another directory, until the coordinator
+  is restarted with the new version.
+- Between commands inside of the same outer run there is no protection, neither by the
+  directory nor by a lock: the outer run holds both for all of them.
 - The processes of the inner command belong to the outer run, and end with it at the
   latest, also with `keep_children = true`. What the inner command leaves behind ends with
   it, but diwork looks only every 2 seconds: something that a very short command left may
   stay until the outer run ends.
+- A signal that a script sends to its whole process group, as with `kill 0`, reaches the
+  inner command twice, because the inner `diwork` passes it on as well.
 - That is different for a program that is not part of the run but has its `DIWORK_RUN`: a
   `shared` one, or one that has detached itself unseen. While the run is active, a command
   that such a program starts with `diwork` runs inside of it too, but does not end with it.

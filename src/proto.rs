@@ -91,16 +91,25 @@ pub enum Request {
         on: bool,
     },
     /// The command of `run` is about to run another one in `dir`, without a run of
-    /// its own. After `Ok`, the directory is in use by `run` until this connection
-    /// closes. Never waits: it is refused while another run uses the directory.
+    /// its own. After `Ok`, the directory is in use by `run` until `NestEnd` or the
+    /// end of `run`, whatever happens to this connection. Never waits: it is refused
+    /// while another run uses the directory.
     Nest {
         run: RunId,
+        /// Chosen by the client, another one for each command. The same one again
+        /// changes nothing.
+        id: String,
         /// Name of the machine `dir` is on.
         origin: String,
         dir: PathBuf,
-        /// The coordinator had agreed before it was restarted.
+        /// Only asks. `Ok` means that it would be allowed now.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        again: bool,
+        why: bool,
+    },
+    /// The command from `Nest` and all that belongs to it have ended.
+    NestEnd {
+        run: RunId,
+        id: String,
     },
     /// The first message of a runner.
     RunnerHello(RunnerHello),

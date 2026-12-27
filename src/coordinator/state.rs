@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-pub use super::model::{Effect, Env, Input, Now, RunRecord, RunnerRecord, Timing, UsedDir};
+pub use super::model::{Effect, Env, Input, Nested, Now, RunRecord, RunnerRecord, Timing, UsedDir};
 use super::model::{Run, Runner, queued, rfc3339, since};
 use crate::proto::{
     API, Event, EventBody, ExternalEvent, ExternalInfo, FinishedRun, RunEvent, RunId, RunInfo,
@@ -53,12 +53,11 @@ impl State {
         let mut state = State::new(timing, now);
         state.seq = seq;
         state.next_order = next_order;
-        let due = now.steady + state.timing.restart_grace;
+        let owner_due = now.steady + state.timing.restart_grace;
         for (record, env) in runs {
             let owned = !record.submit.detach && !record.state.is_over();
             let mut run = Run::new(record, env, now);
-            run.owner_due = owned.then_some(due);
-            run.nested_due = Some(due);
+            run.owner_due = owned.then_some(owner_due);
             state.runs.push(run);
         }
         for record in runners {
@@ -116,18 +115,18 @@ impl State {
                     self.refresh_blocked(&runner, now);
                 }
             }
-            Input::Nested {
-                run,
-                by,
-                used,
-                again,
-            } => {
+            Input::Nested { run, nested } => {
                 if let Some(i) = self.find(&run) {
-                    self.runs[i].nest(by, used, again);
+                    self.runs[i].record.nested.push(nested);
                     self.effects.push(Effect::Persist(run));
                 }
             }
-            Input::NestedGone(by) => self.unnest(Some(by), |_| true),
+            Input::NestEnded { run, id } => {
+                if let Some(i) = self.find(&run) {
+                    self.runs[i].record.nested.retain(|n| n.id != id);
+                    self.effects.push(Effect::Persist(run));
+                }
+            }
             Input::Tick => {}
         }
         self.settle(now);
@@ -184,9 +183,10 @@ impl State {
         }
     }
 
-    /// Whether a command inside of `run` has a connection of this number.
-    pub fn is_nested_by(&self, by: u64) -> bool {
-        self.runs.iter().any(|r| r.is_nested_by(Some(by)))
+    /// Whether `run` has a nested command with this id.
+    pub fn has_nested(&self, run: &str, id: &str) -> bool {
+        let nested = self.find(run).map(|i| &self.runs[i].record.nested);
+        nested.is_some_and(|nested| nested.iter().any(|n| n.id == id))
     }
 
     /// Whether `run` is active and uses this directory for its own command.
@@ -228,16 +228,6 @@ impl State {
         self.next_order += 1;
         self.runs.push(Run::new(record, Some(env), now));
         self.effects.push(Effect::Persist(run));
-    }
-
-    /// Frees the directories of nested commands in the runs that `of` picks.
-    fn unnest(&mut self, by: Option<u64>, of: impl Fn(&Run) -> bool) {
-        for run in self.runs.iter_mut().filter(|r| r.is_nested_by(by)) {
-            if of(run) {
-                run.unnest(by);
-                self.effects.push(Effect::Persist(run.record.run.clone()));
-            }
-        }
     }
 
     fn cancel(&mut self, run: &str, reason: &str, now: Now) {
@@ -451,7 +441,6 @@ impl State {
         for run in abandoned {
             self.cancel(&run, "the client did not come back", now);
         }
-        self.unnest(None, |r| r.nested_due.is_some_and(|due| now.steady >= due));
         self.schedule(now);
         for i in 0..self.runs.len() {
             let run = &self.runs[i];
@@ -566,7 +555,7 @@ impl State {
         run.record.ended = Some(now.wall);
         run.env = None;
         run.owner_due = None;
-        run.unnest_all();
+        run.record.nested.clear();
         run.waiting_for = None;
         let event = run.event();
         self.effects.push(Effect::Persist(run.record.run.clone()));
@@ -666,7 +655,7 @@ impl State {
                 weight: run.weight(),
                 locks: record.submit.task.locks.clone(),
             };
-            let nested = record.nested.iter().map(|used| Active {
+            let nested = record.nested.iter().map(|Nested { used, .. }| Active {
                 origin: used.origin.clone(),
                 dir: used.dir.clone(),
                 weight: 0,
