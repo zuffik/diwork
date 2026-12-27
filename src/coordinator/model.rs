@@ -105,6 +105,9 @@ pub struct RunRecord {
     pub exit_code: Option<i32>,
     pub duration_s: Option<f64>,
     pub reason: Option<String>,
+    /// Not all of its output could be stored.
+    #[serde(default)]
+    pub incomplete: bool,
     /// Why it is to be killed. It counts as active until its runner says it ended.
     pub cancel: Option<String>,
 }

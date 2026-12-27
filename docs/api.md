@@ -103,7 +103,7 @@ The answer is a snapshot:
 | Field | Meaning |
 |---|---|
 | `name` | its name, which identifies it |
-| `online` | whether it is connected |
+| `online` | whether it is connected. If not, `slots`, `used`, `capabilities` and `external` are as they were last known |
 | `draining` | true when nothing new may start there, see [`drain`](#runners-drain). Left out when false |
 | `slots` | how many slots it has |
 | `used` | how many are taken, by runs and by programs outside of diwork. May be more than `slots` |
@@ -139,7 +139,7 @@ The states:
 | `running` | the command runs |
 | `finished` | the command ended by itself, with any exit code |
 | `cancelled` | it was cancelled, ran out of time, or could not be started |
-| `lost` | its runner was restarted without it. How it ended is not known |
+| `lost` | its runner came back without it, or what was stored about it is damaged. How it ended is not known, or whether it ever started |
 
 The last three are final. An `assigned` run can go back to `queued`.
 
@@ -155,7 +155,9 @@ snapshot would say, with the few exceptions in
 [What events do not tell](#what-events-do-not-tell). There is no need to ask again and
 again.
 
-All events have `seq`, `ts` (when it happened) and `type`.
+All events have `seq`, `ts` and `type`. `ts` is when the coordinator learned of it. That
+is later than it happened if the runner was away. When the command started is in
+`started_at`.
 
 ### Runs
 
@@ -222,7 +224,8 @@ event in which `runner` is not the runner of the run.
  "duration_s":180.0,"reason":"timeout"}
 ```
 
-`run.lost`: its runner was restarted without it. It is never started again by itself.
+`run.lost`: its runner came back without it. Perhaps it had not even started; then
+`started_at` is not there. It is never started again by itself.
 
 ```json event
 {"seq":817,"ts":"2026-01-01T17:42:00Z","type":"run.lost","run":"r-5d20aa3f",
@@ -335,6 +338,10 @@ With `runner`, everything is about that runner only, and a run is left out as lo
 has no runner. **When `run.queued` comes there, the runner has given the run back: drop
 it.** What happens to it later does not come, unless it returns to this runner.
 
+A `run` that does not exist, or that ended more than a minute ago, is no error here: the
+snapshot has no runs, and no event about it will come. To learn how a certain run
+ended, whenever that was, use [`attach`](#attach).
+
 ### Coming back: `seq` and `since`
 
 `seq` only ever grows, also over restarts of the coordinator. Numbers may be skipped:
@@ -352,7 +359,8 @@ seen, from an event or from a snapshot:
 - Otherwise a snapshot comes first. It replaces everything you knew. This is always so
   after a restart of the coordinator, and when more than 10,000 events were missed.
 
-So handle a snapshot at any time as "forget the old state, this is the new one".
+So handle a snapshot at any time as "forget the old state, this is the new one". It
+already contains every event up to its `seq`: ignore an event whose `seq` is not above it.
 
 ### Slow readers
 
@@ -415,7 +423,7 @@ here, and the command does not wait for it.
 | `dir` | an absolute path, without symbolic links: two runs never share a directory, and the paths are compared as they are |
 | `project` | a name for people and for filters |
 | `command` | what `bash -c` runs |
-| `env` | the variables of the command. The runner adds only those from its own `runner.toml` |
+| `env` | the variables of the command, `PATH` too. The runner adds those from its own `runner.toml`, which win. Optional: without it, the command has only those and what bash sets by itself, nothing from the environment of the runner |
 | `detach` | true: the run does not depend on this connection. Default false |
 | `force` | true: start it without regard to slots, load and other programs. Default false |
 | `max_wait_s` | cancel it if it has not started after this many seconds. Default: wait forever |
@@ -509,8 +517,9 @@ Follows a run that exists, like the connection that submitted it:
 {"type":"ok"}
 ```
 
-This only means that it was asked for. A command that runs gets SIGTERM, and SIGKILL
-after 10 seconds. The event `run.cancelled` says when it is over. If the command ends by
+This only means that it was asked for. It is also the answer when the runner is offline:
+the run is then ended when the runner comes back. A command that runs gets SIGTERM, and
+SIGKILL after 10 seconds. The event `run.cancelled` says when it is over. If the command ends by
 itself in that moment, it is `run.finished`.
 
 ### `why`
@@ -556,7 +565,7 @@ Decide by `code`. The `message` is for people and may change.
 
 | Code | Meaning | The connection |
 |---|---|---|
-| `bad_request` | not JSON, too long, an unknown `type`, or a field is missing or has a wrong type | is closed |
+| `bad_request` | not JSON, too long, an unknown `type` or `kind`, or a field is missing or has a wrong type | is closed |
 | `unsupported_api` | the coordinator does not speak the version in `api` | is closed |
 | `invalid_submit` | a weight of 0, or `dir` is not an absolute path | stays |
 | `unknown_run` | there never was such a run | stays |

@@ -413,6 +413,9 @@ pub enum FromRunner {
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
         duration_s: f64,
+        /// Not all of its output could be stored.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        incomplete: bool,
     },
     LogGrew {
         run: RunId,
@@ -483,6 +486,9 @@ pub struct FinishedRun {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     pub duration_s: f64,
+    /// Not all of its output could be stored.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -900,6 +906,7 @@ mod tests {
                     exit_code: None,
                     reason: Some("time limit".into()),
                     duration_s: 1.5,
+                    incomplete: true,
                 }],
             }),
         ] {
@@ -964,6 +971,7 @@ mod tests {
                 exit_code: Some(1),
                 reason: None,
                 duration_s: 2.0,
+                incomplete: true,
             },
             FromRunner::LogGrew {
                 run: "r-1".into(),

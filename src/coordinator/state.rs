@@ -189,6 +189,7 @@ impl State {
             exit_code: None,
             duration_s: None,
             reason: None,
+            incomplete: false,
             cancel: None,
         };
         self.next_order += 1;
@@ -373,6 +374,7 @@ impl State {
         let record = &mut self.runs[i].record;
         record.exit_code = ended.exit_code;
         record.duration_s = Some(ended.duration_s);
+        record.incomplete = ended.incomplete;
         if ended.exit_code.is_some() {
             if record.started_at.is_none() {
                 let duration = Duration::try_from_secs_f64(ended.duration_s).unwrap_or_default();

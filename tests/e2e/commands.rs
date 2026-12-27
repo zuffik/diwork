@@ -275,19 +275,19 @@ fn whoever_only_looks_at_a_run_never_ends_it() {
 #[test]
 fn followers_survive_a_restart_of_the_coordinator() {
     let place = Place::running();
-    let command = format!("echo begin; {WAIT_FOR_GO}; echo end; exit 6");
-    let run = detached(&place, &command);
-    let following = place.client(["logs", "-f", &run]);
-    let waiting = place.client(["wait", &run]);
+    let first = detached(&place, &format!("echo begin; {WAIT_FOR_GO}; echo end"));
+    let second = detached(&place, "exit 6");
+    let following = place.client(["logs", "-f", &first]);
+    let waiting = place.client(["wait", &second]);
+    // By this both have shown that they are connected.
     following.until_out("begin\n");
-    // The other one shows nothing by which to tell that it is connected.
-    std::thread::sleep(MOMENT);
+    waiting.until_err("diwork: waiting: directory in use by r-");
     place.end("coordinator", SIGKILL);
+    // It is away for a while, so that they also fail to connect.
     std::thread::sleep(MOMENT);
     place.start("coordinator");
     place.go();
-    let ended = waiting.end();
-    assert_eq!((ended.code, ended.err()), (Some(6), ""));
+    assert_eq!(waiting.end().code, Some(6));
     let ended = following.end();
     assert_eq!((ended.code, ended.out()), (Some(0), "begin\nend\n"));
 }

@@ -94,6 +94,8 @@ pub enum Missing {
 #[derive(Clone)]
 pub struct Progress {
     pub info: RunInfo,
+    /// Whether some of its output could not be stored.
+    pub incomplete: bool,
     /// Length of its log, 0 when not known.
     pub len: u64,
     /// Changes when its runner connects.
@@ -299,14 +301,15 @@ impl Core {
         if let Some(progress) = inner.followed.get(run) {
             return Ok(Ok(progress.subscribe()));
         }
-        let info = match inner.info(run)? {
-            Ok(info) => info,
+        let (info, incomplete) = match inner.info(run)? {
+            Ok(found) => found,
             Err(missing) => return Ok(Err(missing)),
         };
         let runner = info.runner.as_ref().and_then(|r| inner.runners.get(r));
         let (progress, follower) = watch::channel(Progress {
             generation: runner.map_or(0, |r| r.generation),
             info,
+            incomplete,
             len: 0,
         });
         inner.followed.insert(run.into(), progress);
@@ -341,7 +344,7 @@ impl Core {
     /// Whether the run was still going.
     pub fn cancel(&self, run: &str) -> Result<Result<bool, Missing>, Stopped> {
         let mut inner = self.lock()?;
-        let going = inner.info(run)?.map(|info| !info.state.is_over());
+        let going = inner.info(run)?.map(|(info, _)| !info.state.is_over());
         if going == Ok(true) {
             inner.apply(Input::Cancel(run.into()))?;
         }
@@ -379,6 +382,7 @@ impl Core {
                 exit_code,
                 reason,
                 duration_s,
+                incomplete,
             } => Input::Finished {
                 runner,
                 ended: FinishedRun {
@@ -386,6 +390,7 @@ impl Core {
                     exit_code,
                     reason,
                     duration_s,
+                    incomplete,
                 },
             },
             FromRunner::LogGrew { run, len } => {
@@ -465,14 +470,14 @@ impl Inner {
             }
         }
         for run in changed {
-            let Some(info) = self.state.info(&run) else {
+            let Some((info, incomplete)) = self.known(&run) else {
                 continue;
             };
             if info.state.is_over() {
                 self.owners.remove(&run);
             }
             if let Some(progress) = self.followed.get(&run) {
-                progress.send_modify(|p| p.info = info);
+                progress.send_modify(|p| (p.info, p.incomplete) = (info, incomplete));
             }
         }
         Ok(())
@@ -517,12 +522,18 @@ impl Inner {
     }
 
     /// Any run there ever was. Only an error of the database is fatal.
-    fn info(&mut self, run: &str) -> Result<Result<RunInfo, Missing>, Stopped> {
-        if let Some(info) = self.state.info(run) {
-            return Ok(Ok(info));
+    fn known(&self, run: &str) -> Option<(RunInfo, bool)> {
+        let (record, _) = self.state.record(run)?;
+        Some((self.state.info(run)?, record.incomplete))
+    }
+
+    /// Also whether some of its output could not be stored.
+    fn info(&mut self, run: &str) -> Result<Result<(RunInfo, bool), Missing>, Stopped> {
+        if let Some(known) = self.known(run) {
+            return Ok(Ok(known));
         }
         match self.store.run(run) {
-            Ok(Some(Ok(record))) => Ok(Ok(record.info())),
+            Ok(Some(Ok(record))) => Ok(Ok((record.info(), record.incomplete))),
             Ok(Some(Err(Damaged))) => Ok(Err(Missing::Damaged)),
             Ok(None) => Ok(Err(Missing::Unknown)),
             Err(e) => {

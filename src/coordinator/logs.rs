@@ -10,7 +10,7 @@ use tokio::time::timeout;
 use super::core::{Core, Offline, Progress, Stopped};
 use super::server::error;
 use crate::proto::{Response, RunInfo, RunState};
-use crate::runner::runlog::{INCOMPLETE, len_in_log};
+use crate::runner::runlog::len_in_log;
 use crate::wire::send;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -131,7 +131,7 @@ pub async fn follow(
             }
         }
         if over || mode == Mode::Now {
-            if readable && over && is_incomplete(&now.info) {
+            if readable && over && now.incomplete {
                 let message = "not all of it could be stored";
                 send(w, &error("log", message)).await?;
                 if mode != Mode::Attach {
@@ -146,12 +146,6 @@ pub async fn follow(
         }
         progress.changed().await.map_err(|_| closed(Stopped))?;
     }
-}
-
-/// Whether the runner could not store all of the output.
-fn is_incomplete(info: &RunInfo) -> bool {
-    let mut reasons = info.reason.iter().flat_map(|r| r.split("; "));
-    reasons.any(|r| r.starts_with(INCOMPLETE))
 }
 
 pub fn closed(_: Stopped) -> io::Error {

@@ -316,6 +316,7 @@ impl Peer {
             exit_code,
             reason: reason.map(Into::into),
             duration_s: 1.5,
+            incomplete: false,
         })
         .await;
     }
@@ -441,6 +442,7 @@ fn ended(run: &str, exit_code: Option<i32>) -> FinishedRun {
         exit_code,
         reason: None,
         duration_s: 1.5,
+        incomplete: false,
     }
 }
 
@@ -2369,9 +2371,16 @@ async fn a_connected_runner_that_does_not_send_the_output_is_not_waited_for() {
 
 #[tokio::test]
 async fn a_log_that_could_not_be_written_whole_is_said_to_miss_output() {
+    // What the reason says does not matter.
+    said_to_miss_output(json!({"incomplete": true}), true).await;
+    let reason = json!({"reason": "its log is not complete: disk full"});
+    said_to_miss_output(reason, false).await;
+}
+
+async fn said_to_miss_output(ending: Value, expected: bool) {
     let dir = state_dir();
     let log = dir.path().join("test.log");
-    let _coordinator = Coordinator::start(dir.path()).await;
+    let coordinator = Coordinator::start(dir.path()).await;
     let mut runner = box_with_8(dir.path()).await;
     let (mut client, run) = submitted(dir.path(), owned(submit("app", 1))).await;
     runner.start().await;
@@ -2379,19 +2388,42 @@ async fn a_log_that_could_not_be_written_whole_is_said_to_miss_output() {
     let mut writer = LogWriter::create(&log).unwrap();
     writer.append(Stream::Out, b"some").unwrap();
     answer_read(&mut runner, &log).await;
-    let reason = "1 of its processes could not be ended; its log is not complete: disk full";
-    runner.finished(&run, Some(0), Some(reason)).await;
+    let mut finished = json!({"type": "finished", "run": run, "exit_code": 0, "duration_s": 1.5});
+    let fields = finished.as_object_mut().unwrap();
+    fields.extend(ending.as_object().unwrap().clone());
+    runner.send(&finished).await;
     answer_read(&mut runner, &log).await;
-    let mut codes = Vec::new();
+    assert_eq!(error_before_the_end(&mut client).await, expected);
+
+    // It is still known after a restart.
+    coordinator.stop().await;
+    let _coordinator = Coordinator::start(dir.path()).await;
+    let mut runner = box_with_8(dir.path()).await;
+    let mut client = Peer::connect(dir.path()).await;
+    let attach = Request::Attach {
+        run,
+        owner: false,
+        offset: 0,
+    };
+    client.send(&ClientRequest::from(attach)).await;
+    answer_read(&mut runner, &log).await;
+    assert_eq!(error_before_the_end(&mut client).await, expected);
+}
+
+async fn error_before_the_end(client: &mut Peer) -> bool {
+    let mut error = false;
     loop {
         match client.recv().await {
-            Response::Error { code, .. } => codes.push(code),
+            Response::Error { code, .. } => {
+                assert_eq!(code, "log");
+                error = true;
+            }
             Response::LogEnd => break,
             _ => {}
         }
     }
-    assert_eq!(codes, ["log"]);
     client.run_in(RunState::Finished).await;
+    error
 }
 
 #[tokio::test]

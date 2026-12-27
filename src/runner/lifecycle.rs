@@ -145,5 +145,6 @@ pub fn not_run(run: RunId, reason: String) -> FinishedRun {
         exit_code: None,
         reason: Some(reason),
         duration_s: 0.0,
+        incomplete: false,
     }
 }

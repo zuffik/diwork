@@ -452,6 +452,7 @@ impl Service {
                         exit_code: exit.code,
                         reason: exit.reason,
                         duration_s: exit.duration.as_secs_f64(),
+                        incomplete: exit.incomplete,
                     },
                     None => not_run(run, "internal error of the runner".into()),
                 };
@@ -516,6 +517,7 @@ impl Service {
             exit_code: run.exit_code,
             reason: run.reason.clone(),
             duration_s: run.duration_s,
+            incomplete: run.incomplete,
         };
         let first_sent = self.send(message).await.then(Instant::now);
         self.finished.push(Finished { run, first_sent });

@@ -287,6 +287,7 @@ fn lost_record(order: u64, run: RunId, json: ValueRef, now: SystemTime) -> RunRe
         exit_code: None,
         duration_s: None,
         reason: Some("what was stored about it is damaged".into()),
+        incomplete: false,
         cancel: None,
     }
 }
@@ -350,6 +351,7 @@ mod tests {
             exit_code: None,
             duration_s: None,
             reason: None,
+            incomplete: false,
             cancel: None,
         }
     }

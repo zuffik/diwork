@@ -18,7 +18,7 @@ use tokio::time::{Instant, sleep, timeout};
 
 use crate::proto::{Stream, Submit};
 use crate::runner::procs;
-use crate::runner::runlog::{INCOMPLETE, LogWriter, MAX_RECORD};
+use crate::runner::runlog::{LogWriter, MAX_RECORD};
 
 /// The open files a command may have, if the system allows that many. A service
 /// started by launchd gets 256, which is too few for a build.
@@ -51,6 +51,8 @@ pub struct Exit {
     pub reason: Option<String>,
     /// How long the command ran.
     pub duration: Duration,
+    /// Not all of its output could be stored.
+    pub incomplete: bool,
 }
 
 pub struct Running {
@@ -148,6 +150,7 @@ pub fn spawn(
             (exit, all_read)
         };
         log.open = None;
+        exit.incomplete = log.failure.is_some();
         exit.reason = join(exit.reason, log.failure.take());
         // Nobody may be interested any more.
         let _ = exited.send(exit);
@@ -269,6 +272,7 @@ async fn end_run(
         code: code.filter(|_| killed.is_none()),
         reason: join(join(killed, left), unknown),
         duration,
+        incomplete: false,
     }
 }
 
@@ -482,7 +486,7 @@ impl Log {
             Ok(len) => {
                 grew.send_replace(len);
             }
-            Err(e) => self.failure = Some(format!("{INCOMPLETE}: {e}")),
+            Err(e) => self.failure = Some(format!("its log is not complete: {e}")),
         }
     }
 }
@@ -515,7 +519,7 @@ mod tests {
         let env = BTreeMap::new();
         let running = spawn(&submit, None, &env, 0, log, grew, owned, grace);
         let exit = running.unwrap().done.await.unwrap();
-        assert_eq!(exit.code, Some(7));
+        assert_eq!((exit.code, exit.incomplete), (Some(7), true));
         let reason = exit.reason.unwrap();
         assert!(reason.starts_with("its log is not complete: "), "{reason}");
         assert_eq!(*seen.borrow(), 0);
