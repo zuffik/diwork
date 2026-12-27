@@ -54,9 +54,9 @@ fn several_levels_work_and_pass_every_byte() {
 #[test]
 fn the_settings_of_the_task_and_the_machine_apply() {
     let place = Place::new();
-    let config = "name = \"box\"\nslots = 8\nsetup = 'level=$((${level:-0} + 1)); export level'\n\
+    let config = "setup = 'level=$((${level:-0} + 1)); export level'\n\
                   [env]\nBOTH = \"runner\"\n";
-    std::fs::write(place.path("config/runner.toml"), config).unwrap();
+    std::fs::write(place.path("config/runner.toml"), runner_toml(config)).unwrap();
     let project = "[tasks.slow]\nmatch = \"*sleep 100\"\ntimeout = \"1s\"\n";
     std::fs::write(place.work("diwork.toml"), project).unwrap();
     place.start("coordinator");
@@ -295,8 +295,8 @@ fn the_end_of_the_outer_run_ends_nested_commands() {
 #[test]
 fn a_shared_program_survives_the_nested_command_that_started_it() {
     let place = Place::new();
-    let config = "name = \"box\"\nslots = 8\nshared = [\"server\"]\n";
-    std::fs::write(place.path("config/runner.toml"), config).unwrap();
+    let config = "shared = [\"server\"]\n";
+    std::fs::write(place.path("config/runner.toml"), runner_toml(config)).unwrap();
     place.start("coordinator");
     place.start("runner");
     let script = "cp /bin/bash server; \
