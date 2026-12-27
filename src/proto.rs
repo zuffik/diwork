@@ -21,6 +21,10 @@ pub const RUNNER_PROTOCOL: u32 = 1;
 pub type RunId = String;
 
 /// What a client sends: a request and the API it was written for.
+///
+/// A connection takes one request after another. Closing it, or sending more
+/// before the answer to `Submit`, `Attach`, `Logs` or `Subscribe` has ended,
+/// ends that answer and the connection.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClientRequest {
     #[serde(default = "first_api")]
@@ -46,11 +50,23 @@ pub enum Request {
     Submit(Box<Submit>),
     /// Answers with the decision a `Submit` would get, without running it.
     Why(Box<Submit>),
+    /// Follows a run to its end: `Run` whenever it changes, its output from
+    /// `offset`, then `LogEnd` and the final `Run`. An `Error` with the code
+    /// `log` in between means that output is missing. The same follows
+    /// `Accepted` after a `Submit` without `detach`.
     Attach {
         run: RunId,
+        /// The run is cancelled when this connection closes, unless it is detached.
         owner: bool,
+        /// `next` of the last `Log` that arrived.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        offset: u64,
     },
     Status,
+    /// Answers with a snapshot and then sends every event. With `since`, the
+    /// events after that number come instead of the snapshot if they are still
+    /// known. With `project` or `run`, nothing is sent about the runners. Who
+    /// does not keep up is disconnected.
     Subscribe {
         #[serde(skip_serializing_if = "Option::is_none")]
         since: Option<u64>,
@@ -75,6 +91,10 @@ pub enum Request {
     },
     /// The first message of a runner.
     RunnerHello(RunnerHello),
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -227,6 +247,7 @@ pub struct RunEvent {
     pub project: String,
     pub id: String,
     pub kind: Kind,
+    /// In `run.queued`: the runner that gave the run back.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runner: Option<String>,
     pub weight: u32,
@@ -299,7 +320,7 @@ pub struct LogRecord {
     pub data_b64: String,
 }
 
-/// Coordinator to runner.
+/// Coordinator to runner, after the `Response` to its hello: `Ok` or `Error`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToRunner {
@@ -350,7 +371,11 @@ pub enum FromRunner {
         req: u64,
         records: Vec<LogRecord>,
         next: u64,
+        /// The log had nothing after `next` when it was read.
         eof: bool,
+        /// Why nothing could be read.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
 }
 
@@ -359,8 +384,10 @@ pub struct RunnerHello {
     pub protocol: u32,
     pub version: String,
     pub config: RunnerPublic,
+    /// Runs that were started and have not ended.
     pub active: Vec<RunId>,
-    /// Runs that ended while the coordinator was not listening.
+    /// Runs that ended while the coordinator was not listening. Repeating one
+    /// it knows about does no harm.
     pub finished: Vec<FinishedRun>,
 }
 
@@ -775,6 +802,7 @@ mod tests {
             Request::Attach {
                 run: "r-1".into(),
                 owner: true,
+                offset: 7,
             },
             Request::Status,
             Request::Subscribe {
@@ -880,6 +908,7 @@ mod tests {
                 }],
                 next: 10,
                 eof: true,
+                error: None,
             },
         ] {
             round_trip(message);

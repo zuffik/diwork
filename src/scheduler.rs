@@ -77,6 +77,16 @@ pub fn used(r: &RunnerView, active: &[Active]) -> u32 {
         .fold(external_slots(r), u32::saturating_add)
 }
 
+/// Why the state of the machine lets nothing new start on `r`.
+pub fn guard(r: &RunnerView) -> Option<&'static str> {
+    match r.pressure {
+        Pressure::Critical => Some("memory is critically low"),
+        Pressure::Warning if !r.start_on_memory_warning => Some("memory is low"),
+        _ if r.load_high => Some("load is too high"),
+        _ => None,
+    }
+}
+
 /// Decides about every run of `queue`, which is ordered from the oldest.
 /// Each decision counts with the assignments made before it.
 pub fn decide(
@@ -245,13 +255,7 @@ impl Plan {
             let reason = format!("{name}: waiting for {programs} to close");
             return Some(Obstacle::Guard(reason));
         }
-        let guard = match r.pressure {
-            Pressure::Critical => Some("memory is critically low"),
-            Pressure::Warning if !r.start_on_memory_warning => Some("memory is low"),
-            _ if r.load_high => Some("load is too high"),
-            _ => None,
-        };
-        if let Some(guard) = guard {
+        if let Some(guard) = guard(r) {
             return Some(Obstacle::Guard(format!("{name}: {guard}")));
         }
 

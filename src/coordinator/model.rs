@@ -1,0 +1,308 @@
+//! What `state` works with: its inputs and effects, a run and a runner.
+
+use std::collections::BTreeMap;
+use std::time::{Duration, SystemTime};
+
+use serde::{Deserialize, Serialize};
+
+use crate::proto::{
+    Event, ExternalInfo, FinishedRun, Pressure, RunEvent, RunId, RunInfo, RunState, RunnerHello,
+    RunnerPublic, RunnerReport, Submit, ToRunner,
+};
+use crate::scheduler::{Queued, RunnerView, guard};
+
+#[derive(Debug, Clone)]
+pub struct Timing {
+    /// How often the state is looked at when nothing happens.
+    pub tick: Duration,
+    /// After a start: how long owners have to come back, and how long a run that
+    /// no known runner can take still waits.
+    pub restart_grace: Duration,
+    /// How long an ended run stays in the snapshot.
+    pub keep_ended: Duration,
+    /// The shortest time between two reasons announced for one waiting run.
+    pub announce_every: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Timing {
+            tick: Duration::from_secs(1),
+            restart_grace: Duration::from_secs(60),
+            keep_ended: Duration::from_secs(60),
+            announce_every: Duration::from_secs(5),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Input {
+    Submitted {
+        run: RunId,
+        submit: Box<Submit>,
+    },
+    /// The client that waits for the run is connected again.
+    OwnerBack(RunId),
+    OwnerGone(RunId),
+    Cancel(RunId),
+    RunnerUp(RunnerHello),
+    /// A runner was turned away because of its version.
+    RunnerOutdated {
+        runner: String,
+        version: String,
+    },
+    RunnerDown(String),
+    Report {
+        runner: String,
+        report: RunnerReport,
+    },
+    Started {
+        runner: String,
+        run: RunId,
+        at: String,
+    },
+    Refused {
+        runner: String,
+        run: RunId,
+        report: RunnerReport,
+    },
+    Finished {
+        runner: String,
+        ended: FinishedRun,
+    },
+    Drain {
+        runner: String,
+        on: bool,
+    },
+    Tick,
+}
+
+/// Persisting comes first, whatever the order here.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Effect {
+    /// A message to a connected runner, by name.
+    ToRunner(String, ToRunner),
+    Emit(Event),
+    Persist(RunId),
+    PersistRunner(String),
+}
+
+/// What is kept about a run, on disk for good.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunRecord {
+    /// Place in the queue.
+    pub order: u64,
+    pub run: RunId,
+    /// Always without `env`, which is kept apart until the run starts.
+    pub submit: Submit,
+    pub state: RunState,
+    pub runner: Option<String>,
+    /// The assigned one, or before that the one of the task.
+    pub weight: u32,
+    pub submitted: SystemTime,
+    pub started_at: Option<String>,
+    pub ended: Option<SystemTime>,
+    pub exit_code: Option<i32>,
+    pub duration_s: Option<f64>,
+    pub reason: Option<String>,
+    /// Why it is to be killed. It counts as active until its runner says it ended.
+    pub cancel: Option<String>,
+}
+
+impl RunRecord {
+    pub fn info(&self) -> RunInfo {
+        RunInfo {
+            run: self.run.clone(),
+            project: self.submit.project.clone(),
+            dir: self.submit.dir.clone(),
+            id: self.submit.task.id.clone(),
+            kind: self.submit.task.kind,
+            state: self.state,
+            runner: self.runner.clone(),
+            weight: self.weight,
+            submitted_at: rfc3339(self.submitted),
+            started_at: self.started_at.clone(),
+            waiting_for: None,
+            exit_code: self.exit_code,
+            duration_s: self.duration_s,
+            reason: self.reason.clone(),
+        }
+    }
+}
+
+/// What is kept about a runner, so that it is known while it is away.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunnerRecord {
+    pub config: RunnerPublic,
+    pub draining: bool,
+    pub last_assigned: u64,
+}
+
+pub type Env = BTreeMap<String, String>;
+
+pub struct Run {
+    pub record: RunRecord,
+    /// There until the run starts.
+    pub env: Option<Env>,
+    /// Slots the run was last seen to take.
+    pub observed: u32,
+    /// Cancelled at this time unless its owner comes back.
+    pub owner_due: Option<SystemTime>,
+    /// Why it waits, as last announced. The snapshot shows the same, or a
+    /// subscriber could be left with a reason that no event corrects.
+    pub waiting_for: Option<String>,
+    pub announced: Option<SystemTime>,
+    pub returned_by: Option<String>,
+    pub refusals: u32,
+    pub retry_at: Option<SystemTime>,
+}
+
+impl Run {
+    pub fn new(record: RunRecord, env: Option<Env>) -> Run {
+        Run {
+            record,
+            env,
+            observed: 0,
+            owner_due: None,
+            waiting_for: None,
+            announced: None,
+            returned_by: None,
+            refusals: 0,
+            retry_at: None,
+        }
+    }
+
+    pub fn is_active_on(&self, runner: &str) -> bool {
+        is_active(self.record.state) && self.record.runner.as_deref() == Some(runner)
+    }
+
+    pub fn weight(&self) -> u32 {
+        match is_active(self.record.state) {
+            true => self.record.weight.max(self.observed),
+            false => self.record.weight,
+        }
+    }
+
+    pub fn info(&self) -> RunInfo {
+        RunInfo {
+            weight: self.weight(),
+            waiting_for: self.waiting_for.clone(),
+            ..self.record.info()
+        }
+    }
+
+    pub fn event(&self) -> RunEvent {
+        let info = self.info();
+        RunEvent {
+            run: info.run,
+            project: info.project,
+            id: info.id,
+            kind: info.kind,
+            runner: info.runner,
+            weight: info.weight,
+            exit_code: info.exit_code,
+            duration_s: info.duration_s,
+            waiting_for: info.waiting_for,
+            reason: info.reason,
+        }
+    }
+
+    pub fn is_paused(&self, now: SystemTime) -> bool {
+        self.retry_at.is_some_and(|at| now < at)
+    }
+
+    pub fn queued(&self, now: SystemTime) -> Queued {
+        let record = &self.record;
+        queued(&record.run, &record.submit, since(record.submitted, now))
+    }
+}
+
+pub fn queued(run: &str, submit: &Submit, waited: Duration) -> Queued {
+    Queued {
+        run: run.into(),
+        origin: submit.origin.clone(),
+        dir: submit.dir.clone(),
+        task: submit.task.clone(),
+        force: submit.force,
+        waited,
+    }
+}
+
+pub struct Runner {
+    pub record: RunnerRecord,
+    pub online: bool,
+    /// Has said what runs on its machine since it connected. Until then nothing
+    /// is given to it.
+    pub reported: bool,
+    pub external: Vec<ExternalInfo>,
+    pub pressure: Pressure,
+    pub load_high: bool,
+    /// The version it was turned away with.
+    pub outdated: Option<String>,
+    /// As last announced.
+    pub blocked: Option<String>,
+}
+
+impl Runner {
+    pub fn new(record: RunnerRecord) -> Runner {
+        Runner {
+            record,
+            online: false,
+            reported: false,
+            external: Vec::new(),
+            pressure: Pressure::Normal,
+            load_high: false,
+            outdated: None,
+            blocked: None,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.record.config.name
+    }
+
+    pub fn view(&self) -> RunnerView {
+        let config = &self.record.config;
+        RunnerView {
+            name: config.name.clone(),
+            online: self.online && self.reported,
+            draining: self.record.draining,
+            slots: config.slots,
+            priority: config.priority,
+            capabilities: config.capabilities.clone(),
+            external: self.external.clone(),
+            pressure: self.pressure,
+            load_high: self.load_high,
+            start_on_memory_warning: config.start_on_memory_warning,
+            last_assigned: self.record.last_assigned,
+        }
+    }
+
+    pub fn why_blocked(&self) -> Option<String> {
+        if let Some(version) = &self.outdated {
+            return Some(format!("runs diwork {version}, which needs an update"));
+        }
+        if self.record.draining {
+            return Some("draining".into());
+        }
+        let known = self.online && self.reported;
+        known.then(|| guard(&self.view())).flatten().map(Into::into)
+    }
+}
+
+pub fn is_active(state: RunState) -> bool {
+    matches!(state, RunState::Assigned | RunState::Running)
+}
+
+pub fn is_over(state: RunState) -> bool {
+    !is_active(state) && state != RunState::Queued
+}
+
+/// Zero when the clock was set back.
+pub fn since(then: SystemTime, now: SystemTime) -> Duration {
+    now.duration_since(then).unwrap_or_default()
+}
+
+pub fn rfc3339(t: SystemTime) -> String {
+    humantime::format_rfc3339_seconds(t).to_string()
+}

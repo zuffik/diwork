@@ -1,0 +1,614 @@
+//! The state together with its disk and its connections. An input is applied,
+//! stored and then acted upon, all under one lock and without waiting for any
+//! connection: messages go to bounded queues, and who lets one fill up is
+//! dropped.
+
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime};
+
+use anyhow::bail;
+use tokio::sync::{mpsc, oneshot, watch};
+
+use super::model::{Effect, Input, Timing, is_over};
+use super::state::State;
+use super::store::Store;
+use crate::proto::{
+    Event, EventBody, FinishedRun, FromRunner, LogRecord, RunEvent, RunId, RunInfo, RunnerHello,
+    Snapshot, Submit, ToRunner,
+};
+
+/// Events kept for `since`.
+const HISTORY: usize = 10_000;
+/// Messages that may wait for one subscriber or runner.
+const QUEUE: usize = 1024;
+/// How much of a log is asked for at once.
+const LOG_READ: u32 = 256 * 1024;
+
+/// The coordinator is ending, so the connection has to end as well.
+#[derive(Debug)]
+pub struct Stopped;
+
+type ConnId = u64;
+
+pub struct Core {
+    inner: Mutex<Inner>,
+}
+
+struct Inner {
+    state: State,
+    store: Store,
+    timing: Timing,
+    closing: bool,
+    /// The state could not be stored. It must not be acted upon any more.
+    failed: Option<anyhow::Error>,
+    history: VecDeque<Arc<Event>>,
+    subscribers: Vec<Subscriber>,
+    runners: HashMap<String, Link>,
+    /// The connection that waits for a run and cancels it by closing.
+    owners: HashMap<RunId, ConnId>,
+    followed: HashMap<RunId, watch::Sender<Progress>>,
+    reads: HashMap<u64, Read>,
+    next_id: u64,
+}
+
+struct Subscriber {
+    filter: Filter,
+    events: mpsc::Sender<Arc<Event>>,
+    /// Dropping it closes the connection, also in the middle of a write.
+    _kick: oneshot::Sender<()>,
+}
+
+struct Link {
+    conn: ConnId,
+    messages: mpsc::Sender<ToRunner>,
+    kick: Option<oneshot::Sender<()>>,
+    /// Which connection of this runner it is.
+    generation: u64,
+}
+
+struct Read {
+    runner: String,
+    reply: oneshot::Sender<Chunk>,
+}
+
+pub struct Chunk {
+    pub records: Vec<LogRecord>,
+    pub next: u64,
+    pub eof: bool,
+    pub error: Option<String>,
+}
+
+/// The runner is not connected, or stopped being so before it answered.
+pub struct Offline;
+
+/// How far a run is, for those who follow it.
+#[derive(Clone)]
+pub struct Progress {
+    pub info: RunInfo,
+    /// Length of its log, 0 when not known.
+    pub len: u64,
+    /// Changes when its runner connects.
+    pub generation: u64,
+}
+
+#[derive(Default)]
+pub struct Filter {
+    pub project: Option<String>,
+    pub runner: Option<String>,
+    pub run: Option<RunId>,
+}
+
+/// Messages for one connection, which has to close when `kicked` resolves.
+pub struct Queue<T> {
+    pub messages: mpsc::Receiver<T>,
+    pub kicked: oneshot::Receiver<()>,
+}
+
+pub enum First {
+    Snapshot(Snapshot),
+    Missed(Vec<Arc<Event>>),
+}
+
+impl Filter {
+    fn wants_run(&self, run: &str, project: &str, runner: Option<&str>) -> bool {
+        self.run.as_deref().is_none_or(|r| r == run)
+            && self.project.as_deref().is_none_or(|p| p == project)
+            && self.runner.as_deref().is_none_or(|r| Some(r) == runner)
+    }
+
+    /// Who asked for a run or a project hears nothing about the runners.
+    fn wants_runner(&self, runner: &str) -> bool {
+        self.run.is_none()
+            && self.project.is_none()
+            && self.runner.as_deref().is_none_or(|r| r == runner)
+    }
+
+    fn wants(&self, event: &Event) -> bool {
+        match &event.body {
+            EventBody::RunnerOnline(e) | EventBody::RunnerOffline(e) | EventBody::RunnerFree(e) => {
+                self.wants_runner(&e.runner)
+            }
+            EventBody::RunnerBlocked { runner, .. } => self.wants_runner(runner),
+            EventBody::ExternalStarted(e) | EventBody::ExternalStopped(e) => {
+                self.wants_runner(&e.runner)
+            }
+            body => run_event(body)
+                .is_some_and(|e| self.wants_run(&e.run, &e.project, e.runner.as_deref())),
+        }
+    }
+
+    fn narrow(&self, mut snapshot: Snapshot) -> Snapshot {
+        snapshot.runners.retain(|r| self.wants_runner(&r.name));
+        snapshot
+            .runs
+            .retain(|r| self.wants_run(&r.run, &r.project, r.runner.as_deref()));
+        snapshot
+    }
+}
+
+fn run_event(body: &EventBody) -> Option<&RunEvent> {
+    match body {
+        EventBody::RunQueued(e)
+        | EventBody::RunAssigned(e)
+        | EventBody::RunStarted(e)
+        | EventBody::RunFinished(e)
+        | EventBody::RunCancelled(e)
+        | EventBody::RunLost(e) => Some(e),
+        _ => None,
+    }
+}
+
+impl Core {
+    /// Goes on with what `store` has.
+    pub fn new(store: Store, timing: Timing) -> anyhow::Result<Core> {
+        let now = SystemTime::now();
+        let saved = store.load(now.checked_sub(timing.keep_ended).unwrap_or(now))?;
+        // The runners went offline and no event said so. The skipped number
+        // makes every subscriber from before start with a snapshot.
+        let state = State::restore(
+            timing.clone(),
+            now,
+            saved.seq + 1,
+            saved.next_order,
+            saved.runs,
+            saved.runners,
+        );
+        let mut inner = Inner {
+            state,
+            store,
+            timing,
+            closing: false,
+            failed: None,
+            history: VecDeque::new(),
+            subscribers: Vec::new(),
+            runners: HashMap::new(),
+            owners: HashMap::new(),
+            followed: HashMap::new(),
+            reads: HashMap::new(),
+            next_id: 0,
+        };
+        inner.store.save(inner.state.seq(), &[], &[])?;
+        if inner.apply(Input::Tick).is_err() {
+            return Err(inner.failed.unwrap_or_else(|| anyhow::anyhow!("stopped")));
+        }
+        Ok(Core {
+            inner: Mutex::new(inner),
+        })
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, Inner>, Stopped> {
+        // Poisoned: something panicked half-way, so the state cannot be trusted.
+        match self.inner.lock() {
+            Ok(inner) if !inner.closing && inner.failed.is_none() => Ok(inner),
+            _ => Err(Stopped),
+        }
+    }
+
+    /// Lets time pass. An error is the end of the coordinator.
+    pub fn tick(&self) -> anyhow::Result<()> {
+        if let Ok(mut inner) = self.lock() {
+            let inner = &mut *inner;
+            inner
+                .followed
+                .retain(|_, progress| progress.receiver_count() > 0);
+            if let Err(e) = inner.store.scrub() {
+                inner.failed = Some(e);
+            } else if inner.apply(Input::Tick).is_ok() {
+                return Ok(());
+            }
+        }
+        match self.inner.lock() {
+            Ok(mut inner) => match inner.failed.take() {
+                Some(e) => {
+                    inner.closing = true;
+                    Err(e.context("cannot store the state"))
+                }
+                None => Ok(()),
+            },
+            Err(_) => bail!("internal error"),
+        }
+    }
+
+    /// From now on closing connections mean nothing.
+    pub fn close(&self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.closing = true;
+        }
+    }
+
+    pub fn restart_grace(&self) -> Result<Duration, Stopped> {
+        Ok(self.lock()?.timing.restart_grace)
+    }
+
+    pub fn connect(self: &Arc<Core>) -> Result<Conn, Stopped> {
+        Ok(Conn {
+            core: self.clone(),
+            id: self.lock()?.id(),
+        })
+    }
+
+    pub fn snapshot(&self) -> Result<Snapshot, Stopped> {
+        Ok(self.lock()?.state.snapshot())
+    }
+
+    pub fn why(&self, submit: &Submit) -> Result<(Option<String>, String), Stopped> {
+        Ok(self.lock()?.state.why(submit, SystemTime::now()))
+    }
+
+    /// The first part is up to date with the first message of the queue.
+    pub fn subscribe(
+        &self,
+        since: Option<u64>,
+        filter: Filter,
+    ) -> Result<(First, Queue<Arc<Event>>), Stopped> {
+        let mut inner = self.lock()?;
+        let first = match since.and_then(|seq| inner.missed(seq)) {
+            Some(missed) => First::Missed(missed.filter(|e| filter.wants(e)).cloned().collect()),
+            None => First::Snapshot(filter.narrow(inner.state.snapshot())),
+        };
+        let (events, messages) = mpsc::channel(QUEUE);
+        let (kick, kicked) = oneshot::channel();
+        inner.subscribers.push(Subscriber {
+            filter,
+            events,
+            _kick: kick,
+        });
+        Ok((first, Queue { messages, kicked }))
+    }
+
+    /// Follows any run there ever was, or `None`.
+    pub fn follow(&self, run: &str) -> Result<Option<watch::Receiver<Progress>>, Stopped> {
+        let mut inner = self.lock()?;
+        if let Some(progress) = inner.followed.get(run) {
+            return Ok(Some(progress.subscribe()));
+        }
+        let info = match inner.state.info(run) {
+            Some(info) => info,
+            None => match inner.stored(run)? {
+                Some(info) => info,
+                None => return Ok(None),
+            },
+        };
+        let runner = info.runner.as_ref().and_then(|r| inner.runners.get(r));
+        let (progress, follower) = watch::channel(Progress {
+            generation: runner.map_or(0, |r| r.generation),
+            info,
+            len: 0,
+        });
+        inner.followed.insert(run.into(), progress);
+        Ok(Some(follower))
+    }
+
+    /// The next piece of the log of a run, from the runner that has it.
+    pub async fn read_log(&self, run: &str, runner: &str, offset: u64) -> Result<Chunk, Offline> {
+        let answer = {
+            let mut inner = self.lock().map_err(|_| Offline)?;
+            let req = inner.id();
+            let link = inner.runners.get(runner).ok_or(Offline)?;
+            let request = ToRunner::ReadLog {
+                req,
+                run: run.into(),
+                offset,
+                max: LOG_READ,
+            };
+            link.messages.try_send(request).map_err(|_| Offline)?;
+            let (reply, answer) = oneshot::channel();
+            let runner = runner.into();
+            inner.reads.insert(req, Read { runner, reply });
+            answer
+        };
+        answer.await.map_err(|_| Offline)
+    }
+
+    /// `None` when there is no such run, otherwise whether it was still going.
+    pub fn cancel(&self, run: &str) -> Result<Option<bool>, Stopped> {
+        let mut inner = self.lock()?;
+        let info = match inner.state.info(run) {
+            Some(info) => Some(info),
+            None => inner.stored(run)?,
+        };
+        let going = info.map(|info| !is_over(info.state));
+        if going == Some(true) {
+            inner.apply(Input::Cancel(run.into()))?;
+        }
+        Ok(going)
+    }
+
+    /// Whether there is such a runner.
+    pub fn drain(&self, runner: String, on: bool) -> Result<bool, Stopped> {
+        let mut inner = self.lock()?;
+        let known = inner.state.runner_record(&runner).is_some();
+        if known {
+            inner.apply(Input::Drain { runner, on })?;
+        }
+        Ok(known)
+    }
+
+    pub fn runner_outdated(&self, runner: String, version: String) -> Result<(), Stopped> {
+        self.lock()?
+            .apply(Input::RunnerOutdated { runner, version })
+    }
+
+    pub fn runner_says(&self, runner: &str, message: FromRunner) -> Result<(), Stopped> {
+        let mut inner = self.lock()?;
+        let runner = runner.to_string();
+        let input = match message {
+            FromRunner::State(report) => Input::Report { runner, report },
+            FromRunner::Started { run, at } => Input::Started { runner, run, at },
+            FromRunner::Refused { run, report } => Input::Refused {
+                runner,
+                run,
+                report,
+            },
+            FromRunner::Finished {
+                run,
+                exit_code,
+                reason,
+                duration_s,
+            } => Input::Finished {
+                runner,
+                ended: FinishedRun {
+                    run,
+                    exit_code,
+                    reason,
+                    duration_s,
+                },
+            },
+            FromRunner::LogGrew { run, len } => {
+                if let Some(progress) = inner.followed.get(&run) {
+                    progress.send_modify(|p| p.len = len);
+                }
+                return Ok(());
+            }
+            FromRunner::LogChunk {
+                req,
+                records,
+                next,
+                eof,
+                error,
+            } => {
+                if let Some(read) = inner.reads.remove(&req) {
+                    // Who asked may be gone.
+                    let _ = read.reply.send(Chunk {
+                        records,
+                        next,
+                        eof,
+                        error,
+                    });
+                }
+                return Ok(());
+            }
+        };
+        inner.apply(input)
+    }
+}
+
+impl Inner {
+    fn id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    fn apply(&mut self, input: Input) -> Result<(), Stopped> {
+        let effects = self.state.apply(input, SystemTime::now());
+        if effects.is_empty() {
+            return Ok(());
+        }
+        if let Err(e) = self.persist(&effects) {
+            self.failed = Some(e);
+            return Err(Stopped);
+        }
+        let mut changed = BTreeSet::new();
+        for effect in effects {
+            match effect {
+                Effect::ToRunner(runner, message) => {
+                    if let Some(link) = self.runners.get_mut(&runner)
+                        && link.messages.try_send(message).is_err()
+                    {
+                        // It does not read. Its runs wait for it to come back.
+                        link.kick = None;
+                    }
+                }
+                Effect::Emit(event) => {
+                    if let Some(e) = run_event(&event.body) {
+                        changed.insert(e.run.clone());
+                    }
+                    self.publish(Arc::new(event));
+                }
+                Effect::Persist(run) => {
+                    changed.insert(run);
+                }
+                Effect::PersistRunner(_) => {}
+            }
+        }
+        for run in changed {
+            let Some(info) = self.state.info(&run) else {
+                continue;
+            };
+            if is_over(info.state) {
+                self.owners.remove(&run);
+            }
+            if let Some(progress) = self.followed.get(&run) {
+                progress.send_modify(|p| p.info = info);
+            }
+        }
+        Ok(())
+    }
+
+    fn persist(&mut self, effects: &[Effect]) -> anyhow::Result<()> {
+        let (mut runs, mut runners) = (BTreeSet::new(), BTreeSet::new());
+        for effect in effects {
+            match effect {
+                Effect::Persist(run) => {
+                    runs.insert(run);
+                }
+                Effect::PersistRunner(runner) => {
+                    runners.insert(runner);
+                }
+                _ => {}
+            }
+        }
+        let runs: Vec<_> = runs.iter().filter_map(|r| self.state.record(r)).collect();
+        let runners: Vec<_> = runners
+            .iter()
+            .filter_map(|r| self.state.runner_record(r))
+            .collect();
+        self.store.save(self.state.seq(), &runs, &runners)
+    }
+
+    fn publish(&mut self, event: Arc<Event>) {
+        self.subscribers
+            .retain(|s| !s.filter.wants(&event) || s.events.try_send(event.clone()).is_ok());
+        if self.history.len() == HISTORY {
+            self.history.pop_front();
+        }
+        self.history.push_back(event);
+    }
+
+    /// Events after `seq`, or `None` if they are not all here.
+    fn missed(&self, seq: u64) -> Option<impl Iterator<Item = &Arc<Event>>> {
+        let last = self.state.seq();
+        let first = self.history.front().map_or(last + 1, |e| e.seq);
+        (seq <= last && seq + 1 >= first)
+            .then(|| self.history.iter().skip((seq + 1 - first) as usize))
+    }
+
+    /// A run that has left the state.
+    fn stored(&mut self, run: &str) -> Result<Option<RunInfo>, Stopped> {
+        match self.store.run(run) {
+            Ok(record) => Ok(record.map(|r| r.info())),
+            Err(e) => {
+                self.failed = Some(e);
+                Err(Stopped)
+            }
+        }
+    }
+
+    fn new_run_id(&mut self) -> Result<RunId, Stopped> {
+        loop {
+            let id = match getrandom::u32() {
+                Ok(id) => format!("r-{id:08x}"),
+                Err(e) => {
+                    self.failed = Some(anyhow::anyhow!("no random numbers: {e}"));
+                    return Err(Stopped);
+                }
+            };
+            if self.state.info(&id).is_none() && self.stored(&id)?.is_none() {
+                return Ok(id);
+            }
+        }
+    }
+}
+
+/// A connection. When it is dropped, for whatever reason, the runs it owns are
+/// cancelled and the runner it belongs to is offline.
+pub struct Conn {
+    pub core: Arc<Core>,
+    id: ConnId,
+}
+
+impl Conn {
+    pub fn submit(&self, submit: Submit) -> Result<RunId, Stopped> {
+        let mut inner = self.core.lock()?;
+        let run = inner.new_run_id()?;
+        if !submit.detach {
+            inner.owners.insert(run.clone(), self.id);
+        }
+        inner.apply(Input::Submitted {
+            run: run.clone(),
+            submit: Box::new(submit),
+        })?;
+        Ok(run)
+    }
+
+    /// Makes this connection the owner of a run, unless it is detached or over.
+    pub fn own(&self, run: &str) -> Result<(), Stopped> {
+        let mut inner = self.core.lock()?;
+        let owned = inner
+            .state
+            .record(run)
+            .is_some_and(|(r, _)| !r.submit.detach && !is_over(r.state));
+        if owned {
+            inner.owners.insert(run.into(), self.id);
+            inner.apply(Input::OwnerBack(run.into()))?;
+        }
+        Ok(())
+    }
+
+    /// Messages for the runner, or `None` if one with this name is connected.
+    pub fn runner_up(&self, hello: RunnerHello) -> Result<Option<Queue<ToRunner>>, Stopped> {
+        let mut inner = self.core.lock()?;
+        let name = hello.config.name.clone();
+        if inner.runners.contains_key(&name) {
+            return Ok(None);
+        }
+        let (sender, messages) = mpsc::channel(QUEUE);
+        let (kick, kicked) = oneshot::channel();
+        let generation = inner.id();
+        inner.runners.insert(
+            name.clone(),
+            Link {
+                conn: self.id,
+                messages: sender,
+                kick: Some(kick),
+                generation,
+            },
+        );
+        inner.apply(Input::RunnerUp(hello))?;
+        for progress in inner.followed.values() {
+            progress.send_if_modified(|p| {
+                let its = p.info.runner.as_ref() == Some(&name);
+                if its {
+                    p.generation = generation;
+                }
+                its
+            });
+        }
+        Ok(Some(Queue { messages, kicked }))
+    }
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        let Ok(mut inner) = self.core.lock() else {
+            return;
+        };
+        let inner = &mut *inner;
+        let mine = |(run, conn): (&RunId, &ConnId)| (*conn == self.id).then(|| run.clone());
+        let runs: Vec<RunId> = inner.owners.iter().filter_map(mine).collect();
+        for run in runs {
+            inner.owners.remove(&run);
+            if inner.apply(Input::OwnerGone(run)).is_err() {
+                return;
+            }
+        }
+        let runner = inner.runners.iter().find(|(_, l)| l.conn == self.id);
+        if let Some(name) = runner.map(|(name, _)| name.clone()) {
+            inner.runners.remove(&name);
+            inner.reads.retain(|_, read| read.runner != name);
+            // An error is seen at the next tick.
+            let _ = inner.apply(Input::RunnerDown(name));
+        }
+    }
+}

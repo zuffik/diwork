@@ -1,0 +1,607 @@
+//! What the coordinator knows and what follows from a change. No I/O: the clock
+//! is an argument and everything to be done is returned as `Effect`s.
+
+use std::collections::BTreeMap;
+use std::time::{Duration, SystemTime};
+
+pub use super::model::{Effect, Env, Input, RunRecord, RunnerRecord, Timing};
+use super::model::{Run, Runner, is_active, is_over, queued, rfc3339, since};
+use crate::proto::{
+    API, Event, EventBody, ExternalEvent, ExternalInfo, FinishedRun, RunEvent, RunId, RunInfo,
+    RunState, RunnerEvent, RunnerHello, RunnerInfo, RunnerReport, Snapshot, Submit, ToRunner,
+};
+use crate::scheduler::{Active, Outcome, Queued, RunnerView, decide, used};
+
+/// The longest pause before a runner is given a run again that it keeps refusing.
+const MAX_RETRY_S: u64 = 30;
+
+/// Everything the coordinator knows. There is one, behind one mutex.
+pub struct State {
+    timing: Timing,
+    /// From here on, a run that no known runner can take is refused.
+    reject_from: SystemTime,
+    seq: u64,
+    next_order: u64,
+    /// By `order`: a new run goes to the end and none ever moves.
+    runs: Vec<Run>,
+    runners: BTreeMap<String, Runner>,
+    effects: Vec<Effect>,
+}
+
+impl State {
+    pub fn new(timing: Timing, now: SystemTime) -> State {
+        State {
+            reject_from: now + timing.restart_grace,
+            timing,
+            seq: 0,
+            next_order: 1,
+            runs: Vec::new(),
+            runners: BTreeMap::new(),
+            effects: Vec::new(),
+        }
+    }
+
+    /// The state after a restart. `runs` are ordered by their `order`.
+    pub fn restore(
+        timing: Timing,
+        now: SystemTime,
+        seq: u64,
+        next_order: u64,
+        runs: Vec<(RunRecord, Option<Env>)>,
+        runners: Vec<RunnerRecord>,
+    ) -> State {
+        let mut state = State::new(timing, now);
+        state.seq = seq;
+        state.next_order = next_order;
+        let owner_due = now + state.timing.restart_grace;
+        for (record, env) in runs {
+            let owned = !record.submit.detach && !is_over(record.state);
+            state.runs.push(Run {
+                owner_due: owned.then_some(owner_due),
+                ..Run::new(record, env)
+            });
+        }
+        for record in runners {
+            let mut runner = Runner::new(record);
+            runner.blocked = runner.why_blocked();
+            state.runners.insert(runner.name().to_string(), runner);
+        }
+        state
+    }
+
+    pub fn apply(&mut self, input: Input, now: SystemTime) -> Vec<Effect> {
+        match input {
+            Input::Submitted { run, submit } => self.submitted(run, *submit, now),
+            Input::OwnerBack(run) => {
+                if let Some(i) = self.find(&run) {
+                    self.runs[i].owner_due = None;
+                }
+            }
+            Input::OwnerGone(run) => self.cancel(&run, "the client is gone", now),
+            Input::Cancel(run) => self.cancel(&run, "cancelled", now),
+            Input::RunnerUp(hello) => self.runner_up(hello, now),
+            Input::RunnerOutdated { runner, version } => {
+                if let Some(r) = self.runners.get_mut(&runner).filter(|r| !r.online) {
+                    r.outdated = Some(version);
+                    self.refresh_blocked(&runner, now);
+                }
+            }
+            Input::RunnerDown(runner) => self.runner_down(&runner, now),
+            Input::Report { runner, report } => self.report(&runner, report, now),
+            Input::Started { runner, run, at } => self.started(&runner, &run, at, now),
+            Input::Refused {
+                runner,
+                run,
+                report,
+            } => self.refused(&runner, &run, report, now),
+            Input::Finished { runner, ended } => {
+                if let Some(i) = self.active_on(&ended.run, &runner) {
+                    self.finished(i, ended, now);
+                }
+            }
+            Input::Drain { runner, on } => {
+                if let Some(r) = self.runners.get_mut(&runner)
+                    && r.record.draining != on
+                {
+                    r.record.draining = on;
+                    self.effects.push(Effect::PersistRunner(runner.clone()));
+                    self.refresh_blocked(&runner, now);
+                }
+            }
+            Input::Tick => {}
+        }
+        self.settle(now);
+        std::mem::take(&mut self.effects)
+    }
+
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        let active = self.active();
+        let runner = |r: &Runner| {
+            let view = r.view();
+            RunnerInfo {
+                online: r.online,
+                draining: view.draining,
+                slots: view.slots,
+                used: used(&view, &active),
+                blocked: r.blocked.clone(),
+                name: view.name,
+                capabilities: view.capabilities,
+                external: view.external,
+            }
+        };
+        Snapshot {
+            api: API,
+            seq: self.seq,
+            runners: self.runners.values().map(runner).collect(),
+            runs: self.runs.iter().map(Run::info).collect(),
+        }
+    }
+
+    pub fn info(&self, run: &str) -> Option<RunInfo> {
+        self.find(run).map(|i| self.runs[i].info())
+    }
+
+    /// What to store about a run, with its environment as long as it has one.
+    pub fn record(&self, run: &str) -> Option<(&RunRecord, Option<&Env>)> {
+        let run = &self.runs[self.find(run)?];
+        Some((&run.record, run.env.as_ref()))
+    }
+
+    pub fn runner_record(&self, runner: &str) -> Option<&RunnerRecord> {
+        self.runners.get(runner).map(|r| &r.record)
+    }
+
+    /// Where the run would start now, or `None` and why it would not.
+    pub fn why(&self, submit: &Submit, now: SystemTime) -> (Option<String>, String) {
+        let mut queue = self.queue(now);
+        queue.push(queued("this run", submit, Duration::ZERO));
+        match decide(&queue, &self.views(), &self.active()).pop() {
+            Some((_, Outcome::Assign { runner, weight })) => {
+                let reason = format!("{runner}: can start now with {weight} slots");
+                (Some(runner), reason)
+            }
+            Some((_, Outcome::Reject { reason })) => (None, impossible(&reason)),
+            Some((_, Outcome::Wait { reason })) => (None, reason),
+            None => (None, String::new()),
+        }
+    }
+
+    // --- inputs ---
+
+    fn submitted(&mut self, run: RunId, mut submit: Submit, now: SystemTime) {
+        let env = std::mem::take(&mut submit.env);
+        let record = RunRecord {
+            order: self.next_order,
+            run: run.clone(),
+            state: RunState::Queued,
+            runner: None,
+            weight: submit.task.weight,
+            submit,
+            submitted: now,
+            started_at: None,
+            ended: None,
+            exit_code: None,
+            duration_s: None,
+            reason: None,
+            cancel: None,
+        };
+        self.next_order += 1;
+        self.runs.push(Run::new(record, Some(env)));
+        self.effects.push(Effect::Persist(run));
+    }
+
+    fn cancel(&mut self, run: &str, reason: &str, now: SystemTime) {
+        let Some(i) = self.find(run) else { return };
+        let run = &mut self.runs[i];
+        run.owner_due = None;
+        match run.record.state {
+            RunState::Queued => self.end(i, RunState::Cancelled, Some(reason.into()), now),
+            RunState::Assigned | RunState::Running if run.record.cancel.is_none() => {
+                run.record.cancel = Some(reason.into());
+                self.effects.push(Effect::Persist(run.record.run.clone()));
+                self.kill(i);
+            }
+            _ => {}
+        }
+    }
+
+    fn runner_up(&mut self, hello: RunnerHello, now: SystemTime) {
+        let name = hello.config.name.clone();
+        let config = hello.config;
+        match self.runners.get_mut(&name) {
+            Some(runner) => runner.record.config = config,
+            None => {
+                let runner = Runner::new(RunnerRecord {
+                    config,
+                    draining: false,
+                    last_assigned: 0,
+                });
+                self.runners.insert(name.clone(), runner);
+            }
+        }
+        if let Some(runner) = self.runners.get_mut(&name) {
+            runner.online = true;
+            runner.reported = false;
+            runner.outdated = None;
+        }
+        self.effects.push(Effect::PersistRunner(name.clone()));
+        let event = RunnerEvent {
+            runner: name.clone(),
+        };
+        self.emit(EventBody::RunnerOnline(event), now);
+        self.refresh_blocked(&name, now);
+
+        for ended in hello.finished {
+            if let Some(i) = self.active_on(&ended.run, &name) {
+                self.finished(i, ended, now);
+            }
+        }
+        for run in &hello.active {
+            match self.active_on(run, &name) {
+                Some(i) => {
+                    // The message that it started may have been lost.
+                    if self.runs[i].record.state == RunState::Assigned {
+                        self.running(i, rfc3339(now), now);
+                    }
+                    self.kill(i);
+                }
+                None => self.kill_stray(&name, run),
+            }
+        }
+        for i in 0..self.runs.len() {
+            let run = &self.runs[i];
+            if run.is_active_on(&name) && !hello.active.contains(&run.record.run) {
+                let reason = format!("{name} came back without it");
+                self.end(i, RunState::Lost, Some(reason), now);
+            }
+        }
+    }
+
+    fn runner_down(&mut self, name: &str, now: SystemTime) {
+        let Some(runner) = self.runners.get_mut(name).filter(|r| r.online) else {
+            return;
+        };
+        runner.online = false;
+        runner.reported = false;
+        // Not known any more. That it is offline says enough.
+        runner.blocked = None;
+        let event = RunnerEvent {
+            runner: name.into(),
+        };
+        self.emit(EventBody::RunnerOffline(event), now);
+        self.refresh_blocked(name, now);
+    }
+
+    fn report(&mut self, name: &str, report: RunnerReport, now: SystemTime) {
+        let Some(runner) = self.runners.get_mut(name).filter(|r| r.online) else {
+            return;
+        };
+        runner.reported = true;
+        runner.pressure = report.pressure;
+        runner.load_high = report.load_high;
+        let before = std::mem::replace(&mut runner.external, report.external.clone());
+        for run in self.runs.iter_mut().filter(|r| r.is_active_on(name)) {
+            run.observed = report.observed.get(&run.record.run).copied().unwrap_or(0);
+        }
+        let event = |e: &ExternalInfo| ExternalEvent {
+            runner: name.into(),
+            name: e.name.clone(),
+            slots: e.slots,
+        };
+        for gone in &before {
+            if !report.external.iter().any(|e| e.name == gone.name) {
+                self.emit(EventBody::ExternalStopped(event(gone)), now);
+            }
+        }
+        // Also when it now takes another number of slots.
+        for new in report.external.iter().filter(|e| !before.contains(e)) {
+            self.emit(EventBody::ExternalStarted(event(new)), now);
+        }
+        self.refresh_blocked(name, now);
+    }
+
+    fn started(&mut self, runner: &str, run: &str, at: String, now: SystemTime) {
+        let Some(i) = self.active_on(run, runner) else {
+            return self.kill_stray(runner, run);
+        };
+        if self.runs[i].record.state == RunState::Assigned {
+            self.running(i, at, now);
+        }
+    }
+
+    fn refused(&mut self, name: &str, run: &str, report: RunnerReport, now: SystemTime) {
+        self.report(name, report, now);
+        let Some(i) = self.active_on(run, name) else {
+            return;
+        };
+        if let Some(reason) = self.runs[i].record.cancel.clone() {
+            return self.end(i, RunState::Cancelled, Some(reason), now);
+        }
+        if self.runs[i].record.state == RunState::Running {
+            // Its environment is gone, so it cannot be started again.
+            let reason = format!("{name} refused it after it had started");
+            return self.end(i, RunState::Lost, Some(reason), now);
+        }
+        let run = &mut self.runs[i];
+        run.record.state = RunState::Queued;
+        run.record.runner = None;
+        run.record.weight = run.record.submit.task.weight;
+        run.observed = 0;
+        run.announced = None;
+        run.returned_by = Some(name.into());
+        self.effects.push(Effect::Persist(run.record.run.clone()));
+
+        // Usually the report explains the refusal and the scheduler waits. If it
+        // would give the run straight back, it has to be slowed down.
+        let q = self.runs[i].queued(now);
+        let decision = decide(&[q], &self.views(), &self.active()).pop();
+        if let Some((_, Outcome::Assign { runner, .. })) = decision
+            && runner == name
+        {
+            let run = &mut self.runs[i];
+            let pause = MAX_RETRY_S.min(1 << run.refusals.min(10));
+            run.refusals += 1;
+            run.retry_at = Some(now + Duration::from_secs(pause));
+        }
+    }
+
+    fn finished(&mut self, i: usize, ended: FinishedRun, now: SystemTime) {
+        let record = &mut self.runs[i].record;
+        record.exit_code = ended.exit_code;
+        record.duration_s = Some(ended.duration_s);
+        if ended.exit_code.is_some() {
+            if record.started_at.is_none() {
+                let duration = Duration::try_from_secs_f64(ended.duration_s).unwrap_or_default();
+                record.started_at = Some(rfc3339(now.checked_sub(duration).unwrap_or(now)));
+            }
+            return self.end(i, RunState::Finished, ended.reason, now);
+        }
+        let reason = ended
+            .reason
+            .or_else(|| record.cancel.clone())
+            .unwrap_or_else(|| "ended without an exit code".into());
+        self.end(i, RunState::Cancelled, Some(reason), now);
+    }
+
+    // --- what follows from any input ---
+
+    fn settle(&mut self, now: SystemTime) {
+        let keep = self.timing.keep_ended;
+        self.runs.retain(|r| match r.record.ended {
+            Some(ended) => since(ended, now) < keep || since(ended, now).is_zero(),
+            None => true,
+        });
+        let is_due = |r: &&Run| r.owner_due.is_some_and(|due| now >= due);
+        let abandoned: Vec<RunId> = self
+            .runs
+            .iter()
+            .filter(is_due)
+            .map(|r| r.record.run.clone())
+            .collect();
+        for run in abandoned {
+            self.cancel(&run, "the client did not come back", now);
+        }
+        self.schedule(now);
+        for i in 0..self.runs.len() {
+            let record = &self.runs[i].record;
+            if record.state == RunState::Queued
+                && let Some(limit) = record.submit.max_wait_s
+                && since(record.submitted, now) >= Duration::from_secs(limit)
+            {
+                let reason = format!("did not start within {limit} s");
+                self.end(i, RunState::Cancelled, Some(reason), now);
+            }
+        }
+    }
+
+    fn schedule(&mut self, now: SystemTime) {
+        for (run, outcome) in decide(&self.queue(now), &self.views(), &self.active()) {
+            let Some(i) = self.find(&run) else { continue };
+            match outcome {
+                Outcome::Assign { runner, weight } => self.assign(i, runner, weight, now),
+                Outcome::Reject { reason } if now >= self.reject_from => {
+                    self.announce(i, None, now);
+                    let reason = impossible(&reason);
+                    self.end(i, RunState::Cancelled, Some(reason), now);
+                }
+                Outcome::Reject { reason } | Outcome::Wait { reason } => {
+                    self.announce(i, Some(reason), now);
+                }
+            }
+        }
+        for i in 0..self.runs.len() {
+            if self.runs[i].record.state != RunState::Queued || !self.runs[i].is_paused(now) {
+                continue;
+            }
+            let q = self.runs[i].queued(now);
+            let reason = match decide(&[q], &self.views(), &self.active()).pop() {
+                Some((_, Outcome::Wait { reason } | Outcome::Reject { reason })) => reason,
+                Some((_, Outcome::Assign { runner, .. })) => {
+                    format!("{runner}: refused to start it, trying again soon")
+                }
+                None => continue,
+            };
+            self.announce(i, Some(reason), now);
+        }
+    }
+
+    fn assign(&mut self, i: usize, runner: String, weight: u32, now: SystemTime) {
+        if self.runs[i].announced.is_none() {
+            self.announce(i, None, now);
+        }
+        let last = self.runners.values().map(|r| r.record.last_assigned).max();
+        if let Some(r) = self.runners.get_mut(&runner) {
+            r.record.last_assigned = last.unwrap_or(0) + 1;
+        }
+        let run = &mut self.runs[i];
+        run.record.state = RunState::Assigned;
+        run.record.runner = Some(runner.clone());
+        run.record.weight = weight;
+        run.waiting_for = None;
+        run.retry_at = None;
+        let id = run.record.run.clone();
+        let mut submit = run.record.submit.clone();
+        submit.env = run.env.clone().unwrap_or_default();
+        let event = EventBody::RunAssigned(run.event());
+        self.effects.push(Effect::Persist(id.clone()));
+        self.effects.push(Effect::PersistRunner(runner.clone()));
+        self.emit(event, now);
+        let start = ToRunner::Start {
+            run: id,
+            submit: Box::new(submit),
+            weight,
+        };
+        self.effects.push(Effect::ToRunner(runner, start));
+    }
+
+    /// Announces a queued run, or a new reason why it waits.
+    fn announce(&mut self, i: usize, reason: Option<String>, now: SystemTime) {
+        let every = self.timing.announce_every;
+        let run = &mut self.runs[i];
+        let due = match run.announced {
+            None => true,
+            // A clock set back must not silence it.
+            Some(at) => {
+                run.waiting_for != reason && now.duration_since(at).map_or(true, |d| d >= every)
+            }
+        };
+        if !due {
+            return;
+        }
+        run.waiting_for = reason;
+        run.announced = Some(now);
+        let event = RunEvent {
+            runner: run.returned_by.take(),
+            ..run.event()
+        };
+        self.emit(EventBody::RunQueued(event), now);
+    }
+
+    fn running(&mut self, i: usize, at: String, now: SystemTime) {
+        let run = &mut self.runs[i];
+        run.record.state = RunState::Running;
+        run.record.started_at = Some(at);
+        run.env = None;
+        let event = EventBody::RunStarted(run.event());
+        self.effects.push(Effect::Persist(run.record.run.clone()));
+        self.emit(event, now);
+    }
+
+    fn end(&mut self, i: usize, state: RunState, reason: Option<String>, now: SystemTime) {
+        let run = &mut self.runs[i];
+        // The weight it really took, as long as it still counts as active.
+        run.record.weight = run.weight();
+        run.record.state = state;
+        run.record.reason = reason;
+        run.record.ended = Some(now);
+        run.env = None;
+        run.owner_due = None;
+        run.waiting_for = None;
+        let event = run.event();
+        self.effects.push(Effect::Persist(run.record.run.clone()));
+        let body = match state {
+            RunState::Finished => EventBody::RunFinished(event),
+            RunState::Lost => EventBody::RunLost(event),
+            _ => EventBody::RunCancelled(event),
+        };
+        self.emit(body, now);
+    }
+
+    /// Tells the runner to end a cancelled run, if it is there to hear it.
+    fn kill(&mut self, i: usize) {
+        let record = &self.runs[i].record;
+        let (Some(name), Some(reason)) = (&record.runner, &record.cancel) else {
+            return;
+        };
+        if self.runners.get(name).is_some_and(|r| r.online) {
+            let kill = ToRunner::Kill {
+                run: record.run.clone(),
+                reason: reason.clone(),
+            };
+            self.effects.push(Effect::ToRunner(name.clone(), kill));
+        }
+    }
+
+    fn kill_stray(&mut self, runner: &str, run: &str) {
+        let kill = ToRunner::Kill {
+            run: run.into(),
+            reason: "the coordinator does not expect it to run".into(),
+        };
+        self.effects.push(Effect::ToRunner(runner.into(), kill));
+    }
+
+    fn refresh_blocked(&mut self, name: &str, now: SystemTime) {
+        let Some(runner) = self.runners.get_mut(name) else {
+            return;
+        };
+        let blocked = runner.why_blocked();
+        if runner.blocked == blocked {
+            return;
+        }
+        runner.blocked = blocked.clone();
+        let runner = name.to_string();
+        let body = match blocked {
+            Some(reason) => EventBody::RunnerBlocked { runner, reason },
+            None => EventBody::RunnerFree(RunnerEvent { runner }),
+        };
+        self.emit(body, now);
+    }
+
+    fn emit(&mut self, body: EventBody, now: SystemTime) {
+        self.seq += 1;
+        self.effects.push(Effect::Emit(Event {
+            seq: self.seq,
+            ts: rfc3339(now),
+            body,
+        }));
+    }
+
+    // --- looking things up ---
+
+    fn find(&self, run: &str) -> Option<usize> {
+        self.runs.iter().position(|r| r.record.run == run)
+    }
+
+    fn active_on(&self, run: &str, runner: &str) -> Option<usize> {
+        self.find(run)
+            .filter(|&i| self.runs[i].is_active_on(runner))
+    }
+
+    /// The runs to decide about, from the oldest.
+    fn queue(&self, now: SystemTime) -> Vec<Queued> {
+        self.runs
+            .iter()
+            .filter(|r| r.record.state == RunState::Queued && !r.is_paused(now))
+            .map(|r| r.queued(now))
+            .collect()
+    }
+
+    fn views(&self) -> Vec<RunnerView> {
+        self.runners.values().map(Runner::view).collect()
+    }
+
+    /// Every run that has been assigned and is not known to have ended, also
+    /// when its runner is away.
+    fn active(&self) -> Vec<Active> {
+        let active = |r: &Run| {
+            let record = &r.record;
+            is_active(record.state).then(|| Active {
+                run: record.run.clone(),
+                runner: record.runner.clone().unwrap_or_default(),
+                origin: record.submit.origin.clone(),
+                dir: record.submit.dir.clone(),
+                weight: r.weight(),
+                locks: record.submit.task.locks.clone(),
+            })
+        };
+        self.runs.iter().filter_map(active).collect()
+    }
+}
+
+fn impossible(reason: &str) -> String {
+    format!("no known runner can take it: {reason}")
+}

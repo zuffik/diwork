@@ -35,11 +35,10 @@ impl LogWriter {
     /// records written before it are still whole.
     pub fn append(&mut self, s: Stream, d: &[u8]) -> io::Result<u64> {
         for data in d.chunks(MAX_RECORD) {
-            let mut line = serde_json::to_vec(&LogRecord {
+            let line = line(&LogRecord {
                 stream: s,
                 data_b64: STANDARD.encode(data),
             })?;
-            line.push(b'\n');
             if let Err(e) = self.file.write_all_at(&line, self.len) {
                 // Readers ignore half a line at the end, so this may fail too.
                 let _ = self.file.set_len(self.len);
@@ -55,6 +54,17 @@ impl LogWriter {
     pub fn break_for_test(&mut self, p: &Path) {
         self.file = File::open(p).unwrap();
     }
+}
+
+fn line(record: &LogRecord) -> io::Result<Vec<u8>> {
+    let mut line = serde_json::to_vec(record)?;
+    line.push(b'\n');
+    Ok(line)
+}
+
+/// How many bytes of the log a record takes.
+pub fn len_in_log(record: &LogRecord) -> io::Result<u64> {
+    Ok(line(record)?.len() as u64)
 }
 
 /// Reads records from `offset`, about `max` bytes of the file but at least one
@@ -114,6 +124,8 @@ mod tests {
             (Stream::Err, b"b".to_vec()),
         ];
         assert_eq!((data(&records), next), (expected.to_vec(), second));
+        assert_eq!(len_in_log(&records[0]).unwrap(), first);
+        assert_eq!(len_in_log(&records[1]).unwrap(), second - first);
         // Always at least one record, or a reader would never get past it.
         let (records, next) = read_from(&path, 0, 1).unwrap();
         assert_eq!((data(&records), next), (expected[..1].to_vec(), first));

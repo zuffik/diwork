@@ -1,0 +1,1842 @@
+//! The coordinator over its socket. The tests play the runners and the clients.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use diwork::config::{Kind, TaskSpec};
+use diwork::coordinator::server::serve_until;
+use diwork::coordinator::state::{Effect, Input, State, Timing};
+use diwork::proto::*;
+use diwork::runner::runlog::{LogWriter, read_from};
+use diwork::wire::{Lines, send};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+
+/// Ends a test that hangs. Far above what any of them needs.
+const PATIENCE: Duration = Duration::from_secs(30);
+/// Long enough to notice something that must not happen.
+const MOMENT: Duration = Duration::from_millis(300);
+const SECRET: &str = "s3cr3t-value";
+
+// --- helpers -------------------------------------------------------------
+
+fn fast() -> Timing {
+    Timing {
+        tick: Duration::from_millis(50),
+        ..Timing::default()
+    }
+}
+
+struct Coordinator {
+    stop: oneshot::Sender<()>,
+    task: JoinHandle<anyhow::Result<()>>,
+}
+
+impl Coordinator {
+    async fn start(dir: &Path) -> Coordinator {
+        Self::start_with(dir, fast()).await
+    }
+
+    async fn start_with(dir: &Path, timing: Timing) -> Coordinator {
+        let (stop, stopped) = oneshot::channel::<()>();
+        let state_dir = dir.to_path_buf();
+        let task = tokio::spawn(async move {
+            serve_until(&state_dir, timing, async {
+                let _ = stopped.await;
+            })
+            .await
+        });
+        let started = tokio::time::Instant::now();
+        while UnixStream::connect(socket(dir)).await.is_err() {
+            assert!(!task.is_finished(), "{:?}", task.await);
+            assert!(started.elapsed() < PATIENCE, "coordinator did not start");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Coordinator { stop, task }
+    }
+
+    async fn stop(self) {
+        let _ = self.stop.send(());
+        self.task.await.unwrap().unwrap();
+    }
+}
+
+fn state_dir() -> tempfile::TempDir {
+    tempfile::tempdir_in("/tmp").unwrap()
+}
+
+fn socket(dir: &Path) -> PathBuf {
+    dir.join("diwork.sock")
+}
+
+struct Peer {
+    lines: Lines<BufReader<OwnedReadHalf>>,
+    writer: OwnedWriteHalf,
+}
+
+impl Peer {
+    async fn connect(dir: &Path) -> Peer {
+        let (r, writer) = UnixStream::connect(socket(dir)).await.unwrap().into_split();
+        Peer {
+            lines: Lines::new(BufReader::new(r)),
+            writer,
+        }
+    }
+
+    async fn send(&mut self, message: &impl Serialize) {
+        send(&mut self.writer, message).await.unwrap();
+    }
+
+    async fn next<T: DeserializeOwned>(&mut self) -> Option<T> {
+        tokio::time::timeout(PATIENCE, self.lines.next())
+            .await
+            .expect("no message in time")
+            .unwrap()
+    }
+
+    async fn recv<T: DeserializeOwned>(&mut self) -> T {
+        self.next().await.expect("connection closed")
+    }
+
+    async fn request(&mut self, request: Request) -> Response {
+        self.send(&ClientRequest::from(request)).await;
+        self.recv().await
+    }
+
+    /// Nothing arrives for a moment.
+    async fn silent(&mut self) {
+        let got = tokio::time::timeout(MOMENT, self.lines.next::<Value>()).await;
+        assert!(got.is_err(), "{got:?}");
+    }
+
+    async fn event(&mut self) -> Event {
+        match self.recv().await {
+            Response::Event(event) => event,
+            other => panic!("not an event: {other:?}"),
+        }
+    }
+
+    /// Reads until the state of the run on this attached connection is `state`.
+    async fn run_in(&mut self, state: RunState) -> RunInfo {
+        loop {
+            if let Response::Run(info) = self.recv().await
+                && info.state == state
+            {
+                return info;
+            }
+        }
+    }
+}
+
+async fn ask(dir: &Path, request: Request) -> Response {
+    Peer::connect(dir).await.request(request).await
+}
+
+async fn status(dir: &Path) -> Snapshot {
+    match ask(dir, Request::Status).await {
+        Response::Snapshot(snapshot) => snapshot,
+        other => panic!("not a snapshot: {other:?}"),
+    }
+}
+
+async fn info(dir: &Path, run: &str) -> RunInfo {
+    let runs = status(dir).await.runs;
+    let found = runs.into_iter().find(|r| r.run == run);
+    found.unwrap_or_else(|| panic!("{run} is not in the snapshot"))
+}
+
+async fn until_state(dir: &Path, run: &str, state: RunState) -> RunInfo {
+    let started = tokio::time::Instant::now();
+    loop {
+        let now = info(dir, run).await;
+        if now.state == state {
+            return now;
+        }
+        assert!(started.elapsed() < PATIENCE, "{now:?}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn submit(name: &str, weight: u32) -> Submit {
+    Submit {
+        origin: "box".into(),
+        dir: format!("/work/{name}").into(),
+        project: name.into(),
+        command: "make".into(),
+        task: TaskSpec {
+            id: name.into(),
+            kind: Kind::Other,
+            weight,
+            weight_on: BTreeMap::new(),
+            needs: BTreeSet::new(),
+            prefer: Vec::new(),
+            on: None,
+            locks: Vec::new(),
+            timeout: Duration::from_secs(60),
+            keep_children: false,
+            described: true,
+        },
+        env: BTreeMap::new(),
+        detach: true,
+        force: false,
+        max_wait_s: None,
+    }
+}
+
+fn owned(submit: Submit) -> Submit {
+    Submit {
+        detach: false,
+        ..submit
+    }
+}
+
+/// Submits on a connection of its own, which is returned with the run.
+async fn submitted(dir: &Path, submit: Submit) -> (Peer, RunId) {
+    let mut peer = Peer::connect(dir).await;
+    match peer.request(Request::Submit(Box::new(submit))).await {
+        Response::Accepted { run } => (peer, run),
+        other => panic!("not accepted: {other:?}"),
+    }
+}
+
+fn config(name: &str, slots: u32) -> RunnerPublic {
+    RunnerPublic {
+        name: name.into(),
+        coordinator: "unix".into(),
+        slots,
+        priority: 0,
+        capabilities: BTreeSet::new(),
+        nice: 0,
+        start_on_memory_warning: false,
+        max_load_per_core: 1.5,
+        external: Vec::new(),
+        ssh: None,
+    }
+}
+
+fn hello(name: &str, slots: u32) -> RunnerHello {
+    RunnerHello {
+        protocol: RUNNER_PROTOCOL,
+        version: "0.1.0".into(),
+        config: config(name, slots),
+        active: Vec::new(),
+        finished: Vec::new(),
+    }
+}
+
+fn calm() -> RunnerReport {
+    RunnerReport {
+        external: Vec::new(),
+        observed: BTreeMap::new(),
+        pressure: Pressure::Normal,
+        load_high: false,
+    }
+}
+
+fn editor_open() -> RunnerReport {
+    RunnerReport {
+        external: vec![ExternalInfo {
+            name: "editor".into(),
+            slots: 3,
+            block_from: Some(4),
+        }],
+        ..calm()
+    }
+}
+
+/// Joins as a runner without other programs.
+async fn runner(dir: &Path, hello: RunnerHello) -> Peer {
+    let mut peer = Peer::connect(dir).await;
+    let answer = peer.request(Request::RunnerHello(hello)).await;
+    assert_eq!(answer, Response::Ok);
+    peer.send(&FromRunner::State(calm())).await;
+    peer
+}
+
+async fn box_with_8(dir: &Path) -> Peer {
+    runner(dir, hello("box", 8)).await
+}
+
+impl Peer {
+    /// The next message that is not about the output of a followed run.
+    async fn order(&mut self) -> ToRunner {
+        loop {
+            match self.recv().await {
+                ToRunner::ReadLog { .. } => {}
+                other => return other,
+            }
+        }
+    }
+
+    async fn start(&mut self) -> (RunId, Submit, u32) {
+        match self.order().await {
+            ToRunner::Start {
+                run,
+                submit,
+                weight,
+            } => (run, *submit, weight),
+            other => panic!("not a start: {other:?}"),
+        }
+    }
+
+    async fn started(&mut self, run: &str) {
+        self.send(&FromRunner::Started {
+            run: run.into(),
+            at: "2026-01-01T00:00:00Z".into(),
+        })
+        .await;
+    }
+
+    async fn finished(&mut self, run: &str, exit_code: Option<i32>, reason: Option<&str>) {
+        self.send(&FromRunner::Finished {
+            run: run.into(),
+            exit_code,
+            reason: reason.map(Into::into),
+            duration_s: 1.5,
+        })
+        .await;
+    }
+}
+
+async fn subscribe(dir: &Path) -> (Peer, Snapshot) {
+    let mut peer = Peer::connect(dir).await;
+    let request = Request::Subscribe {
+        since: None,
+        project: None,
+        runner: None,
+        run: None,
+    };
+    match peer.request(request).await {
+        Response::Snapshot(snapshot) => (peer, snapshot),
+        other => panic!("not a snapshot: {other:?}"),
+    }
+}
+
+fn kind(event: &Event) -> String {
+    let value = serde_json::to_value(event).unwrap();
+    value["type"].as_str().unwrap().to_string()
+}
+
+fn run_event(event: &Event) -> Option<&RunEvent> {
+    match &event.body {
+        EventBody::RunQueued(e)
+        | EventBody::RunAssigned(e)
+        | EventBody::RunStarted(e)
+        | EventBody::RunFinished(e)
+        | EventBody::RunCancelled(e)
+        | EventBody::RunLost(e) => Some(e),
+        _ => None,
+    }
+}
+
+/// The state alone, with a clock the test moves.
+struct Sim {
+    state: State,
+    now: SystemTime,
+    count: u32,
+}
+
+impl Sim {
+    fn new() -> Sim {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        Sim {
+            state: State::new(Timing::default(), now),
+            now,
+            count: 0,
+        }
+    }
+
+    fn with_box() -> Sim {
+        let mut sim = Sim::new();
+        sim.apply(Input::RunnerUp(hello("box", 8)));
+        sim.report(calm());
+        sim
+    }
+
+    fn apply(&mut self, input: Input) -> Vec<Effect> {
+        self.state.apply(input, self.now)
+    }
+
+    fn after(&mut self, seconds: u64) -> Vec<Effect> {
+        self.now += Duration::from_secs(seconds);
+        self.apply(Input::Tick)
+    }
+
+    fn report(&mut self, report: RunnerReport) -> Vec<Effect> {
+        self.apply(Input::Report {
+            runner: "box".into(),
+            report,
+        })
+    }
+
+    fn submit(&mut self, submit: Submit) -> RunId {
+        self.count += 1;
+        let run = format!("r-{}", self.count);
+        self.apply(Input::Submitted {
+            run: run.clone(),
+            submit: Box::new(submit),
+        });
+        run
+    }
+
+    fn started(&mut self, run: &str) -> Vec<Effect> {
+        self.apply(Input::Started {
+            runner: "box".into(),
+            run: run.into(),
+            at: "2026-01-01T00:00:00Z".into(),
+        })
+    }
+
+    fn refuse(&mut self, run: &str, report: RunnerReport) -> Vec<Effect> {
+        self.apply(Input::Refused {
+            runner: "box".into(),
+            run: run.into(),
+            report,
+        })
+    }
+
+    fn finish(&mut self, run: &str) -> Vec<Effect> {
+        self.apply(Input::Finished {
+            runner: "box".into(),
+            ended: ended(run, Some(0)),
+        })
+    }
+
+    fn info(&self, run: &str) -> RunInfo {
+        let runs = self.state.snapshot().runs;
+        runs.into_iter().find(|r| r.run == run).unwrap()
+    }
+
+    fn state_of(&self, run: &str) -> RunState {
+        self.info(run).state
+    }
+}
+
+fn ended(run: &str, exit_code: Option<i32>) -> FinishedRun {
+    FinishedRun {
+        run: run.into(),
+        exit_code,
+        reason: None,
+        duration_s: 1.5,
+    }
+}
+
+fn events(effects: &[Effect]) -> Vec<String> {
+    let event = |e: &Effect| match e {
+        Effect::Emit(event) => Some(kind(event)),
+        _ => None,
+    };
+    effects.iter().filter_map(event).collect()
+}
+
+fn to_runner(effects: &[Effect]) -> Vec<&ToRunner> {
+    let mut messages = Vec::new();
+    for effect in effects {
+        if let Effect::ToRunner(_, message) = effect {
+            messages.push(message);
+        }
+    }
+    messages
+}
+
+fn kills(effects: &[Effect], run: &str) -> bool {
+    to_runner(effects)
+        .iter()
+        .any(|m| matches!(m, ToRunner::Kill { run: r, .. } if r == run))
+}
+
+// --- the life of a run ---------------------------------------------------
+
+#[tokio::test]
+async fn submit_assign_start_finish_emits_events_in_order() {
+    let dir = state_dir();
+    let coordinator = Coordinator::start(dir.path()).await;
+    let mut runner = box_with_8(dir.path()).await;
+    let (mut events, snapshot) = subscribe(dir.path()).await;
+    let (_client, run) = submitted(dir.path(), submit("app", 2)).await;
+    assert!(run.len() == 10 && run.starts_with("r-"), "{run}");
+
+    let (given, sent, weight) = runner.start().await;
+    assert_eq!((given, weight), (run.clone(), 2));
+    assert_eq!(sent.command, "make");
+    runner.started(&run).await;
+    runner.finished(&run, Some(3), None).await;
+
+    let mut seq = snapshot.seq;
+    for expected in ["run.queued", "run.assigned", "run.started", "run.finished"] {
+        let event = events.event().await;
+        assert_eq!(kind(&event), expected);
+        seq += 1;
+        assert_eq!(event.seq, seq);
+        assert_eq!(run_event(&event).unwrap().run, run);
+        if expected == "run.finished" {
+            let e = run_event(&event).unwrap();
+            assert_eq!((e.exit_code, e.duration_s), (Some(3), Some(1.5)));
+        }
+    }
+    let ended = info(dir.path(), &run).await;
+    assert_eq!(ended.state, RunState::Finished);
+    assert_eq!(ended.exit_code, Some(3));
+    assert!(ended.submitted_at.ends_with('Z'), "{ended:?}");
+    assert_eq!(ended.started_at.as_deref(), Some("2026-01-01T00:00:00Z"));
+    coordinator.stop().await;
+}
+
+#[tokio::test]
+async fn fifty_parallel_submits_never_exceed_the_slots() {
+    let dir = state_dir();
+    let _coordinator = Coordinator::start(dir.path()).await;
+    let mut runner = box_with_8(dir.path()).await;
+    let (mut events, _) = subscribe(dir.path()).await;
+    // Runs what it is given and ends the oldest whenever nothing new comes.
+    tokio::spawn(async move {
+        let mut running = std::collections::VecDeque::new();
+        loop {
+            let wait = Duration::from_millis(2);
+            match tokio::time::timeout(wait, runner.lines.next::<ToRunner>()).await {
+                Ok(Ok(Some(ToRunner::Start { run, .. }))) => {
+                    runner.started(&run).await;
+                    running.push_back(run);
+                }
+                Ok(Ok(Some(_))) => {}
+                Ok(_) => return,
+                Err(_) => {
+                    if let Some(run) = running.pop_front() {
+                        runner.finished(&run, Some(0), None).await;
+                    }
+                }
+            }
+        }
+    });
+    let clients: Vec<_> = (0..50)
+        .map(|i| {
+            let dir = dir.path().to_path_buf();
+            let weight = [1, 2, 4, 3, 8][i % 5];
+            tokio::spawn(async move { submitted(&dir, submit(&format!("p{i}"), weight)).await.1 })
+        })
+        .collect();
+
+    let mut used = BTreeMap::new();
+    let (mut ended, mut most) = (0, 0);
+    while ended < 50 {
+        let event = events.event().await;
+        let Some(e) = run_event(&event) else { continue };
+        match kind(&event).as_str() {
+            "run.assigned" => {
+                assert_eq!(used.insert(e.run.clone(), e.weight), None);
+            }
+            "run.finished" => {
+                assert!(used.remove(&e.run).is_some());
+                ended += 1;
+            }
+            _ => {}
+        }
+        let sum: u32 = used.values().sum();
+        assert!(sum <= 8, "{used:?}");
+        most = most.max(sum);
+    }
+    assert_eq!(most, 8);
+    let mut ids = BTreeSet::new();
+    for client in clients {
+        ids.insert(client.await.unwrap());
+    }
+    assert_eq!(ids.len(), 50);
+}
+
+#[test]
+fn observed_weight_raises_used() {
+    let mut sim = Sim::with_box();
+    let run = sim.submit(submit("app", 1));
+    sim.started(&run);
+    assert_eq!(sim.state.snapshot().runners[0].used, 1);
+    let seen = |slots| RunnerReport {
+        observed: [(run.clone(), slots)].into(),
+        ..calm()
+    };
+    sim.report(seen(4));
+    assert_eq!(sim.state.snapshot().runners[0].used, 4);
+    let build = sim.submit(submit("build", 5));
+    assert_eq!(sim.state_of(&build), RunState::Queued);
+    // What it was given still counts when it takes less.
+    sim.report(seen(0));
+    assert_eq!(sim.state.snapshot().runners[0].used, 6);
+    assert_eq!(sim.state_of(&build), RunState::Assigned);
+}
+
+#[tokio::test]
+async fn owner_disconnect_cancels_but_detached_run_continues() {
+    let dir = state_dir();
+    let _coordinator = Coordinator::start(dir.path()).await;
+    let mut runner = box_with_8(dir.path()).await;
+    let (owner, mine) = submitted(dir.path(), owned(submit("mine", 1))).await;
+    runner.start().await;
+    runner.started(&mine).await;
+    let (client, detached) = submitted(dir.path(), submit("detached", 1)).await;
+    runner.start().await;
+    runner.started(&detached).await;
+    until_state(dir.path(), &detached, RunState::Running).await;
+
+    drop(client);
+    drop(owner);
+    match runner.order().await {
+        ToRunner::Kill { run, .. } => assert_eq!(run, mine),
+        other => panic!("not a kill: {other:?}"),
+    }
+    // Its slots stay taken until the runner says it is over.
+    assert_eq!(status(dir.path()).await.runners[0].used, 2);
+    runner.finished(&mine, None, Some("client is gone")).await;
+    let ended = until_state(dir.path(), &mine, RunState::Cancelled).await;
+    assert_eq!(ended.reason.as_deref(), Some("client is gone"));
+    runner.silent().await;
+    assert_eq!(info(dir.path(), &detached).await.state, RunState::Running);
+}
+
+#[tokio::test]
+async fn closing_the_owner_of_a_queued_run_removes_it() {
+    let dir = state_dir();
+    let _coordinator = Coordinator::start(dir.path()).await;
+    let (owner, run) = submitted(dir.path(), owned(submit("app", 1))).await;
+    drop(owner);
+    let ended = until_state(dir.path(), &run, RunState::Cancelled).await;
+    assert!(ended.reason.is_some());
+    let mut runner = box_with_8(dir.path()).await;
+    runner.silent().await;
+}
+
+#[test]
+fn cancel_of_an_assigned_run_reaches_the_runner() {
+    let mut sim = Sim::with_box();
+    let run = sim.submit(submit("app", 1));
+    let effects = sim.apply(Input::Cancel(run.clone()));
+    assert!(kills(&effects, &run));
+    assert_eq!(sim.state_of(&run), RunState::Assigned);
+    // Refusing it now must not put it back into the queue.
+    let effects = sim.refuse(&run, calm());
+    assert_eq!(events(&effects), ["run.cancelled"]);
+    assert_eq!(sim.info(&run).reason.as_deref(), Some("cancelled"));
+}
+
+#[test]
+fn max_wait_ends_the_queued_run_with_reason() {
+    let mut sim = Sim::with_box();
+    let running = sim.submit(submit("first", 8));
+    let run = sim.submit(Submit {
+        max_wait_s: Some(30),
+        ..submit("app", 1)
+    });
+    sim.after(29);
+    assert_eq!(sim.state_of(&run), RunState::Queued);
+    assert_eq!(events(&sim.after(1)), ["run.cancelled"]);
+    let ended = sim.info(&run);
+    assert_eq!(ended.state, RunState::Cancelled);
+    assert_eq!(ended.exit_code, None);
+    let reason = ended.reason.unwrap();
+    assert!(reason.contains("30 s"), "{reason}");
+    assert_eq!(sim.state_of(&running), RunState::Assigned);
+    // With no patience at all, a run may still start at once.
+    sim.finish(&running);
+    let run = sim.submit(Submit {
+        max_wait_s: Some(0),
+        ..submit("app", 1)
+    });
+    assert_eq!(sim.state_of(&run), RunState::Assigned);
+}
+
+#[test]
+fn refused_run_returns_to_its_place_in_the_queue() {
+    let mut sim = Sim::with_box();
+    let first = sim.submit(submit("first", 4));
+    sim.submit(submit("other", 4));
+    let second = sim.submit(submit("second", 4));
+    assert_eq!(sim.state_of(&first), RunState::Assigned);
+    let effects = sim.refuse(&first, editor_open());
+    assert_eq!(events(&effects), ["external.started", "run.queued"]);
+    // Who watches only this runner sees the run leave it.
+    let Some(Effect::Emit(event)) = effects.iter().rfind(|e| matches!(e, Effect::Emit(_))) else {
+        panic!()
+    };
+    assert_eq!(run_event(event).unwrap().runner.as_deref(), Some("box"));
+    let waiting = sim.info(&first);
+    assert_eq!(waiting.state, RunState::Queued);
+    assert_eq!(waiting.runner, None);
+    let reason = "box: waiting for editor to close";
+    assert_eq!(waiting.waiting_for.as_deref(), Some(reason));
+
+    // Room for one only: the older one gets it, with its environment.
+    let effects = sim.report(calm());
+    assert_eq!(sim.state_of(&first), RunState::Assigned);
+    assert_eq!(sim.state_of(&second), RunState::Queued);
+    assert!(matches!(to_runner(&effects)[..], [ToRunner::Start { run, .. }] if *run == first));
+}
+
+#[test]
+fn a_refusal_without_a_visible_reason_is_not_repeated_at_once() {
+    let mut sim = Sim::with_box();
+    let run = sim.submit(submit("app", 1));
+    let mut starts = 0;
+    for _ in 0..120 {
+        if sim.state_of(&run) == RunState::Assigned {
+            starts += 1;
+            let effects = sim.refuse(&run, calm());
+            assert!(to_runner(&effects).is_empty());
+            // Another report does not shorten the wait.
+            assert!(to_runner(&sim.report(calm())).is_empty());
+            let why = sim.info(&run).waiting_for.unwrap();
+            assert!(why.contains("refused"), "{why}");
+            // Nor does it stand in the way of the others.
+            let other = sim.submit(submit("other", 8));
+            assert_eq!(sim.state_of(&other), RunState::Assigned);
+            sim.finish(&other);
+        }
+        sim.after(1);
+    }
+    assert!((5..=10).contains(&starts), "{starts}");
+}
+
+#[tokio::test]
+async fn closing_the_editor_starts_the_waiting_build() {
+    let dir = state_dir();
+    let _coordinator = Coordinator::start(dir.path()).await;
+    let mut runner = box_with_8(dir.path()).await;
+    runner.send(&FromRunner::State(editor_open())).await;
+    let (_client, build) = submitted(dir.path(), submit("build", 4)).await;
+    // The report and the submission came over two connections.
+    let first = runner.lines.next::<ToRunner>();
+    if let Ok(got) = tokio::time::timeout(MOMENT, first).await {
+        assert!(matches!(got, Ok(Some(ToRunner::Start { .. }))), "{got:?}");
+        let run = build.clone();
+        let report = editor_open();
+        runner.send(&FromRunner::Refused { run, report }).await;
+    }
+    let waiting = until_state(dir.path(), &build, RunState::Queued).await;
+    let reason = "box: waiting for editor to close";
+    assert_eq!(waiting.waiting_for.as_deref(), Some(reason));
+    runner.send(&FromRunner::State(calm())).await;
+    assert_eq!(runner.start().await.0, build);
+}
+
+#[test]
+fn a_changed_reason_is_announced_but_a_flickering_one_is_not() {
+    let mut sim = Sim::with_box();
+    sim.submit(submit("a", 6));
+    let run = sim.submit(submit("app", 4));
+    let first = sim.info(&run).waiting_for;
+    assert_eq!(first.as_deref(), Some("box: 2 of 4 slots free"));
+    let external = |slots| RunnerReport {
+        external: vec![ExternalInfo {
+            name: "server".into(),
+            slots,
+            block_from: None,
+        }],
+        ..calm()
+    };
+    let queued = |effects: Vec<Effect>| {
+        let events = events(&effects);
+        events.iter().filter(|e| *e == "run.queued").count()
+    };
+    assert_eq!(queued(sim.report(external(1))), 0);
+    // A subscriber and a snapshot never disagree.
+    assert_eq!(sim.info(&run).waiting_for, first);
+    assert_eq!(queued(sim.report(calm())), 0);
+    assert_eq!(queued(sim.after(10)), 0);
+    assert_eq!(queued(sim.report(external(1))), 1);
+    assert_eq!(queued(sim.report(external(2))), 0);
+    assert_eq!(queued(sim.after(4)), 0);
+    assert_eq!(queued(sim.after(1)), 1);
+    let last = sim.info(&run).waiting_for;
+    assert_eq!(last.as_deref(), Some("box: 0 of 4 slots free"));
+}
+
+#[test]
+fn an_impossible_run_is_refused_only_once_the_runners_had_time_to_return() {
+    let mut sim = Sim::with_box();
+    let impossible = || submit("huge", 9);
+    let early = sim.submit(impossible());
+    assert_eq!(sim.state_of(&early), RunState::Queued);
+    sim.after(59);
+    assert_eq!(sim.state_of(&early), RunState::Queued);
+    sim.after(1);
+    assert_eq!(sim.state_of(&early), RunState::Cancelled);
+    let late = sim.submit(impossible());
+    let ended = sim.info(&late);
+    assert_eq!(ended.state, RunState::Cancelled);
+    assert!(ended.reason.unwrap().contains("has 8 slots, 9 needed"));
+}
+
+#[test]
+fn nothing_is_assigned_before_the_first_report_of_a_runner() {
+    let mut sim = Sim::new();
+    let run = sim.submit(submit("build", 4));
+    assert!(to_runner(&sim.apply(Input::RunnerUp(hello("box", 8)))).is_empty());
+    assert_eq!(sim.state_of(&run), RunState::Queued);
+    sim.report(editor_open());
+    assert_eq!(sim.state_of(&run), RunState::Queued);
+    sim.report(calm());
+    assert_eq!(sim.state_of(&run), RunState::Assigned);
+}
+
+#[test]
+fn an_exit_code_means_finished_and_none_means_cancelled() {
+    let mut sim = Sim::with_box();
+    for (code, reason, state, shown) in [
+        (
+            Some(0),
+            Some("log is full"),
+            RunState::Finished,
+            "log is full",
+        ),
+        (None, Some("time limit"), RunState::Cancelled, "time limit"),
+        (
+            None,
+            None,
+            RunState::Cancelled,
+            "ended without an exit code",
+        ),
+    ] {
+        let run = sim.submit(submit("app", 1));
+        sim.started(&run);
+        sim.apply(Input::Finished {
+            runner: "box".into(),
+            ended: FinishedRun {
+                reason: reason.map(Into::into),
+                ..ended(&run, code)
+            },
+        });
+        let info = sim.info(&run);
+        assert_eq!((info.state, info.exit_code), (state, code));
+        assert_eq!(info.reason.as_deref(), Some(shown));
+    }
+}
+
+#[test]
+fn a_run_nobody_asked_for_is_killed() {
+    let mut sim = Sim::with_box();
+    assert!(kills(&sim.started("r-unknown"), "r-unknown"));
+    let run = sim.submit(submit("app", 1));
+    sim.started(&run);
+    sim.finish(&run);
+    sim.apply(Input::RunnerDown("box".into()));
+    let effects = sim.apply(Input::RunnerUp(RunnerHello {
+        active: vec![run.clone()],
+        ..hello("box", 8)
+    }));
+    assert!(kills(&effects, &run));
+    assert_eq!(sim.state_of(&run), RunState::Finished);
+}
+
+#[test]
+fn ended_runs_leave_the_snapshot_after_a_minute() {
+    let mut sim = Sim::with_box();
+    let run = sim.submit(submit("app", 1));
+    sim.started(&run);
+    sim.finish(&run);
+    sim.after(59);
+    assert_eq!(sim.state.snapshot().runs.len(), 1);
+    sim.after(1);
+    assert!(sim.state.snapshot().runs.is_empty());
+}
+
+#[test]
+fn a_blocked_runner_says_so_and_says_when_it_is_over() {
+    let mut sim = Sim::with_box();
+    let low = RunnerReport {
+        pressure: Pressure::Warning,
+        ..calm()
+    };
+    assert_eq!(events(&sim.report(low.clone())), ["runner.blocked"]);
+    assert!(events(&sim.report(low)).is_empty());
+    let blocked = sim.state.snapshot().runners[0].blocked.clone();
+    assert_eq!(blocked.as_deref(), Some("memory is low"));
+    assert_eq!(events(&sim.report(calm())), ["runner.free"]);
+    let drain = |on| Input::Drain {
+        runner: "box".into(),
+        on,
+    };
+    assert_eq!(events(&sim.apply(drain(true))), ["runner.blocked"]);
+    let run = sim.submit(submit("app", 1));
+    assert_eq!(sim.state_of(&run), RunState::Queued);
+    sim.apply(drain(false));
+    assert_eq!(sim.state_of(&run), RunState::Assigned);
+}
+
+// --- subscriptions -------------------------------------------------------
+
+#[tokio::test]
+async fn subscriber_gets_snapshot_then_events_without_a_gap() {
+    let dir = state_dir();
+    let _coordinator = Coordinator::start(dir.path()).await;
+    // Events keep coming while the others subscribe.
+    let submitter = {
+        let dir = dir.path().to_path_buf();
+        tokio::spawn(async move {
+            let mut peer = Peer::connect(&dir).await;
+            for i in 0..100 {
+                let request = Request::Submit(Box::new(submit(&format!("p{i}"), 1)));
+                peer.request(request).await;
+            }
+        })
+    };
+    let mut subscribers = Vec::new();
+    for _ in 0..20 {
+        subscribers.push(subscribe(dir.path()).await);
+        tokio::task::yield_now().await;
+    }
+    submitter.await.unwrap();
+    let last = status(dir.path()).await;
+    assert_eq!(last.runs.len(), 100);
+    for (mut peer, snapshot) in subscribers {
+        let mut runs: Vec<RunId> = snapshot.runs.iter().map(|r| r.run.clone()).collect();
+        for seq in snapshot.seq + 1..=last.seq {
+            let event = peer.event().await;
+            assert_eq!(event.seq, seq);
+            runs.push(run_event(&event).unwrap().run.clone());
+        }
+        let all: Vec<RunId> = last.runs.iter().map(|r| r.run.clone()).collect();
+        assert_eq!(runs, all);
+    }
+}
+
+fn since(seq: u64) -> Request {
+    Request::Subscribe {
+        since: Some(seq),
+        project: None,
+        runner: None,
+        run: None,
+    }
+}
+
+/// `count` programs outside diwork, which all start or stop at once.
+fn programs(count: usize) -> FromRunner {
+    let external = |i| ExternalInfo {
+        name: format!("program {i}"),
+        slots: 0,
+        block_from: None,
+    };
+    FromRunner::State(RunnerReport {
+        external: (0..count).map(external).collect(),
+        ..calm()
+    })
+}
+
+#[tokio::test]
+async fn since_replays_or_falls_back_to_a_snapshot() {
+    let dir = state_dir();
+    let coordinator = Coordinator::start(dir.path()).await;
+    let mut runner = box_with_8(dir.path()).await;
+    let (mut live, start) = subscribe(dir.path()).await;
+    for i in 0..3 {
+        submitted(dir.path(), submit(&format!("p{i}"), 8)).await;
+    }
+    let first = live.event().await;
+    let now = status(dir.path()).await.seq;
+    assert!(now > first.seq);
+
+    let mut late = Peer::connect(dir.path()).await;
+    late.send(&ClientRequest::from(since(start.seq))).await;
+    assert_eq!(late.event().await, first);
+    for seq in first.seq + 1..=now {
+        assert_eq!(late.event().await.seq, seq);
+    }
+    // Up to date: nothing to replay, and the next event still comes.
+    let mut current = Peer::connect(dir.path()).await;
+    current.send(&ClientRequest::from(since(now))).await;
+    current.silent().await;
+    runner.send(&programs(1)).await;
+    assert_eq!(current.event().await.seq, now + 1);
+
+    // More than is kept, a number from the future, and another life.
+    for i in 0..26 {
+        runner
+            .send(&programs(if i % 2 == 0 { 401 } else { 1 }))
+            .await;
+    }
+    while status(dir.path()).await.seq < now + 1 + 26 * 400 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    for seq in [start.seq, u64::MAX] {
+        let answer = ask(dir.path(), since(seq)).await;
+        assert!(matches!(answer, Response::Snapshot(_)), "{answer:?}");
+    }
+    let last = status(dir.path()).await.seq;
+    let answer = ask(dir.path(), since(last - 5000)).await;
+    assert!(matches!(answer, Response::Event(e) if e.seq == last - 4999));
+    coordinator.stop().await;
+    let _coordinator = Coordinator::start(dir.path()).await;
+    let answer = ask(dir.path(), since(last)).await;
+    assert!(matches!(answer, Response::Snapshot(s) if s.seq > last));
+}
+
+#[tokio::test]
+async fn slow_subscriber_is_dropped_and_runs_go_on() {
+    let dir = state_dir();
+    let _coordinator = Coordinator::start(dir.path()).await;
+    let mut runner = box_with_8(dir.path()).await;
+    let (mut slow, first) = subscribe(dir.path()).await;
+    for i in 0..10 {
+        runner
+            .send(&programs(if i % 2 == 0 { 400 } else { 0 }))
+            .await;
+    }
+    let (_client, run) = submitted(dir.path(), submit("app", 1)).await;
+    assert_eq!(runner.start().await.0, run);
+    runner.started(&run).await;
+    runner.finished(&run, Some(0), None).await;
+    until_state(dir.path(), &run, RunState::Finished).await;
+
+    // It gets what was already on the way, in order, and then the end.
+    let mut seen = 0;
+    loop {
+        match tokio::time::timeout(PATIENCE, slow.lines.next::<Event>()).await {
+            Ok(Ok(Some(event))) => {
+                seen += 1;
+                assert_eq!(event.seq, first.seq + seen);
+            }
+            // The last line may be cut.
+            Ok(Ok(None) | Err(_)) => break,
+            Err(_) => panic!("still connected"),
+        }
+    }
+    assert!(seen < 4000, "{seen}");
+}
+
+#[tokio::test]
+async fn filters_by_project_runner_and_run() {
+    let dir = state_dir();
+    let _coordinator = Coordinator::start(dir.path()).await;
+    let mut boxed = box_with_8(dir.path()).await;
+    let mut attic = runner(dir.path(), hello("attic", 8)).await;
+    let on = |name: &str, runner: &str| {
+        let mut s = submit(name, 1);
+        s.task.on = Some(runner.into());
+        s
+    };
+    let (_a, first) = submitted(dir.path(), on("one", "box")).await;
+    let filter = |project: Option<&str>, runner: Option<&str>, run: Option<&str>| {
+        ClientRequest::from(Request::Subscribe {
+            since: None,
+            project: project.map(Into::into),
+            runner: runner.map(Into::into),
+            run: run.map(Into::into),
+        })
+    };
+    let mut seen = Vec::new();
+    for request in [
+        filter(Some("two"), None, None),
+        filter(None, Some("attic"), None),
+        filter(None, None, Some(&first)),
+    ] {
+        let mut peer = Peer::connect(dir.path()).await;
+        peer.send(&request).await;
+        let Response::Snapshot(s) = peer.recv().await else {
+            panic!()
+        };
+        let runners: Vec<_> = s.runners.iter().map(|r| r.name.clone()).collect();
+        seen.push((peer, runners.join(","), s.runs.len()));
+    }
+    let (_b, second) = submitted(dir.path(), on("two", "attic")).await;
+    boxed.start().await;
+    boxed.started(&first).await;
+    until_state(dir.path(), &first, RunState::Running).await;
+    attic.start().await;
+    attic.started(&second).await;
+    until_state(dir.path(), &second, RunState::Running).await;
+    attic.send(&programs(1)).await;
+
+    for ((mut peer, runners, runs), (in_snapshot, run_count, run, expected)) in
+        seen.into_iter().zip([
+            (
+                "",
+                0,
+                &second,
+                &["run.queued", "run.assigned", "run.started"][..],
+            ),
+            (
+                "attic",
+                0,
+                &second,
+                &["run.assigned", "run.started", "external.started"],
+            ),
+            ("", 1, &first, &["run.started"]),
+        ])
+    {
+        assert_eq!((runners.as_str(), runs), (in_snapshot, run_count));
+        for name in expected {
+            let event = peer.event().await;
+            assert_eq!(kind(&event), *name);
+            if let Some(e) = run_event(&event) {
+                assert_eq!(e.run, *run);
+            }
+        }
+        peer.silent().await;
+    }
+}
+
+// --- restarts and outages ------------------------------------------------
+
+#[tokio::test]
+async fn restart_keeps_queue_and_running_runs() {
+    let dir = state_dir();
+    let timing = Timing {
+        restart_grace: Duration::from_secs(2),
+        ..fast()
+    };
+    let coordinator = Coordinator::start_with(dir.path(), timing.clone()).await;
+    let mut runner_1 = box_with_8(dir.path()).await;
+    let with_env = |s| Submit {
+        env: BTreeMap::from([("TOKEN".into(), SECRET.into())]),
+        ..s
+    };
+    let (_o1, kept) = submitted(dir.path(), owned(submit("kept", 6))).await;
+    let (_o2, left) = submitted(dir.path(), owned(submit("left", 2))).await;
+    for run in [&kept, &left] {
+        runner_1.start().await;
+        runner_1.started(run).await;
+        until_state(dir.path(), run, RunState::Running).await;
+    }
+    let (_c, second) = submitted(dir.path(), with_env(submit("second", 3))).await;
+    let (_c, third) = submitted(dir.path(), submit("third", 3)).await;
+    ask(
+        dir.path(),
+        Request::Drain {
+            runner: "box".into(),
+            on: true,
+        },
+    )
+    .await;
+    let before = status(dir.path()).await;
+    coordinator.stop().await;
+    // Nobody is killed.
+    while let Some(message) = runner_1.next::<ToRunner>().await {
+        assert!(matches!(message, ToRunner::ReadLog { .. }), "{message:?}");
+    }
+
+    let _coordinator = Coordinator::start_with(dir.path(), timing).await;
+    let after = status(dir.path()).await;
+    let order = |s: &Snapshot| -> Vec<_> {
+        let state = |r: &RunInfo| (r.run.clone(), r.state);
+        s.runs.iter().map(state).collect()
+    };
+    assert_eq!(order(&after), order(&before));
+    assert!(after.seq > before.seq);
+    let known = &after.runners[0];
+    assert!(!known.online && known.draining);
+    assert_eq!((known.slots, known.used), (8, 8));
+
+    let mut owner = Peer::connect(dir.path()).await;
+    let attached = owner
+        .request(Request::Attach {
+            run: kept.clone(),
+            owner: true,
+            offset: 0,
+        })
+        .await;
+    assert!(matches!(attached, Response::Run(r) if r.state == RunState::Running));
+    let mut runner_2 = runner(
+        dir.path(),
+        RunnerHello {
+            active: vec![kept.clone(), left.clone()],
+            ..hello("box", 8)
+        },
+    )
+    .await;
+    // Only the run whose client stayed away is cancelled.
+    loop {
+        match runner_2.recv().await {
+            ToRunner::Kill { run, .. } => {
+                assert_eq!(run, left);
+                break;
+            }
+            ToRunner::ReadLog { req, .. } => {
+                runner_2
+                    .send(&FromRunner::LogChunk {
+                        req,
+                        records: Vec::new(),
+                        next: 0,
+                        eof: true,
+                        error: None,
+                    })
+                    .await;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    runner_2.finished(&left, None, None).await;
+    runner_2.finished(&kept, Some(0), None).await;
+    until_state(dir.path(), &kept, RunState::Finished).await;
+    ask(
+        dir.path(),
+        Request::Drain {
+            runner: "box".into(),
+            on: false,
+        },
+    )
+    .await;
+    let mut starts = Vec::new();
+    while starts.len() < 2 {
+        match runner_2.recv().await {
+            ToRunner::Start { run, submit, .. } => starts.push((run, submit.env)),
+            ToRunner::ReadLog { .. } => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    let env = with_env(submit("x", 1)).env;
+    assert_eq!(starts, [(second, env), (third, BTreeMap::new())]);
+}
+
+#[tokio::test]
+async fn a_lost_connection_keeps_the_runs_and_their_slots() {
+    let dir = state_dir();
+    let _coordinator = Coordinator::start(dir.path()).await;
+    let mut first = box_with_8(dir.path()).await;
+    let (_c, run) = submitted(dir.path(), submit("app", 8)).await;
+    first.start().await;
+    first.started(&run).await;
+    until_state(dir.path(), &run, RunState::Running).await;
+    let (mut events, _) = subscribe(dir.path()).await;
+    drop(first);
+    assert_eq!(kind(&events.event().await), "runner.offline");
+    let now = status(dir.path()).await;
+    assert_eq!(now.runs[0].state, RunState::Running);
+    assert_eq!((now.runners[0].online, now.runners[0].used), (false, 8));
+
+    // Cancelled meanwhile: the runner hears of it when it is back.
+    let cancel = Request::Cancel { run: run.clone() };
+    assert_eq!(ask(dir.path(), cancel).await, Response::Ok);
+    assert_eq!(info(dir.path(), &run).await.state, RunState::Running);
+    let mut second = runner(
+        dir.path(),
+        RunnerHello {
+            active: vec![run.clone()],
+            ..hello("box", 8)
+        },
+    )
+    .await;
+    let message = second.recv::<ToRunner>().await;
+    assert!(matches!(message, ToRunner::Kill { run: r, .. } if r == run));
+}
+
+#[tokio::test]
+async fn a_cancel_is_remembered_over_a_restart() {
+    let dir = state_dir();
+    let coordinator = Coordinator::start(dir.path()).await;
+    let mut first = box_with_8(dir.path()).await;
+    let (_c, run) = submitted(dir.path(), submit("app", 1)).await;
+    first.start().await;
+    first.started(&run).await;
+    until_state(dir.path(), &run, RunState::Running).await;
+    drop(first);
+    ask(dir.path(), Request::Cancel { run: run.clone() }).await;
+    coordinator.stop().await;
+    let _coordinator = Coordinator::start(dir.path()).await;
+    let mut second = runner(
+        dir.path(),
+        RunnerHello {
+            active: vec![run.clone()],
+            ..hello("box", 8)
+        },
+    )
+    .await;
+    let message = second.recv::<ToRunner>().await;
+    assert!(matches!(message, ToRunner::Kill { run: r, .. } if r == run));
+}
+
+#[tokio::test]
+async fn run_finished_during_the_outage_is_reported() {
+    let dir = state_dir();
+    let coordinator = Coordinator::start(dir.path()).await;
+    let mut first = box_with_8(dir.path()).await;
+    let (_c, run) = submitted(dir.path(), submit("app", 1)).await;
+    let (_d, unheard) = submitted(dir.path(), submit("unheard", 1)).await;
+    for _ in 0..2 {
+        first.start().await;
+    }
+    first.started(&run).await;
+    until_state(dir.path(), &run, RunState::Running).await;
+    coordinator.stop().await;
+    let _coordinator = Coordinator::start(dir.path()).await;
+    let (mut events, _) = subscribe(dir.path()).await;
+    let finished = vec![ended(&run, Some(7)), ended(&unheard, Some(0))];
+    let back = || RunnerHello {
+        finished: finished.clone(),
+        ..hello("box", 8)
+    };
+    let second = runner(dir.path(), back()).await;
+    let names = ["runner.online", "run.finished", "run.finished"];
+    for name in names {
+        assert_eq!(kind(&events.event().await), name);
+    }
+    let over = info(dir.path(), &run).await;
+    assert_eq!((over.state, over.exit_code), (RunState::Finished, Some(7)));
+    // Its start was never heard of, but it did run.
+    assert!(info(dir.path(), &unheard).await.started_at.is_some());
+    // A runner may repeat itself.
+    drop(second);
+    assert_eq!(kind(&events.event().await), "runner.offline");
+    let _third = runner(dir.path(), back()).await;
+    assert_eq!(kind(&events.event().await), "runner.online");
+    events.silent().await;
+}
+
+#[tokio::test]
+async fn run_unknown_to_a_returning_runner_is_lost() {
+    let dir = state_dir();
+    let _coordinator = Coordinator::start(dir.path()).await;
+    let mut first = box_with_8(dir.path()).await;
+    let (mut client, run) = submitted(dir.path(), owned(submit("app", 8))).await;
+    let (_c, next) = submitted(dir.path(), submit("next", 8)).await;
+    first.start().await;
+    first.started(&run).await;
+    client.run_in(RunState::Running).await;
+    drop(first);
+    let mut second = box_with_8(dir.path()).await;
+    // Its log may be gone as well. The client still learns how it ended.
+    let mut started = false;
+    let answer = async {
+        while let Some(message) = second.next::<ToRunner>().await {
+            match message {
+                ToRunner::ReadLog { req, .. } => {
+                    second
+                        .send(&FromRunner::LogChunk {
+                            req,
+                            records: Vec::new(),
+                            next: 0,
+                            eof: true,
+                            error: Some("no such log".into()),
+                        })
+                        .await;
+                }
+                ToRunner::Start { run, .. } => started = run == next,
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+    let lost = tokio::select! {
+        lost = client.run_in(RunState::Lost) => lost,
+        _ = answer => panic!("runner was dropped"),
+    };
+    assert!(lost.reason.unwrap().contains("box"));
+    // Its slots are free again.
+    if !started {
+        assert_eq!(second.start().await.0, next);
+    }
+}
+
+#[tokio::test]
+async fn a_state_that_cannot_be_stored_ends_the_coordinator() {
+    let dir = state_dir();
+    let coordinator = Coordinator::start(dir.path()).await;
+    let mut runner = box_with_8(dir.path()).await;
+    let db = rusqlite::Connection::open(dir.path().join("diwork.db")).unwrap();
+    db.execute_batch("DROP TABLE runs").unwrap();
+    let mut client = Peer::connect(dir.path()).await;
+    let request = Request::Submit(Box::new(submit("app", 1)));
+    client.send(&ClientRequest::from(request)).await;
+    // Neither accepted nor started, as a restart would not know about it.
+    assert!(client.next::<Value>().await.is_none());
+    assert!(runner.next::<Value>().await.is_none());
+    let ended = tokio::time::timeout(PATIENCE, coordinator.task).await;
+    let error = ended.unwrap().unwrap().unwrap_err();
+    assert!(error.to_string().contains("cannot store"), "{error}");
+}
+
+// --- who may connect -----------------------------------------------------
+
+#[tokio::test]
+async fn old_protocol_runner_is_refused_with_a_clear_message() {
+    let dir = state_dir();
+    let _coordinator = Coordinator::start(dir.path()).await;
+    // Of its own time: the rest of the message looks different.
+    let old = json!({"type":"runner_hello","protocol":0,"version":"0.0.9",
+        "config":{"name":"box"},"jobs":3});
+    let refused = |answer: Response| match answer {
+        Response::Error { code, message } => {
+            assert_eq!(code, "runner_protocol");
+            assert!(message.contains("0.0.9"), "{message}");
+            assert!(message.contains("update"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    };
+    let mut peer = Peer::connect(dir.path()).await;
+    peer.send(&old).await;
+    refused(peer.recv().await);
+    assert!(peer.next::<Value>().await.is_none());
+
+    // The status of a runner that was here before says so too.
+    drop(box_with_8(dir.path()).await);
+    while status(dir.path()).await.runners[0].online {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let mut peer = Peer::connect(dir.path()).await;
+    peer.send(&old).await;
+    refused(peer.recv().await);
+    let blocked = status(dir.path()).await.runners[0].blocked.clone();
+    assert!(blocked.unwrap().contains("0.0.9"));
+    let _back = box_with_8(dir.path()).await;
+    assert_eq!(status(dir.path()).await.runners[0].blocked, None);
+}
+
+#[tokio::test]
+async fn second_runner_with_a_connected_name_is_refused() {
+    let dir = state_dir();
+    let _coordinator = Coordinator::start(dir.path()).await;
+    let mut first = box_with_8(dir.path()).await;
+    let mut second = Peer::connect(dir.path()).await;
+    let request = Request::RunnerHello(hello("box", 2));
+    match second.request(request).await {
+        Response::Error { code, message } => {
+            assert_eq!(code, "runner_name");
+            assert!(message.contains("box"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(second.next::<Value>().await.is_none());
+    let runners = status(dir.path()).await.runners;
+    assert_eq!((runners.len(), runners[0].slots), (1, 8));
+    assert!(runners[0].online);
+    let (_c, run) = submitted(dir.path(), submit("app", 1)).await;
+    assert_eq!(first.start().await.0, run);
+}
+
+#[tokio::test]
+async fn stale_socket_file_is_replaced_but_a_live_coordinator_is_not() {
+    let dir = state_dir();
+    drop(std::os::unix::net::UnixListener::bind(socket(dir.path())).unwrap());
+    assert!(socket(dir.path()).exists());
+    let coordinator = Coordinator::start(dir.path()).await;
+
+    let second = serve_until(dir.path(), fast(), std::future::pending());
+    let error = tokio::time::timeout(PATIENCE, second)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(error.to_string().contains("already running"), "{error}");
+    status(dir.path()).await;
+    coordinator.stop().await;
+    assert!(!socket(dir.path()).exists());
+
+    // Whoever listens there is left alone, even without the lock.
+    let other = std::os::unix::net::UnixListener::bind(socket(dir.path())).unwrap();
+    let second = serve_until(dir.path(), fast(), std::future::pending());
+    assert!(second.await.is_err());
+    drop(other);
+    std::fs::remove_file(socket(dir.path())).unwrap();
+    std::fs::write(socket(dir.path()), "a file of somebody").unwrap();
+    let second = serve_until(dir.path(), fast(), std::future::pending());
+    assert!(second.await.is_err());
+    assert!(socket(dir.path()).exists());
+}
+
+fn mode(path: &Path) -> u32 {
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+/// Every file of the state directory that contains `text`.
+fn files_with(dir: &Path, text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue; // the socket
+        };
+        if bytes.windows(text.len()).any(|w| w == text.as_bytes()) {
+            found.push(path.file_name().unwrap().to_string_lossy().into_owned());
+        }
+    }
+    found
+}
+
+#[tokio::test]
+async fn socket_is_0600_and_env_is_absent_from_snapshot_events_and_db_after_start() {
+    let outer = state_dir();
+    let dir = outer.path().join("state");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let coordinator = Coordinator::start(&dir).await;
+    assert_eq!(mode(&dir), 0o700);
+    assert_eq!(mode(&socket(&dir)), 0o600);
+
+    let (mut events, _) = subscribe(&dir).await;
+    let secret = Submit {
+        env: BTreeMap::from([("TOKEN".into(), SECRET.into())]),
+        ..owned(submit("app", 1))
+    };
+    let (mut client, run) = submitted(&dir, secret).await;
+    // It waits for a runner, so a restart must still find it.
+    assert!(!files_with(&dir, SECRET).is_empty());
+    for name in ["diwork.db", "diwork.db-wal", "diwork.db-shm"] {
+        assert_eq!(mode(&dir.join(name)), 0o600, "{name}");
+    }
+    let mut runner = box_with_8(&dir).await;
+    let (_, given, _) = runner.start().await;
+    assert_eq!(given.env["TOKEN"], SECRET);
+    runner.started(&run).await;
+    let mut shown = String::new();
+    loop {
+        let message: Value = client.recv().await;
+        shown += &message.to_string();
+        if message["state"] == "running" {
+            break;
+        }
+    }
+    assert_eq!(files_with(&dir, SECRET), Vec::<String>::new());
+    shown += &serde_json::to_string(&status(&dir).await).unwrap();
+    loop {
+        let event = events.event().await;
+        shown += &serde_json::to_string(&event).unwrap();
+        if kind(&event) == "run.started" {
+            break;
+        }
+    }
+    assert!(
+        !shown.contains(SECRET) && !shown.contains("TOKEN"),
+        "{shown}"
+    );
+    coordinator.stop().await;
+    assert_eq!(files_with(&dir, SECRET), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn an_unreadable_request_gets_one_error_without_its_content() {
+    let dir = state_dir();
+    let _coordinator = Coordinator::start(dir.path()).await;
+    let mut wrong = serde_json::to_value(ClientRequest::from(Request::Submit(Box::new(submit(
+        "app", 1,
+    )))))
+    .unwrap();
+    wrong["env"] = json!(SECRET);
+    for (line, expected) in [
+        (format!("{{\"env\":\"{SECRET}"), "bad_request"),
+        (wrong.to_string(), "bad_request"),
+        (json!({"type": SECRET}).to_string(), "bad_request"),
+        (json!([SECRET]).to_string(), "bad_request"),
+        (
+            json!({"api":2,"type":"status"}).to_string(),
+            "unsupported_api",
+        ),
+    ] {
+        let mut peer = Peer::connect(dir.path()).await;
+        let line = format!("{line}\n{{\"type\":\"status\"}}\n");
+        peer.writer.write_all(line.as_bytes()).await.unwrap();
+        let answer: Value = peer.recv().await;
+        assert_eq!(
+            (&answer["type"], &answer["code"]),
+            (&json!("error"), &json!(expected))
+        );
+        assert!(!answer.to_string().contains(SECRET), "{answer}");
+        assert!(peer.next::<Value>().await.is_none(), "{line}");
+    }
+    assert!(status(dir.path()).await.runs.is_empty());
+}
+
+#[tokio::test]
+async fn requests_that_make_no_sense_are_answered_with_an_error() {
+    let dir = state_dir();
+    let _coordinator = Coordinator::start(dir.path()).await;
+    let mut peer = Peer::connect(dir.path()).await;
+    let relative = Submit {
+        dir: "work".into(),
+        ..submit("app", 1)
+    };
+    let mut nothing_there = submit("app", 1);
+    nothing_there.task.weight_on = [("box".into(), 0)].into();
+    let boxed = |s| Request::Submit(Box::new(s));
+    let unknown = || "r-00000000".to_string();
+    // One connection serves them all.
+    for (request, expected) in [
+        (boxed(submit("app", 0)), "invalid_submit"),
+        (boxed(nothing_there), "invalid_submit"),
+        (boxed(relative.clone()), "invalid_submit"),
+        (Request::Why(Box::new(relative)), "invalid_submit"),
+        (Request::Cancel { run: unknown() }, "unknown_run"),
+        (
+            Request::Attach {
+                run: unknown(),
+                owner: true,
+                offset: 0,
+            },
+            "unknown_run",
+        ),
+        (
+            Request::Logs {
+                run: unknown(),
+                offset: 0,
+                follow: true,
+            },
+            "unknown_run",
+        ),
+        (
+            Request::Drain {
+                runner: "attic".into(),
+                on: true,
+            },
+            "unknown_runner",
+        ),
+    ] {
+        match peer.request(request).await {
+            Response::Error { code, .. } => assert_eq!(code, expected),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(status(dir.path()).await.runs.is_empty());
+}
+
+#[tokio::test]
+async fn why_shows_the_decision_and_queues_nothing() {
+    let dir = state_dir();
+    let _coordinator = Coordinator::start(dir.path()).await;
+    let mut runner = box_with_8(dir.path()).await;
+    let why = |weight| Request::Why(Box::new(submit("app", weight)));
+    let mut answer = ask(dir.path(), why(8)).await;
+    // The first report may still be on its way.
+    while matches!(&answer, Response::Why { runner: None, .. }) {
+        answer = ask(dir.path(), why(8)).await;
+    }
+    assert!(matches!(answer, Response::Why { runner: Some(r), .. } if r == "box"));
+    submitted(dir.path(), submit("other", 5)).await;
+    runner.start().await;
+    match ask(dir.path(), why(4)).await {
+        Response::Why { runner, reason } => {
+            assert_eq!(runner, None);
+            assert_eq!(reason, "box: 3 of 4 slots free");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(status(dir.path()).await.runs.len(), 1);
+    runner.silent().await;
+}
+
+// --- output --------------------------------------------------------------
+
+/// Answers one `ReadLog` from a real log file.
+async fn answer_read(runner: &mut Peer, log: &Path) {
+    let ToRunner::ReadLog {
+        req, offset, max, ..
+    } = runner.recv().await
+    else {
+        panic!("not a read");
+    };
+    assert_eq!(max, 256 * 1024);
+    let (records, next, error) = match read_from(log, offset, max) {
+        Ok((records, next)) => (records, next, None),
+        Err(e) => (Vec::new(), offset, Some(e.to_string())),
+    };
+    let eof = next == std::fs::metadata(log).unwrap().len();
+    runner
+        .send(&FromRunner::LogChunk {
+            req,
+            records,
+            next,
+            eof,
+            error,
+        })
+        .await;
+}
+
+/// Reads up to `LogEnd`. Every piece must start where the one before ended.
+async fn output(peer: &mut Peer, mut at: u64) -> (Vec<(Stream, Vec<u8>)>, Vec<u64>) {
+    let (mut pieces, mut positions) = (Vec::new(), vec![at]);
+    loop {
+        match peer.recv().await {
+            Response::Log {
+                offset,
+                next,
+                stream,
+                data_b64,
+            } => {
+                assert_eq!(offset, at);
+                at = next;
+                positions.push(at);
+                pieces.push((stream, STANDARD.decode(data_b64).unwrap()));
+            }
+            Response::Run(_) => {}
+            Response::LogEnd => return (pieces, positions),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_owner_gets_the_output_and_then_the_result() {
+    let dir = state_dir();
+    let log = dir.path().join("test.log");
+    let _coordinator = Coordinator::start(dir.path()).await;
+    let mut runner = box_with_8(dir.path()).await;
+    let (mut client, run) = submitted(dir.path(), owned(submit("app", 1))).await;
+    runner.start().await;
+    runner.started(&run).await;
+    let mut writer = LogWriter::create(&log).unwrap();
+    answer_read(&mut runner, &log).await;
+    let first = b"\xff\0 not text".to_vec();
+    let len = writer.append(Stream::Out, &first).unwrap();
+    let grew = |len| FromRunner::LogGrew {
+        run: run.clone(),
+        len,
+    };
+    runner.send(&grew(len)).await;
+    answer_read(&mut runner, &log).await;
+    // Live: it is there before the run ends.
+    loop {
+        match client.recv().await {
+            Response::Log { data_b64, .. } => {
+                assert_eq!(STANDARD.decode(data_b64).unwrap(), first);
+                break;
+            }
+            Response::Run(_) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    // More than one piece, written right before the end.
+    let long: Vec<u8> = (0..600_000).map(|i| i as u8).collect();
+    let all = writer.append(Stream::Err, &long).unwrap();
+    runner.finished(&run, Some(7), None).await;
+    let serve = async {
+        loop {
+            answer_read(&mut runner, &log).await;
+        }
+    };
+    let (pieces, positions) = tokio::select! {
+        got = output(&mut client, len) => got,
+        _ = serve => unreachable!(),
+    };
+    assert!(pieces.iter().all(|p| p.0 == Stream::Err));
+    assert!(pieces.into_iter().flat_map(|p| p.1).eq(long));
+    assert_eq!(positions.last(), Some(&all));
+    let Response::Run(result) = client.recv().await else {
+        panic!()
+    };
+    assert_eq!(result.state, RunState::Finished);
+    assert_eq!(result.exit_code, Some(7));
+    // The connection is free for the next request.
+    let answer = client.request(Request::Status).await;
+    assert!(matches!(answer, Response::Snapshot(_)));
+
+    // Coming back in the middle repeats nothing.
+    let middle = positions[positions.len() - 2];
+    let mut again = Peer::connect(dir.path()).await;
+    let attach = Request::Attach {
+        run: run.clone(),
+        owner: true,
+        offset: middle,
+    };
+    again.send(&ClientRequest::from(attach)).await;
+    answer_read(&mut runner, &log).await;
+    let (pieces, _) = output(&mut again, middle).await;
+    assert_eq!(pieces.len(), 1);
+}
+
+#[tokio::test]
+async fn logs_of_a_run_that_left_the_snapshot_are_still_there() {
+    let dir = state_dir();
+    let log = dir.path().join("test.log");
+    let timing = Timing {
+        keep_ended: Duration::ZERO,
+        ..fast()
+    };
+    let coordinator = Coordinator::start_with(dir.path(), timing).await;
+    let mut first = box_with_8(dir.path()).await;
+    let (_c, run) = submitted(dir.path(), submit("app", 1)).await;
+    first.start().await;
+    first.started(&run).await;
+    let mut writer = LogWriter::create(&log).unwrap();
+    writer.append(Stream::Out, b"one").unwrap();
+    let end = writer.append(Stream::Err, b"two").unwrap();
+    first.finished(&run, Some(0), None).await;
+    while !status(dir.path()).await.runs.is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    coordinator.stop().await;
+    let _coordinator = Coordinator::start(dir.path()).await;
+
+    let logs = |offset| {
+        ClientRequest::from(Request::Logs {
+            run: run.clone(),
+            offset,
+            follow: true,
+        })
+    };
+    let mut client = Peer::connect(dir.path()).await;
+    client.send(&logs(0)).await;
+    let answer: Response = client.recv().await;
+    assert!(matches!(answer, Response::Error { code, .. } if code == "runner_offline"));
+
+    let mut second = box_with_8(dir.path()).await;
+    client.send(&logs(0)).await;
+    answer_read(&mut second, &log).await;
+    let (pieces, positions) = output(&mut client, 0).await;
+    let expected = [
+        (Stream::Out, b"one".to_vec()),
+        (Stream::Err, b"two".to_vec()),
+    ];
+    assert_eq!(pieces, expected);
+    assert_eq!(positions[2], end);
+    // From the second record, and from the middle of one.
+    client.send(&logs(positions[1])).await;
+    answer_read(&mut second, &log).await;
+    assert_eq!(output(&mut client, positions[1]).await.0, expected[1..]);
+    client.send(&logs(1)).await;
+    answer_read(&mut second, &log).await;
+    let answer: Response = client.recv().await;
+    assert!(matches!(answer, Response::Error { code, .. } if code == "log"));
+}
+
+#[tokio::test]
+async fn output_continues_when_the_runner_is_back() {
+    let dir = state_dir();
+    let log = dir.path().join("test.log");
+    let _coordinator = Coordinator::start(dir.path()).await;
+    let mut first = box_with_8(dir.path()).await;
+    let (mut client, run) = submitted(dir.path(), owned(submit("app", 1))).await;
+    first.start().await;
+    first.started(&run).await;
+    // It goes away with a request unanswered.
+    let request: ToRunner = first.recv().await;
+    assert!(matches!(request, ToRunner::ReadLog { .. }));
+    drop(first);
+    let mut writer = LogWriter::create(&log).unwrap();
+    writer.append(Stream::Out, b"meanwhile").unwrap();
+    let mut second = runner(
+        dir.path(),
+        RunnerHello {
+            finished: vec![ended(&run, Some(0))],
+            ..hello("box", 8)
+        },
+    )
+    .await;
+    answer_read(&mut second, &log).await;
+    let (pieces, _) = output(&mut client, 0).await;
+    assert_eq!(pieces, [(Stream::Out, b"meanwhile".to_vec())]);
+    client.run_in(RunState::Finished).await;
+}
+
+#[tokio::test]
+async fn a_client_that_stops_reading_holds_up_nobody() {
+    let dir = state_dir();
+    let log = dir.path().join("test.log");
+    let _coordinator = Coordinator::start(dir.path()).await;
+    let mut runner = box_with_8(dir.path()).await;
+    let (stuck, run) = submitted(dir.path(), owned(submit("app", 1))).await;
+    runner.start().await;
+    runner.started(&run).await;
+    let mut writer = LogWriter::create(&log).unwrap();
+    writer.append(Stream::Out, &vec![b'x'; 2_000_000]).unwrap();
+    // Read once and never again, because the client does not take it.
+    answer_read(&mut runner, &log).await;
+    runner.silent().await;
+    let (_c, other) = submitted(dir.path(), submit("other", 1)).await;
+    assert_eq!(runner.start().await.0, other);
+    status(dir.path()).await;
+    // Its end is still noticed.
+    drop(stuck);
+    let message: ToRunner = runner.recv().await;
+    assert!(matches!(message, ToRunner::Kill { run: r, .. } if r == run));
+}
