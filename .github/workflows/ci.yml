@@ -98,6 +98,10 @@ jobs:
           .github/scripts/install-tools.sh "$RUNNER_TEMP/bin"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
+      # Before the steps that write files here: cargo refuses a directory with uncommitted files.
+      - name: Check the crate as crates.io gets it
+        if: runner.os == 'macOS'
+        run: cargo package --locked
       - name: Collect the licences of the crates
         run: cargo about generate --locked --fail about.hbs -o THIRD-PARTY-LICENSES.md
       - name: Build the archive
@@ -120,9 +124,6 @@ jobs:
           sha256=$(shasum -a 256 "out/diwork-$TARGET.tar.xz" | cut -d ' ' -f 1)
           sed -e "s/@VERSION@/$version/" -e "s/@SHA256@/$sha256/" packaging/homebrew/diwork.rb.in > diwork.rb
           ruby -c diwork.rb
-      - name: Check the crate as crates.io gets it
-        if: runner.os == 'macOS'
-        run: cargo package --locked
 
       - name: Build the .deb
         if: runner.os == 'Linux'

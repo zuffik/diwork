@@ -141,8 +141,13 @@ fn a_closed_stderr_concerns_only_a_command_that_writes_to_it() {
     assert_eq!(first.end().code, Some(0));
     let ended = waiting.end();
     assert_eq!((ended.code, ended.out()), (Some(4), "out\n"));
-    let writing = with_closed_stderr("echo $$ >pid; while :; do echo x >&2; sleep 0.05; done");
+    // It writes only when its process is known: that ends it at once.
+    let writing = with_closed_stderr(
+        "echo $$ >pid; until [ -e write ]; do sleep 0.05; done; \
+         while :; do echo x >&2; sleep 0.05; done",
+    );
     let command = place.process("pid");
+    std::fs::write(place.work("write"), "").unwrap();
     assert_eq!(writing.end().code, Some(128 + libc::SIGPIPE));
     ends(command);
 }
