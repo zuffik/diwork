@@ -210,6 +210,7 @@ impl RunRecord {
             kind: self.submit.task.kind.clone(),
             command: shown(&self.submit.command),
             agent: self.submit.agent.clone(),
+            agent_session: self.submit.agent_session.clone(),
             state: self.state.clone(),
             runner: self.runner.clone(),
             // Only the state knows.
@@ -323,6 +324,7 @@ impl Run {
             kind: info.kind,
             command: info.command,
             agent: info.agent,
+            agent_session: info.agent_session,
             runner: info.runner,
             weight: info.weight,
             locks: info.locks,

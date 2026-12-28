@@ -229,6 +229,7 @@ fn job(name: &str) -> Submit {
         project: name.into(),
         command: "make".into(),
         agent: None,
+        agent_session: None,
         task: TaskSpec {
             id: name.into(),
             kind: Kind::Other,

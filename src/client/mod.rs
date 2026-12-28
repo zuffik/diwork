@@ -463,12 +463,14 @@ pub fn prepare(args: RunArgs) -> anyhow::Result<Prepared> {
         )?)));
     }
     let may_copy = !args.detach && !holds_home(&copy.root);
+    let agent = agent::agent(&env);
     let submit = Box::new(Submit {
         origin: machine.name.clone(),
         project: project(&dir),
         dir,
         command: args.command,
-        agent: agent::agent(&env),
+        agent_session: agent.as_deref().and_then(|a| agent::session(a, &env)),
+        agent,
         task,
         env,
         detach: args.detach,

@@ -175,6 +175,9 @@ pub struct Submit {
     /// it knows of none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// The id of the agent's session, as the agent itself calls it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_session: Option<String>,
     pub task: TaskSpec,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
@@ -199,6 +202,7 @@ impl std::fmt::Debug for Submit {
             .field("project", &self.project)
             .field("command", &self.command)
             .field("agent", &self.agent)
+            .field("agent_session", &self.agent_session)
             .field("task", &self.task)
             .field("env", &self.env.keys().collect::<Vec<_>>())
             .field("detach", &self.detach)
@@ -264,6 +268,9 @@ pub struct RunInfo {
     /// it knows of none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// The id of the agent's session, as the agent itself calls it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_session: Option<String>,
     pub state: RunState,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runner: Option<String>,
@@ -411,6 +418,9 @@ pub struct RunEvent {
     pub command: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// The id of the agent's session, as the agent itself calls it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_session: Option<String>,
     /// In `run.queued`: the runner that gave the run back.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runner: Option<String>,
@@ -726,6 +736,7 @@ mod tests {
             project: "webshop".into(),
             command: "make".into(),
             agent: None,
+            agent_session: None,
             task: TaskSpec {
                 id: "app".into(),
                 kind: Kind::Build,
@@ -776,6 +787,7 @@ mod tests {
             kind: Kind::Build,
             command: "make".into(),
             agent: Some("codex".into()),
+            agent_session: Some("0199-ab".into()),
             state: RunState::Running,
             runner: Some("box".into()),
             runner_offline: false,
@@ -803,6 +815,7 @@ mod tests {
             kind: Kind::Build,
             command: "make".into(),
             agent: Some("codex".into()),
+            agent_session: Some("0199-ab".into()),
             runner: Some("box".into()),
             weight: 4,
             locks: Vec::new(),
@@ -846,9 +859,9 @@ mod tests {
             "runners":[{"name":"box","online":true,"slots":8,"used":7,"blocked":null,
               "external":[{"name":"editor","slots":3}]}],
             "runs":[
-              {"run":"r-91bc","project":"webshop","dir":"/work/webshop","id":"app","kind":"build","command":"make","agent":"codex",
+              {"run":"r-91bc","project":"webshop","dir":"/work/webshop","id":"app","kind":"build","command":"make","agent":"codex","agent_session":"0199-ab",
                "state":"running","runner":"box","weight":4,"started_at":"2026-01-01T17:35:50Z"},
-              {"run":"r-91bd","project":"game","dir":"/work/game","id":"game-build","kind":"build","command":"make","agent":"codex",
+              {"run":"r-91bd","project":"game","dir":"/work/game","id":"game-build","kind":"build","command":"make","agent":"codex","agent_session":"0199-ab",
                "state":"queued","weight":4,"waiting_for":"box: 1 free slot of 4 needed"}]
         });
         let message = Response::Snapshot(Snapshot {
@@ -928,7 +941,7 @@ mod tests {
         let spec = json!({
             "seq":812,"ts":"2026-01-01T17:40:03Z","type":"run.finished","run":"r-91bc",
             "project":"webshop","dir":"/work/webshop","id":"app","kind":"build","runner":"box",
-            "command":"make","agent":"codex","weight":4,"exit_code":0,"duration_s":253.1
+            "command":"make","agent":"codex","agent_session":"0199-ab","weight":4,"exit_code":0,"duration_s":253.1
         });
         let event = Event {
             seq: 812,
@@ -1059,6 +1072,7 @@ mod tests {
         let sent = submit();
         let expected = Submit {
             agent: None,
+            agent_session: None,
             task: TaskSpec {
                 weight_on: BTreeMap::new(),
                 needs: BTreeSet::new(),

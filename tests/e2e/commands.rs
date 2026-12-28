@@ -63,11 +63,13 @@ fn the_command_and_its_agent_are_told_and_stay_in_the_history() {
     let mut agent = place.command("/bin/bash");
     let script = r#"cp /bin/bash codex; ./codex -c '"$DIWORK" work "exit 3"; exit $?'"#;
     agent.args(["-c", script]).env("DIWORK", binary());
+    agent.env("CLAUDE_CODE_SESSION_ID", "outer");
+    agent.env("CODEX_THREAD_ID", "inner");
     let ended = Client::start(agent).end();
     assert_eq!(ended.code, Some(3), "{ended:?}");
     let run = &place.runs()[0];
-    let told = |run: &Value| (run["command"].clone(), run["agent"].clone());
-    assert_eq!(told(run), ("exit 3".into(), "codex".into()));
+    let told = ["command", "agent", "agent_session"].map(|field| &run[field]);
+    assert_eq!(told, ["exit 3", "codex", "inner"]);
     let history = place.ask(json!({"api": 1, "type": "history", "limit": 1}));
     assert_eq!(history["runs"][0], *run);
     assert!(history.get("next").is_none(), "{history}");

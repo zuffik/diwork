@@ -92,7 +92,8 @@ The answer is a snapshot:
     "external":[]}],
  "runs":[
    {"run":"r-91bc04d2","project":"shop","dir":"/work/shop","id":"ios","kind":"build",
-    "command":"make ios","agent":"codex","state":"running","runner":"mac","weight":4,"locks":["simulator"],
+    "command":"make ios","agent":"codex",
+    "agent_session":"0199c2f4-7d1e","state":"running","runner":"mac","weight":4,"locks":["simulator"],
     "submitted_at":"2026-01-01T17:35:48Z","started_at":"2026-01-01T17:35:50Z"},
    {"run":"r-0c5e77a1","project":"game","dir":"/work/game","id":"build","kind":"build",
     "command":"./build.sh","state":"queued","weight":4,"submitted_at":"2026-01-01T17:36:10Z",
@@ -131,6 +132,7 @@ equals:
 | `kind` | `test`, `e2e`, `build`, `check` or `other` |
 | `command` | what was submitted. Of a very long one only the first 8 KiB, with `…` at the end. **It can contain a password or a token that somebody has typed into it**, so think before you store it, send it on or show it to others. Left out by the first coordinators |
 | `agent` | the coding agent that has started it: `claude`, `codex`, `opencode`, `gemini`, `copilot`, `cursor` or the name of another one. Only a hint, see [below](#who-has-started-it). Left out when diwork knows of none, so most likely a person has started it |
+| `agent_session` | the id of the session of that agent, to find all runs of one conversation or to open it. From `claude`, `codex` and `opencode`, left out for others |
 | `state` | see below |
 | `runner` | where it was assigned. Not there while it waits |
 | `runner_offline` | true when that runner is not connected, so nothing is known about how the run goes. Left out when false |
@@ -165,6 +167,10 @@ The last three are final. A `syncing` or `assigned` run can go back to `queued`.
 it counts. If there is none, it goes by the variables that agents set for their commands:
 `AI_AGENT`, which has the name of any agent, `CLAUDECODE`, `CODEX_THREAD_ID`, `CODEX_CI`,
 `OPENCODE`, `GEMINI_CLI` and `CURSOR_AGENT`.
+
+`agent_session` is what the agent says in `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID` or
+`OPENCODE_SESSION_ID`, always that of the agent in `agent`. An agent that works for another one
+in the same program, like a subagent of `claude`, may have the same session.
 
 Do not rely on it for anything but showing it. An agent that does neither is not recognised,
 and when a person works in a terminal that an agent has opened, that counts as the agent.
@@ -476,6 +482,7 @@ here, and the command does not wait for it.
 | `project` | a name for people and for filters |
 | `command` | what `bash -c` runs |
 | `agent` | the coding agent that it is for, only to show it. Optional |
+| `agent_session` | the id of its session. Optional |
 | `env` | the variables of the command, `PATH` too. The runner adds those from its own `runner.toml`, which win. Optional: without it, the command has only those and what bash sets by itself, nothing from the environment of the runner. In any case it gets `DIWORK_RUN`, the id of the run |
 | `detach` | true: the run does not depend on this connection. Default false |
 | `force` | true: start it without regard to slots, load and what other programs take. Locks still count. Default false |

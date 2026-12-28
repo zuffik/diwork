@@ -50,6 +50,7 @@ impl Run {
             project: "project".into(),
             command: command.into(),
             agent: None,
+            agent_session: None,
             task: TaskSpec {
                 id: "task".into(),
                 kind: Kind::Other,

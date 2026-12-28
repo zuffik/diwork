@@ -25,11 +25,27 @@ const VARIABLES: [(&str, &str); 6] = [
     ("CURSOR_AGENT", "cursor"),
 ];
 
+/// Where agents say in which session a command runs.
+const SESSIONS: [(&str, &str); 3] = [
+    ("claude", "CLAUDE_CODE_SESSION_ID"),
+    ("codex", "CODEX_THREAD_ID"),
+    ("opencode", "OPENCODE_SESSION_ID"),
+];
+
 pub fn agent(env: &BTreeMap<String, String>) -> Option<String> {
     let procs = procs::all().unwrap_or_default();
     above(&procs, std::process::id() as i32)
         .map(Into::into)
         .or_else(|| said(env))
+}
+
+/// The session of this agent. There may be another one, of the agent that has started it.
+pub fn session(agent: &str, env: &BTreeMap<String, String>) -> Option<String> {
+    let (_, variable) = SESSIONS.iter().find(|(name, _)| *name == agent)?;
+    let id = env.get(*variable)?;
+    let is_plain = |c: char| c.is_ascii_alphanumeric() || "-_".contains(c);
+    let is_id = !id.is_empty() && id.len() <= 128 && id.chars().all(is_plain);
+    is_id.then(|| id.clone())
 }
 
 /// The nearest one above this process. An agent may have been started by another one, and
@@ -101,6 +117,20 @@ mod tests {
         assert_eq!(above(&app, 4), None);
         let circle = procs(&[(2, 3, "zsh"), (3, 2, "zsh")]);
         assert_eq!(above(&circle, 3), None);
+    }
+
+    #[test]
+    fn the_session_is_that_of_the_agent_itself() {
+        let env = env(&[
+            ("CLAUDE_CODE_SESSION_ID", "0b01497b-05a4"),
+            ("OPENCODE_SESSION_ID", "ses_4fA"),
+            ("CODEX_THREAD_ID", "a b"),
+        ]);
+        assert_eq!(session("claude", &env).as_deref(), Some("0b01497b-05a4"));
+        assert_eq!(session("opencode", &env).as_deref(), Some("ses_4fA"));
+        // Not one that can be shown, and none of another agent instead.
+        assert_eq!(session("codex", &env), None);
+        assert_eq!(session("gemini", &env), None);
     }
 
     #[test]

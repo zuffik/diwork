@@ -291,6 +291,7 @@ fn lost_record(order: u64, run: RunId, json: ValueRef, now: SystemTime) -> RunRe
         project: String::new(),
         command: String::new(),
         agent: None,
+        agent_session: None,
         task: TaskSpec {
             id: String::new(),
             kind: Kind::Other,
@@ -364,6 +365,7 @@ mod tests {
                 project: "app".into(),
                 command: "make".into(),
                 agent: None,
+                agent_session: None,
                 task: TaskSpec {
                     id: "app".into(),
                     kind: Kind::Build,

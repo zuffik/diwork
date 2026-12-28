@@ -725,6 +725,7 @@ mod tests {
             kind: Default::default(),
             command: "make".into(),
             agent: None,
+            agent_session: None,
             state,
             runner: Some("box".into()),
             weight: 1,
