@@ -1,6 +1,7 @@
 //! What the coordinator knows, as plain text for people: the state of the
 //! machines, what runs and why something waits.
 
+use std::cmp::Reverse;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
@@ -56,7 +57,7 @@ pub async fn drain(runner: String, on: bool, socket: &Path) -> anyhow::Result<i3
 }
 
 /// A line for each runner with all that takes its slots, then one for each run
-/// that waits. Runs that have ended are left out.
+/// that waits, in the order of the queue. Runs that have ended are left out.
 pub fn render_status(s: &Snapshot, now: SystemTime) -> String {
     let names = width(s.runners.iter().map(|r| r.name.as_str()));
     let mut lines = Vec::new();
@@ -76,7 +77,10 @@ pub fn render_status(s: &Snapshot, now: SystemTime) -> String {
         lines.push(("no runner".into(), "none has ever connected".into()));
     }
     let elsewhere = |r: &&RunInfo| !r.state.is_over() && !s.runners.iter().any(|x| is_on(r, x));
-    for run in s.runs.iter().filter(elsewhere) {
+    let mut others: Vec<&RunInfo> = s.runs.iter().filter(elsewhere).collect();
+    // As the scheduler does it. The snapshot has them from the oldest.
+    others.sort_by_key(|r| (r.state == RunState::Queued).then_some(Reverse(r.priority)));
+    for run in others {
         let state = match &run.state {
             // Shown as it is.
             RunState::Unknown(state) => state,
@@ -85,8 +89,12 @@ pub fn render_status(s: &Snapshot, now: SystemTime) -> String {
             _ => "running",
         };
         let task = task(&run.project, &run.id, &run.kind, &run.weight.to_string());
-        let reason = run.waiting_for.iter().cloned();
-        let parts: Vec<_> = [task].into_iter().chain(reason).collect();
+        let priority = priority(run.priority);
+        let reason = run.waiting_for.clone();
+        let parts: Vec<_> = [Some(task), priority, reason]
+            .into_iter()
+            .flatten()
+            .collect();
         lines.push((state.into(), parts.join(DOT)));
     }
     let lefts = width(lines.iter().map(|(left, _)| left.as_str()).chain([WAITING]));
@@ -150,6 +158,11 @@ fn running(run: &RunInfo, now: SystemTime) -> String {
 /// `shop ios (build, 4)`
 pub(super) fn task(project: &str, id: &str, kind: &Kind, detail: &str) -> String {
     format!("{project} {id} ({}, {detail})", kind.name())
+}
+
+/// Nothing for the usual one.
+pub(super) fn priority(priority: i32) -> Option<String> {
+    (priority != 0).then(|| format!("priority {priority}"))
 }
 
 pub(super) fn duration(d: Duration) -> String {
@@ -223,6 +236,34 @@ mac  7/8   editor (outside diwork) 3 · shop ios (build, 4m 10s) 4
 waiting    game build (build, 4) · mac: waiting for editor to close
 ";
         assert_eq!(render_status(&snapshot(), now()), expected);
+    }
+
+    #[test]
+    fn waiting_runs_are_in_the_order_of_the_queue_with_their_priority() {
+        let mut s = snapshot();
+        let waiting = |id: &str, priority| RunInfo {
+            id: id.into(),
+            priority,
+            waiting_for: None,
+            ..snapshot().runs[1].clone()
+        };
+        s.runs = vec![
+            waiting("a", -1),
+            waiting("b", 0),
+            waiting("c", 10),
+            waiting("d", 0),
+            waiting("e", 10),
+        ];
+        s.runs[2].waiting_for = Some("mac: 0 of 4 slots free".into());
+        let text = render_status(&s, now());
+        let expected = "\
+waiting    game c (build, 4) · priority 10 · mac: 0 of 4 slots free
+waiting    game e (build, 4) · priority 10
+waiting    game b (build, 4)
+waiting    game d (build, 4)
+waiting    game a (build, 4) · priority -1
+";
+        assert_eq!(text.split_once('\n').unwrap().1, expected);
     }
 
     #[test]

@@ -670,6 +670,7 @@ mod tests {
             duration_s: None,
             runner_offline: false,
             locks: Vec::new(),
+            priority: 0,
             reason: reason.map(Into::into),
         }
     }

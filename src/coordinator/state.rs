@@ -82,6 +82,7 @@ impl State {
             }
             Input::OwnerGone(run) => self.cancel(&run, "the client is gone", now),
             Input::Cancel(run) => self.cancel(&run, "cancelled", now),
+            Input::Prioritise { run, priority } => self.prioritise(&run, priority, now),
             Input::RunnerUp(hello) => self.runner_up(hello, now),
             Input::RunnerOutdated { runner, version } => {
                 if let Some(r) = self.runners.get_mut(&runner).filter(|r| !r.online) {
@@ -188,8 +189,10 @@ impl State {
     /// Where the run would start now, or `None` and why it would not.
     pub fn why(&self, submit: &Submit, now: Now) -> (Option<String>, String) {
         let mut queue = self.queue(now);
-        queue.push(queued("this run", submit, Duration::ZERO));
-        match decide(&queue, &self.views(), &self.active()).pop() {
+        let this = "this run";
+        queue.push(queued(this, submit, Duration::ZERO));
+        let decided = decide(&queue, &self.views(), &self.active());
+        match decided.into_iter().find(|(run, _)| run == this) {
             Some((_, Outcome::Assign { runner, weight })) => {
                 let reason = format!("{runner}: can start now with {weight} slots");
                 (Some(runner), reason)
@@ -263,6 +266,20 @@ impl State {
             }
             _ => {}
         }
+    }
+
+    fn prioritise(&mut self, run: &str, priority: i32, now: Now) {
+        let Some(i) = self.find(run) else { return };
+        let record = &mut self.runs[i].record;
+        if record.state != RunState::Queued || record.submit.task.priority == priority {
+            return;
+        }
+        record.submit.task.priority = priority;
+        self.effects.push(Effect::Persist(run.into()));
+        // At once, however short ago the last reason was announced. A new one follows
+        // when it is due.
+        let event = self.runs[i].event();
+        self.emit(EventBody::RunQueued(event), now);
     }
 
     fn runner_up(&mut self, hello: RunnerHello, now: Now) {
@@ -682,7 +699,7 @@ impl State {
             .filter(|&i| self.runs[i].is_active_on(runner))
     }
 
-    /// The runs to decide about, from the oldest.
+    /// The runs to decide about, from the oldest, whatever their priorities.
     fn queue(&self, now: Now) -> Vec<Queued> {
         self.runs
             .iter()

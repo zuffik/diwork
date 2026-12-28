@@ -276,6 +276,7 @@ weight_on = { mac = 4 }
 needs = ["xcode"]
 prefer = ["mac"]
 locks = ["simulator"]
+priority = 10
 timeout = "90m"
 keep_children = false
 outputs = ["build/app"]
@@ -306,10 +307,32 @@ At the top:
 | `weight_on` | table of whole numbers, at least 1 | empty | Another weight on machines with these names |
 | `needs` | list of strings | `[]` | `capabilities` that the machine must have. A command that no machine can take is refused |
 | `locks` | list of strings | `[]` | Two runs with a lock of the same name never run at the same time, whatever their directories. A [program outside of diwork](#locks-of-programs) can hold one as well |
+| `priority` | whole number, may be negative | `0` | Its place in the queue, see [below](#priority) |
 | `timeout` | string: a number and `s`, `m` or `h` | `"60m"` | The run is ended when the command has run for this long. Waiting does not count |
 | `keep_children` | true or false | `false` | false: processes that the command leaves behind are ended with it. true: they go on, and count as programs outside of diwork |
 | `prefer` | list of strings | `[]` | Names of machines to choose before others. Makes no difference with one machine |
 | `outputs` | list of paths inside of the directory | `[]` | Planned for several machines: what is copied back. No effect yet |
+
+### Priority
+
+Waiting runs with a higher `priority` start first. Among equals the oldest is first.
+
+- A run that waits only for slots keeps those that become free, and smaller runs with a
+  **lower** priority do not start in the meantime. It does not matter how long it has waited.
+- Nothing changes among runs of the same priority: a smaller one may start before a larger
+  one, until the larger one has waited for 5 minutes. Then the slots are held for it. Both
+  rules work side by side.
+- No slots are held for a run that waits for something else as well, such as a lock or a
+  program with `block_from`, or if the programs outside of diwork leave too little room for
+  it.
+- What already runs is neither ended nor slowed down. `--force` starts a run whatever is
+  held for others.
+- As long as runs with a higher priority keep coming, one with a lower priority may never
+  start.
+
+`diwork priority <run> <N>` changes a run that waits, at once. `diwork status` lists the
+waiting runs in the order of the queue, and shows a priority that is not 0. The `priority`
+in `runner.toml` is something else: it is about machines.
 
 ### Copy
 
@@ -367,7 +390,7 @@ kind = "build"
 `weight` nor `locks` come from `config.toml`. `make docs` takes 6 slots and has the lock.
 
 Options win over the task, each for its own setting: `--kind`, `--weight`, `--needs`,
-`--lock` and `--timeout` replace what the task says about it. `--weight` also replaces
+`--lock`, `--priority` and `--timeout` replace what the task says about it. `--weight` also replaces
 `weight_on`. Note that `--kind` does not change a `weight` that the task has.
 
 `match` must fit the whole command as you wrote it:
@@ -449,7 +472,8 @@ diwork: running inside r-91bc02aa, no slots of its own
   inner command twice, because the inner `diwork` passes it on as well.
 - `diwork status` and `diwork logs` show only the outer run, whose output has everything.
 - `--detach` puts the command into the queue as usual. Do not wait for it inside of the
-  outer run. `--max-wait` has no effect inside, as nothing waits.
+  outer run. `--max-wait` and a priority have no effect inside, as nothing
+  waits.
 - `--why` says what would happen.
 - The id of a run that has ended is ignored. Processes that were kept with
   `keep_children` still have it.

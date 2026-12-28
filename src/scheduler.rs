@@ -92,8 +92,9 @@ pub fn guard(r: &RunnerView) -> Option<&'static str> {
     }
 }
 
-/// Decides about every run of `queue`, which is ordered from the oldest.
-/// Each decision counts with the assignments made before it.
+/// Decides about every run of `queue`, which is ordered from the oldest. Those with
+/// the highest priority come first, also in what is returned. Each decision counts with
+/// the assignments made before it.
 pub fn decide(
     queue: &[Queued],
     runners: &[RunnerView],
@@ -102,10 +103,13 @@ pub fn decide(
     let mut plan = Plan {
         runners: runners.to_vec(),
         active: active.to_vec(),
-        held: None,
+        holds: Vec::new(),
     };
+    let mut queue: Vec<&Queued> = queue.iter().collect();
+    // Stable, so the oldest stay first among equals.
+    queue.sort_by_key(|q| Reverse(q.task.priority));
     queue
-        .iter()
+        .into_iter()
         .map(|q| (q.run.clone(), plan.place(q)))
         .collect()
 }
@@ -114,14 +118,24 @@ pub fn decide(
 struct Plan {
     runners: Vec<RunnerView>,
     active: Vec<Active>,
-    held: Option<Held>,
+    holds: Vec<Hold>,
 }
 
 /// Free slots kept for a run that waits for more of them. As the run does not
-/// fit yet, nothing is left on that runner for younger ones.
-struct Held {
+/// fit yet, nothing is left on that runner for those it is held against.
+struct Hold {
     runner: String,
     run: RunId,
+    priority: i32,
+    /// The run has waited for long, so its slots are held against its equals too.
+    /// Otherwise only against lower priorities.
+    against_equals: bool,
+}
+
+impl Hold {
+    fn keeps_out(&self, priority: i32) -> bool {
+        priority < self.priority || self.against_equals && priority == self.priority
+    }
 }
 
 /// Why a run cannot start on a runner now.
@@ -219,20 +233,37 @@ impl Plan {
                 .filter_map(|(_, o)| o.as_ref())
                 .map(|o| o.reason().to_string()),
         );
-        if self.held.is_none() && q.waited >= HOLD_AFTER {
-            // Where other programs leave too little room, no finished run
-            // would help, so holding slots would only stop everyone else.
-            let lacks_only_slots = checked
-                .iter()
-                .filter(|(_, o)| matches!(o, Some(Obstacle::Slots(_))))
-                .map(|(r, _)| *r)
-                .filter(|r| external_slots(r).saturating_add(weight_on(q, r)) <= r.slots);
-            self.held = self.best(q, lacks_only_slots).map(|r| Held {
-                runner: r.name.clone(),
-                run: q.run.clone(),
-            });
-        }
+        // Where other programs leave too little room, no finished run
+        // would help, so holding slots would only stop everyone else.
+        let lacks_only_slots = checked
+            .iter()
+            .filter(|(_, o)| matches!(o, Some(Obstacle::Slots(_))))
+            .map(|(r, _)| *r)
+            .filter(|r| external_slots(r).saturating_add(weight_on(q, r)) <= r.slots);
+        let hold = self.hold(q, lacks_only_slots);
+        self.holds.extend(hold);
         Outcome::Wait { reason }
+    }
+
+    /// What to hold for `q`, which lacks nothing but slots on these runners.
+    fn hold<'a>(&self, q: &Queued, runners: impl Iterator<Item = &'a RunnerView>) -> Option<Hold> {
+        let priority = q.task.priority;
+        // Only for the oldest one of each priority, or nobody could overtake any more.
+        let mut others = self.holds.iter();
+        let against_equals =
+            q.waited >= HOLD_AFTER && !others.any(|h| h.against_equals && h.priority == priority);
+        // Nothing is gained where everybody it would keep out is kept out already. As
+        // nobody after it has a higher priority, any hold there does for the lower ones.
+        let is_open = |r: &&RunnerView| {
+            let mut there = self.holds.iter().filter(|h| h.runner == r.name);
+            !there.any(|h| !against_equals || h.keeps_out(priority))
+        };
+        self.best(q, runners.filter(is_open)).map(|r| Hold {
+            runner: r.name.clone(),
+            run: q.run.clone(),
+            priority,
+            against_equals,
+        })
     }
 
     /// The first reason in the order of what the user can do about it.
@@ -279,13 +310,10 @@ impl Plan {
             let reason = format!("{name}: {free} of {weight} slots free");
             return Some(Obstacle::Slots(reason));
         }
-        match &self.held {
-            Some(held) if held.runner == *name => Some(Obstacle::Slots(format!(
-                "{name}: free slots are held for {}",
-                held.run
-            ))),
-            _ => None,
-        }
+        let mut holds = self.holds.iter().filter(|h| h.runner == *name);
+        let hold = holds.find(|h| h.keeps_out(q.task.priority))?;
+        let reason = format!("{name}: free slots are held for {}", hold.run);
+        Some(Obstacle::Slots(reason))
     }
 
     /// The most suitable of `runners` for `q`.
@@ -421,6 +449,7 @@ mod tests {
                 prefer: Vec::new(),
                 on: None,
                 locks: Vec::new(),
+                priority: 0,
                 timeout: Duration::from_secs(60),
                 keep_children: false,
                 described: true,
@@ -458,11 +487,17 @@ mod tests {
         }
     }
 
-    /// Outcomes as text: `mac/4`, `wait: ...` or `reject: ...`.
+    fn prio(priority: i32, q: Queued) -> Queued {
+        task(q, |t| t.priority = priority)
+    }
+
+    /// Outcomes as text: `mac/4`, `wait: ...` or `reject: ...`. In the order of `queue`,
+    /// not of the decisions.
     fn outcomes(queue: &[Queued], runners: &[RunnerView], active: &[Active]) -> Vec<String> {
-        let decided = decide(queue, runners, active);
-        let ids: Vec<_> = decided.iter().map(|(run, _)| run).collect();
-        assert_eq!(ids, queue.iter().map(|q| &q.run).collect::<Vec<_>>());
+        let mut decided = decide(queue, runners, active);
+        assert_eq!(decided.len(), queue.len());
+        let place = |id: &RunId| queue.iter().position(|q| q.run == *id).unwrap();
+        decided.sort_by_key(|(run, _)| place(run));
         decided
             .into_iter()
             .map(|(_, outcome)| match outcome {
@@ -785,6 +820,114 @@ mod tests {
                 "wait: mac: lock port held by a; box: lock port held by b"
             ]
         );
+    }
+
+    #[test]
+    fn the_highest_priority_is_first_and_then_the_oldest() {
+        let queue = [
+            prio(-1, run("a", 1)),
+            run("b", 1),
+            prio(10, run("c", 1)),
+            run("d", 1),
+            prio(10, run("e", 1)),
+        ];
+        let decided = decide(&queue, &[mac(3)], &[]);
+        let ids: Vec<_> = decided.iter().map(|(run, _)| run.as_str()).collect();
+        assert_eq!(ids, ["c", "e", "b", "d", "a"]);
+        let full = "wait: mac: 0 of 1 slots free";
+        let expected = [full, "mac/1", "mac/1", full, "mac/1"];
+        assert_eq!(outcomes(&queue, &[mac(3)], &[]), expected);
+    }
+
+    #[test]
+    fn slots_are_held_at_once_but_only_against_lower_priorities() {
+        let queue = [
+            prio(10, run("build", 6)),
+            run("low", 1),
+            prio(10, run("equal", 1)),
+            prio(11, run("high", 1)),
+        ];
+        let busy = [active("x", "mac", 4)];
+        let expected = [
+            "wait: mac: 3 of 6 slots free",
+            "wait: mac: free slots are held for build",
+            "mac/1",
+            "mac/1",
+        ];
+        assert_eq!(outcomes(&queue, &[mac(8)], &busy), expected);
+        // 0 is nothing special.
+        let queue = [run("build", 6), prio(-1, run("low", 1)), run("equal", 1)];
+        let expected = [
+            "wait: mac: 4 of 6 slots free",
+            "wait: mac: free slots are held for build",
+            "mac/1",
+        ];
+        assert_eq!(outcomes(&queue, &[mac(8)], &busy), expected);
+    }
+
+    #[test]
+    fn equals_may_overtake_until_five_minutes_at_any_priority() {
+        let busy = [active("x", "mac", 4)];
+        let next = |seconds| {
+            let build = waited(seconds, prio(10, run("build", 6)));
+            let queue = [build, prio(10, run("equal", 1))];
+            outcomes(&queue, &[mac(8)], &busy).pop().unwrap()
+        };
+        assert_eq!(next(299), "mac/1");
+        assert_eq!(next(300), "wait: mac: free slots are held for build");
+    }
+
+    #[test]
+    fn a_hold_for_a_priority_and_one_for_a_long_wait_do_not_prevent_each_other() {
+        let runners = [mac(8), runner("box", 8)];
+        let busy = [active("x", "mac", 1), active("y", "box", 1)];
+        let queue = |seconds| {
+            [
+                waited(360, run("old", 8)),
+                waited(seconds, prio(10, run("urgent", 8))),
+                run("low", 1),
+                prio(10, run("equal", 1)),
+            ]
+        };
+        // Each has a runner of its own, and `equal` gets past the one for `urgent`.
+        let low = "wait: mac: free slots are held for urgent; box: free slots are held for old";
+        let decided = outcomes(&queue(60), &runners, &busy);
+        assert_eq!(decided[2..], [low, "mac/1"]);
+        // The same when both have waited for long.
+        let decided = outcomes(&queue(360), &runners, &busy);
+        assert_eq!(decided[2..], [low, "box/1"]);
+        // With one runner, what is held for the higher one holds for all below it.
+        let decided = outcomes(&queue(60), &runners[..1], &busy);
+        let low = "wait: mac: free slots are held for urgent";
+        assert_eq!(decided[2..], [low, "mac/1"]);
+        // And when that one has got what it needs, the other rule is still there.
+        let mut queue = queue(60);
+        queue[1].task.weight = 2;
+        let decided = outcomes(&queue, &runners[..1], &busy);
+        let low = "wait: mac: free slots are held for old";
+        assert_eq!(decided[1..], ["mac/2", low, "mac/1"]);
+    }
+
+    #[test]
+    fn a_priority_holds_nothing_where_free_slots_would_not_help() {
+        // Something else is missing.
+        let queue = [prio(10, run("build", 5)), run("low", 1)];
+        let busy = [active("x", "mac", 4)];
+        let waits = "wait: mac: waiting for editor to close";
+        let decided = outcomes(&queue, &[mac_with_editor()], &busy);
+        assert_eq!(decided, [waits, "mac/1"]);
+        let queue = [prio(10, with_lock("build", 6)), run("low", 1)];
+        let waits = "wait: mac: lock port held by server";
+        let decided = outcomes(&queue, &[mac_with_server()], &busy);
+        assert_eq!(decided, [waits, "mac/1"]);
+        // Programs outside of diwork alone leave too little room.
+        let crowded = RunnerView {
+            external: vec![external("game", 3, None)],
+            ..mac(8)
+        };
+        let queue = [prio(10, run("build", 6)), run("low", 1)];
+        let decided = outcomes(&queue, &[crowded], &[]);
+        assert_eq!(decided, ["wait: mac: 5 of 6 slots free", "mac/1"]);
     }
 
     #[test]

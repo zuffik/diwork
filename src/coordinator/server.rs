@@ -24,7 +24,8 @@ use super::store::Store;
 use crate::config::Kind;
 use crate::paths;
 use crate::proto::{
-    API, ClientRequest, FromRunner, RUNNER_PROTOCOL, Request, Response, RunnerHello, Submit,
+    API, ClientRequest, FromRunner, RUNNER_PROTOCOL, Request, Response, RunState, RunnerHello,
+    Submit,
 };
 use crate::version::version;
 use crate::wire::{Lines, WireError, send};
@@ -190,6 +191,19 @@ async fn converse(conn: &Conn, lines: &mut Reader, w: &mut OwnedWriteHalf) -> io
                 Ok(false) => error("run_ended", format!("{run} has already ended")),
                 Err(why) => missing(&run, why),
             },
+            Request::Priority { run, priority } => {
+                match core.prioritise(&run, priority).map_err(closed)? {
+                    Ok(RunState::Queued) => Response::Ok,
+                    Ok(state) if state.is_over() => {
+                        error("run_ended", format!("{run} has already ended"))
+                    }
+                    Ok(_) => {
+                        let why = "no longer waits, so its priority cannot change";
+                        error("not_waiting", format!("{run} {why}"))
+                    }
+                    Err(why) => missing(&run, why),
+                }
+            }
             Request::Drain { runner, on } => {
                 let message = format!("there is no runner {runner}");
                 match core.drain(runner, on).map_err(closed)? {

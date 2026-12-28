@@ -196,6 +196,32 @@ fn the_lock_of_a_program_keeps_out_who_needs_it_even_with_force() {
 }
 
 #[test]
+fn small_runs_do_not_overtake_one_with_a_higher_priority() {
+    let place = Place::running();
+    let first = place.client(["--weight", "6", "work", WAIT_FOR_GO]);
+    place.until_state("running");
+    let urgent = ["--priority", "10", "--weight", "4"];
+    let big = place.client(urgent.iter().chain(&["config", "echo big"]));
+    big.until_err("diwork: waiting: box: 2 of 4 slots free\n");
+    let mut small = place.client(["home", "echo small"]);
+    small.until_err("diwork: waiting: box: free slots are held for r-");
+    let why = |priority: &str| {
+        let args = ["--why", "--priority", priority, "state", "true"];
+        place.client(args).end().out().to_string()
+    };
+    assert!(why("9").starts_with("would not start now\n"));
+    assert!(why("10").starts_with("would start on box\n"));
+    // An equal one may.
+    let equal = place.client(["--priority=10", "state", "echo equal"]).end();
+    assert_eq!((equal.code, equal.out()), (Some(0), "equal\n"));
+    assert!(small.is_running());
+    place.go();
+    assert_eq!(first.end().code, Some(0));
+    assert_eq!(big.end().out(), "big\n");
+    assert_eq!(small.end().out(), "small\n");
+}
+
+#[test]
 fn symlinked_directory_shares_the_lock_with_the_real_one() {
     let place = Place::running();
     std::os::unix::fs::symlink(place.path("work"), place.path("link")).unwrap();

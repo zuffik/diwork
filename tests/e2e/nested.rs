@@ -41,6 +41,19 @@ fn a_nested_call_runs_inside_the_outer_run() {
 }
 
 #[test]
+fn a_nested_call_takes_part_in_no_queue_whatever_its_priority() {
+    let place = Place::running();
+    let script = "until [ -e go ]; do sleep 0.05; done; \"$diwork\" --priority -5 . 'echo in'";
+    let outer = outer(&place, &["--weight", "8"], script);
+    place.until_state("running");
+    let urgent = place.client(["--priority", "10", "config", "echo urgent"]);
+    urgent.until_err("diwork: waiting: ");
+    place.go();
+    assert_eq!(outer.end().out(), "in\n");
+    assert_eq!(urgent.end().out(), "urgent\n");
+}
+
+#[test]
 fn several_levels_work_and_pass_every_byte() {
     let place = Place::running();
     let bytes: Vec<u8> = (0..3_000_001u32).map(|i| (i * 7 + i / 251) as u8).collect();

@@ -68,6 +68,8 @@ pub struct Overrides {
     pub needs: Vec<String>,
     pub on: Option<String>,
     pub locks: Vec<String>,
+    #[serde(default)]
+    pub priority: Option<i32>,
     pub timeout: Option<Duration>,
 }
 
@@ -87,6 +89,9 @@ pub struct TaskSpec {
     pub on: Option<String>,
     #[serde(default)]
     pub locks: Vec<String>,
+    /// Place in the queue: higher ones come first. Left out when 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub priority: i32,
     /// `timeout_s` on the wire: whole seconds, rounded up.
     #[serde(rename = "timeout_s", with = "whole_seconds")]
     pub timeout: Duration,
@@ -94,6 +99,10 @@ pub struct TaskSpec {
     pub keep_children: bool,
     /// An undescribed command may only run on the machine it came from.
     pub described: bool,
+}
+
+fn is_zero(n: &i32) -> bool {
+    *n == 0
 }
 
 mod whole_seconds {
@@ -148,6 +157,8 @@ struct TaskFile {
     prefer: Vec<String>,
     #[serde(default)]
     locks: Vec<String>,
+    #[serde(default)]
+    priority: i32,
     timeout: Option<String>,
     #[serde(default)]
     keep_children: bool,
@@ -249,6 +260,7 @@ pub fn resolve(
         prefer: file.map(|f| f.prefer.clone()).unwrap_or_default(),
         on: o.on.clone(),
         locks,
+        priority: o.priority.or(file.map(|f| f.priority)).unwrap_or(0),
         timeout: o
             .timeout
             .or(task.and_then(|t| t.timeout))
@@ -415,6 +427,7 @@ mod tests {
         assert_eq!(t.timeout, Duration::from_secs(3600));
         assert!(!t.keep_children);
         assert!(t.needs.is_empty() && t.locks.is_empty() && t.prefer.is_empty());
+        assert_eq!(t.priority, 0);
     }
 
     #[test]
@@ -466,6 +479,7 @@ mod tests {
             needs = ["xcode"]
             prefer = ["big"]
             locks = ["simulator"]
+            priority = -5
             timeout = "90m"
             keep_children = true
             outputs = ["app/build"]
@@ -486,6 +500,7 @@ mod tests {
                 prefer: vec!["big".into()],
                 on: None,
                 locks: vec!["simulator".into()],
+                priority: -5,
                 timeout: Duration::from_secs(90 * 60),
                 keep_children: true,
                 described: true,
@@ -496,7 +511,7 @@ mod tests {
     #[test]
     fn flags_replace_what_the_task_says() {
         let f = Fixture::new().project_file(
-            "[tasks.t]\nmatch = \"make\"\nkind = \"test\"\nweight_on = { small = 4 }\nneeds = [\"a\"]\nlocks = [\"x\"]\ntimeout = \"2h\"\n",
+            "[tasks.t]\nmatch = \"make\"\nkind = \"test\"\nweight_on = { small = 4 }\nneeds = [\"a\"]\nlocks = [\"x\"]\npriority = 7\ntimeout = \"2h\"\n",
         );
         let o = Overrides {
             kind: Some(Kind::Build),
@@ -504,6 +519,7 @@ mod tests {
             needs: vec!["b".into()],
             on: Some("big".into()),
             locks: vec!["y".into()],
+            priority: Some(0),
             timeout: Some(Duration::from_secs(5)),
             ..Overrides::default()
         };
@@ -513,6 +529,8 @@ mod tests {
         assert_eq!(t.needs, BTreeSet::from(["b".into()]));
         assert_eq!(t.on.as_deref(), Some("big"));
         assert_eq!(t.locks, ["y"]);
+        assert_eq!(t.priority, 0);
+        assert_eq!(f.plain("make").priority, 7);
         assert_eq!(t.timeout, Duration::from_secs(5));
     }
 

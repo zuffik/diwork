@@ -14,8 +14,8 @@ use super::model::{Effect, Input, Nested, Now, Timing};
 use super::state::State;
 use super::store::{Damaged, Store};
 use crate::proto::{
-    Event, EventBody, FinishedRun, FromRunner, LogRecord, RunEvent, RunId, RunInfo, RunnerEvent,
-    RunnerHello, RunnerOnline, Snapshot, Submit, ToRunner,
+    Event, EventBody, FinishedRun, FromRunner, LogRecord, RunEvent, RunId, RunInfo, RunState,
+    RunnerEvent, RunnerHello, RunnerOnline, Snapshot, Submit, ToRunner,
 };
 
 /// Events kept for `since`.
@@ -361,6 +361,21 @@ impl Core {
             inner.apply(Input::Cancel(run.into()))?;
         }
         Ok(going)
+    }
+
+    /// Changes the priority if the run is waiting. Returns the state it was in.
+    pub fn prioritise(
+        &self,
+        run: &str,
+        priority: i32,
+    ) -> Result<Result<RunState, Missing>, Stopped> {
+        let mut inner = self.lock()?;
+        let state = inner.info(run)?.map(|(info, _)| info.state);
+        if state == Ok(RunState::Queued) {
+            let run = run.into();
+            inner.apply(Input::Prioritise { run, priority })?;
+        }
+        Ok(state)
     }
 
     /// Counts a directory as used by a command inside of `run`, or with `why` only says

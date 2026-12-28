@@ -27,6 +27,7 @@ usage: diwork [options] <dir> \"command\"
   --needs A,B        what the runner must have
   --on RUNNER        run only there
   --lock NAME        never at the same time as others with this lock
+  --priority N       its place in the queue, higher ones start first (0)
   --timeout TIME     end it after this long, like 90s, 30m or 2h (60m)
   --max-wait TIME    give up when it has not started within this time
   --detach           print the id of the run and do not wait for it
@@ -38,6 +39,7 @@ diwork events [--json]       what happens, as it happens
 diwork logs [-f] <run>       the output of a run, with -f up to its end
 diwork wait <run>            wait for the end of a run and take its exit code
 diwork cancel <run>          end a run
+diwork priority <run> <N>    move a waiting run in the queue, higher ones start first
 diwork runner list           the machines that run commands
 diwork runner drain <name>   start nothing new there, until: runner resume <name>
 
@@ -83,6 +85,10 @@ enum Action {
     },
     Cancel {
         run: String,
+    },
+    Prioritise {
+        run: String,
+        priority: i32,
     },
     Wait {
         run: String,
@@ -145,6 +151,11 @@ pub fn main() -> ! {
             until_done(client::existing::logs(run, follow, client::socket()?))
         }
         Action::Cancel { run } => until_done(client::existing::cancel(run, client::socket()?)),
+        Action::Prioritise { run, priority } => until_done(client::existing::prioritise(
+            run,
+            priority,
+            client::socket()?,
+        )),
         Action::Wait { run } => until_done(client::existing::wait(run, client::socket()?)),
         Action::Runners => until_done(client::status::runners(&client::socket()?)),
         Action::Drain { runner, on } => {
@@ -189,6 +200,7 @@ fn parse(args: Vec<OsString>) -> anyhow::Result<Action> {
         Some("events") => "diwork events [--json]",
         Some("logs") => "diwork logs [-f] <run>",
         Some("cancel") => "diwork cancel <run>",
+        Some("priority") => "diwork priority <run> <N>, with a whole number",
         Some("wait") => "diwork wait <run>",
         Some("coordinator") => "diwork coordinator install [--force] or uninstall [--force]",
         Some("runner") => {
@@ -227,6 +239,10 @@ fn parse_command(args: &[&str]) -> Option<Action> {
             follow: false,
         },
         ["cancel", run] => Action::Cancel { run: name(run)? },
+        ["priority", run, priority] => Action::Prioritise {
+            run: name(run)?,
+            priority: priority.parse().ok()?,
+        },
         ["wait", run] => Action::Wait { run: name(run)? },
         ["runner", "list"] => Action::Runners,
         ["runner", "drain", runner] => Action::Drain {
@@ -333,6 +349,10 @@ fn parse_run(mut args: impl Iterator<Item = OsString>) -> anyhow::Result<Action>
             }
             "--on" => o.on = Some(value()?),
             "--lock" => o.locks.push(value()?),
+            "--priority" => {
+                let priority = value()?.parse().ok();
+                o.priority = Some(priority.context("--priority must be a whole number")?);
+            }
             "--timeout" => o.timeout = Some(duration(name, &value()?)?),
             "--max-wait" => run.max_wait = Some(duration(name, &value()?)?),
             "--output" | "--env" => {
@@ -418,6 +438,8 @@ mod tests {
             "--lock",
             "x",
             "--lock=y",
+            "--priority",
+            "-5",
             "--timeout",
             "30m",
             "--max-wait",
@@ -438,6 +460,7 @@ mod tests {
                 needs: vec!["a".into(), "b".into(), "c".into()],
                 on: Some("box".into()),
                 locks: vec!["x".into(), "y".into()],
+                priority: Some(-5),
                 timeout: Some(Duration::from_secs(30 * 60)),
             },
             max_wait: Some(Duration::from_secs(2 * 60 * 60)),
@@ -453,6 +476,8 @@ mod tests {
         for (args, message) in [
             (vec!["--kind", "x"], "--kind must be"),
             (vec!["--weight", "many"], "--weight must be"),
+            (vec!["--priority", "high"], "--priority must be"),
+            (vec!["--priority=1.5"], "--priority must be"),
             (vec!["--timeout", "5"], "--timeout: `5` is not a duration"),
             (vec!["--lock"], "--lock needs a value"),
             (vec!["--id", "--detach"], "--id needs a value, not --detach"),

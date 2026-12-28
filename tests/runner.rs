@@ -156,6 +156,7 @@ impl Place {
                 prefer: Vec::new(),
                 on: None,
                 locks: Vec::new(),
+                priority: 0,
                 timeout: Duration::from_secs(600),
                 keep_children: false,
                 described: true,

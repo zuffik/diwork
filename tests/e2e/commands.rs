@@ -246,6 +246,35 @@ fn cancel_of_an_unknown_run_is_125() {
 }
 
 #[test]
+fn priority_moves_a_waiting_run_and_refuses_any_other() {
+    let place = Place::running();
+    let priority = |run: &str, n: &str| place.client(["priority", run, n]).end();
+    let active = detached(&place, WAIT_FOR_GO);
+    place.until_state("running");
+    let first = detached(&place, "echo first >>order");
+    let second = detached(&place, "echo second >>order");
+    quiet(&priority(&second[..6], "10"));
+    quiet(&priority(&first, "-1"));
+    let status = place.client(["status"]).end();
+    let waiting: Vec<_> = status.out().lines().skip(1).collect();
+    assert_eq!(waiting.len(), 2);
+    assert!(waiting[0].contains(" · priority 10 · directory in use"));
+    assert!(waiting[1].contains(" · priority -1 · directory in use"));
+    priority(&active, "1").failed_with("no longer waits");
+    place.go();
+    for run in [&active, &first, &second] {
+        assert_eq!(place.client(["wait", run]).end().code, Some(0));
+    }
+    let order = std::fs::read_to_string(place.work("order")).unwrap();
+    assert_eq!(order, "second\nfirst\n");
+    priority(&active, "1").failed_with("has already ended");
+    priority("r-00000000", "1").failed_with("there is no run r-00000000");
+    let old = r#"{"type":"error","code":"bad_request","message":"not a request"}"#;
+    let ended = answered(&place, &["priority", "r-00000000", "1"], old);
+    ended.failed_with("the coordinator is older than this diwork");
+}
+
+#[test]
 fn the_beginning_of_an_id_is_enough_when_only_one_run_has_it() {
     let place = Place::running();
     let run = detached(&place, "exec sleep 100");
@@ -457,6 +486,8 @@ fn wrong_arguments_of_a_command_show_how_it_is_used() {
         (&["logs"], "logs [-f] <run>"),
         (&["logs", "-x"], "logs [-f] <run>"),
         (&["cancel"], "cancel <run>"),
+        (&["priority", "r-0"], "priority <run> <N>"),
+        (&["priority", "r-0", "high"], "priority <run> <N>"),
         (&["wait", "a", "b"], "wait <run>"),
         (&["runner"], "runner list"),
         (&["runner", "drain"], "drain <name>"),

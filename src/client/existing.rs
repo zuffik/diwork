@@ -27,6 +27,18 @@ pub async fn cancel(run: String, socket: PathBuf) -> anyhow::Result<i32> {
     }
 }
 
+/// Moves a waiting run in the queue.
+pub async fn prioritise(run: String, priority: i32, socket: PathBuf) -> anyhow::Result<i32> {
+    let (mut conn, run) = open(run, &socket).await?;
+    match conn.ask(Request::Priority { run, priority }).await? {
+        Response::Ok => Ok(0),
+        Response::Error { code, .. } if code == "bad_request" => {
+            bail!("the coordinator is older than this diwork and must be restarted first")
+        }
+        other => bail!(refusal(other)),
+    }
+}
+
 /// Prints the output there is, or with `follow` all of it up to the end.
 pub async fn logs(run: String, follow: bool, socket: PathBuf) -> anyhow::Result<i32> {
     let (mut conn, run) = open(run, &socket).await?;

@@ -118,6 +118,7 @@ diwork --detach . "make"            # prints the id of the run and returns
 diwork status                       # what runs, and why something waits
 diwork logs -f r-91bc               # the output of a run
 diwork cancel r-91bc
+diwork priority r-91bc 10           # moves a waiting run ahead of the others
 diwork --version                    # the version of this program
 ```
 
@@ -164,6 +165,8 @@ kind = "test"
   `diwork.toml` can change that.
 - A run starts when enough slots are free. Smaller runs may overtake a larger one. When
   the larger one has waited for 5 minutes only for slots, they are held for it.
+- Runs with a higher `--priority` start first. While one waits only for slots, smaller runs
+  with a lower priority do not overtake it. `diwork priority` changes a run that waits.
 - There is one run at a time in a directory.
 - Runs that need the same lock never run at the same time. A program that you start without
   diwork can hold a lock too, for example so that there is only one emulator on the machine.

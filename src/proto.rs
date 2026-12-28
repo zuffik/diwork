@@ -86,6 +86,11 @@ pub enum Request {
     Cancel {
         run: RunId,
     },
+    /// Changes the place of a waiting run in the queue.
+    Priority {
+        run: RunId,
+        priority: i32,
+    },
     Drain {
         runner: String,
         on: bool,
@@ -120,8 +125,8 @@ pub enum Request {
     RunnerHello(RunnerHello),
 }
 
-fn is_zero(n: &u64) -> bool {
-    *n == 0
+fn is_zero<T: Default + PartialEq>(n: &T) -> bool {
+    *n == T::default()
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -209,6 +214,9 @@ pub struct RunInfo {
     /// What it holds while it is active. Left out when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub locks: Vec<String>,
+    /// Higher ones leave the queue first. Left out when 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub priority: i32,
     /// RFC 3339 in UTC, like every time here.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub submitted_at: String,
@@ -323,6 +331,8 @@ pub struct RunEvent {
     pub weight: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub locks: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub priority: i32,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub submitted_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -584,6 +594,7 @@ mod tests {
                 prefer: vec!["box".into()],
                 on: None,
                 locks: vec!["port".into()],
+                priority: -3,
                 timeout: Duration::from_secs(60),
                 keep_children: false,
                 described: true,
@@ -626,6 +637,7 @@ mod tests {
             runner_offline: false,
             weight: 4,
             locks: Vec::new(),
+            priority: 0,
             submitted_at: String::new(),
             started_at: Some("2026-01-01T17:35:50Z".into()),
             waiting_for: None,
@@ -647,6 +659,7 @@ mod tests {
             runner: Some("box".into()),
             weight: 4,
             locks: Vec::new(),
+            priority: 0,
             exit_code: Some(0),
             duration_s: Some(253.1),
             waiting_for: None,
@@ -901,6 +914,7 @@ mod tests {
                 prefer: Vec::new(),
                 on: None,
                 locks: Vec::new(),
+                priority: 0,
                 keep_children: false,
                 ..sent.task
             },
@@ -955,6 +969,10 @@ mod tests {
                 follow: true,
             },
             Request::Cancel { run: "r-1".into() },
+            Request::Priority {
+                run: "r-1".into(),
+                priority: -1,
+            },
             Request::Drain {
                 runner: "box".into(),
                 on: true,
@@ -1103,6 +1121,31 @@ mod tests {
         }))
         .unwrap();
         assert!(rule.locks.is_empty());
+    }
+
+    #[test]
+    fn a_priority_of_0_is_left_out_and_one_that_is_not_there_is_0() {
+        // This is how the first versions sent and stored it.
+        let mut submit = submit();
+        submit.task.priority = 0;
+        let value = serde_json::to_value(&submit).unwrap();
+        assert!(value["task"].get("priority").is_none(), "{value}");
+        let back: Submit = serde_json::from_value(value).unwrap();
+        assert_eq!(back.task.priority, 0);
+        for (priority, expected) in [(0, None), (-2, Some(json!(-2)))] {
+            let info = RunInfo {
+                priority,
+                ..run_info()
+            };
+            let event = RunEvent {
+                priority,
+                ..run_event()
+            };
+            let info = serde_json::to_value(info).unwrap();
+            let event = serde_json::to_value(event).unwrap();
+            assert_eq!(info.get("priority"), expected.as_ref());
+            assert_eq!(event.get("priority"), expected.as_ref());
+        }
     }
 
     #[test]

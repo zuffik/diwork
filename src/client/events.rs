@@ -9,7 +9,7 @@ use serde_json::Value;
 use tokio::time::{Instant, sleep};
 
 use super::print::{stdout_closed, to_stdout};
-use super::status::{DOT, duration, plain, task};
+use super::status::{DOT, duration, plain, priority, task};
 use super::{Conn, QUIET, RETRY, compare_versions, refusal, say};
 use crate::proto::{Event, EventBody, ExternalEvent, Request, RunEvent, Snapshot};
 
@@ -118,6 +118,7 @@ fn run(e: &RunEvent) -> String {
     };
     let task = task(&e.project, &e.id, &e.kind, &e.weight.to_string());
     let parts = [
+        priority(e.priority),
         e.runner.clone(),
         end,
         e.reason.clone(),
@@ -163,6 +164,11 @@ mod tests {
                 "run.queued",
                 json!({"waiting_for": "mac: load is too high"}),
                 format!("run.queued        {r} · mac: load is too high"),
+            ),
+            (
+                "run.queued",
+                json!({"priority": -2, "waiting_for": "mac: load is too high"}),
+                format!("run.queued        {r} · priority -2 · mac: load is too high"),
             ),
             (
                 "run.finished",

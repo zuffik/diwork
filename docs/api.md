@@ -12,7 +12,7 @@ client in about a hundred lines.
 - [The state: `status`](#the-state-status)
 - [Events: `subscribe`](#events-subscribe)
 - [Output: `logs`](#output-logs)
-- [Running commands: `submit`, `why`, `attach`, `cancel`, `nest`,
+- [Running commands: `submit`, `why`, `attach`, `cancel`, `priority`, `nest`,
   `nest_end`](#running-commands)
 - [Runners: `drain`, `hold`](#runners-drain-and-hold)
 - [Errors](#errors)
@@ -116,7 +116,9 @@ snapshot.
 | `external` | programs outside of diwork that take slots now: `name`, `slots`, `block_from`, the weight from which runs do not start beside it, and `locks`, which it holds against runs that need them. The last two are left out when there are none |
 
 `runs` has the runs that wait (oldest first), the active ones, and those that have
-ended within the last minute, in the order they were submitted:
+ended within the last minute, in the order they were submitted. To show the queue, sort
+those with the state `queued` by `priority`, the highest first, and keep this order among
+equals:
 
 | Field | Meaning |
 |---|---|
@@ -129,6 +131,7 @@ ended within the last minute, in the order they were submitted:
 | `runner_offline` | true when that runner is not connected, so nothing is known about how the run goes. Left out when false |
 | `weight` | how many slots it takes |
 | `locks` | the locks that it needs, and holds while it is active. Left out when empty. It may hold more because of a program that runs in it; that is seen only in the `waiting_for` of others |
+| `priority` | runs with a higher one leave the queue first. Left out when 0 |
 | `submitted_at`, `started_at` | times. `started_at` only once the command has started |
 | `waiting_for` | why a queued run has not started. A text for people |
 | `exit_code` | the code of the command, only when `state` is `finished`. 128+n when signal n ended it |
@@ -185,13 +188,13 @@ so `run.finished` can come without `run.started`, for example when the runner wa
 in between. `run.assigned` and `run.queued` can alternate.
 
 `run.queued`: a run waits. It is sent again when the reason in `waiting_for` changes, at
-most every 5 seconds for one run. It may also mean that a runner gave the run back,
-which is then in `runner`. The run waits again and belongs to no runner: this is the only
-event in which `runner` is not the runner of the run.
+most every 5 seconds for one run, and at once when its `priority` changes. It may also mean
+that a runner gave the run back, which is then in `runner`. The run waits again and belongs
+to no runner: this is the only event in which `runner` is not the runner of the run.
 
 ```json event
 {"seq":812,"ts":"2026-01-01T17:36:10Z","type":"run.queued","run":"r-0c5e77a1",
- "project":"game","dir":"/work/game","id":"build","kind":"build","weight":4,
+ "project":"game","dir":"/work/game","id":"build","kind":"build","weight":4,"priority":10,
  "submitted_at":"2026-01-01T17:36:10Z","waiting_for":"mac: waiting for editor to close"}
 ```
 
@@ -451,6 +454,7 @@ The task:
 | `prefer` | names of runners to wait for, as long as one of them is online. Optional |
 | `on` | the name of the only runner that may take it. Optional |
 | `locks` | names. Two runs with the same lock never run on one runner at the same time. Optional |
+| `priority` | a whole number from -2147483648 to 2147483647. Among the waiting runs, a higher one starts first, and smaller runs with a lower one do not take the slots that it waits for. Default 0 |
 | `keep_children` | true: do not end the processes that the command leaves behind. Default false |
 
 `diwork` reads `diwork.toml` before it submits. The socket does not: `task` is used as
@@ -533,6 +537,21 @@ This only means that it was asked for. It is also the answer when the runner is 
 the run is then ended when the runner comes back. A command that runs gets SIGTERM, and
 SIGKILL after 10 seconds. The event `run.cancelled` says when it is over. If the command ends by
 itself in that moment, it is `run.finished`.
+
+### `priority`
+
+Changes the `priority` of a run that waits:
+
+```json request
+{"api":1,"type":"priority","run":"r-0c5e77a1","priority":10}
+```
+
+The answer is `ok`, also when it had that priority already. It counts at once, and is kept
+over a restart of the coordinator. If it was another one, `run.queued` tells of the new one.
+For a run that no longer waits, the answer is the error `not_waiting` or `run_ended`.
+
+A coordinator from before this request answers `bad_request`, and ignores the field
+`priority` of a task.
 
 ### `why`
 
@@ -632,7 +651,8 @@ Decide by `code`. The `message` is for people and may change.
 | `invalid_submit` | a weight of 0, or `dir` is not an absolute path | stays |
 | `unknown_run` | there never was such a run | stays |
 | `damaged_run` | the run has ended, but what was stored about it cannot be read | stays |
-| `run_ended` | `cancel` for a run that has already ended | stays |
+| `run_ended` | `cancel` or `priority` for a run that has already ended | stays |
+| `not_waiting` | `priority` for a run that has a runner already | stays |
 | `unknown_runner` | `drain` for a runner that has never connected | stays |
 | `not_running` | `nest`: the run waits or has already ended | stays |
 | `directory_in_use` | `nest`: another run uses the directory | stays |

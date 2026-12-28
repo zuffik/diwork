@@ -78,6 +78,11 @@ pub enum Input {
     OwnerBack(RunId),
     OwnerGone(RunId),
     Cancel(RunId),
+    /// Only for a run that waits.
+    Prioritise {
+        run: RunId,
+        priority: i32,
+    },
     RunnerUp(RunnerHello),
     /// A runner was turned away because of its version.
     RunnerOutdated {
@@ -195,6 +200,7 @@ impl RunRecord {
             runner_offline: false,
             weight: self.weight,
             locks: self.submit.task.locks.clone(),
+            priority: self.submit.task.priority,
             submitted_at: rfc3339(self.submitted),
             started_at: self.started_at.clone(),
             waiting_for: None,
@@ -287,6 +293,7 @@ impl Run {
             runner: info.runner,
             weight: info.weight,
             locks: info.locks,
+            priority: info.priority,
             submitted_at: info.submitted_at,
             started_at: info.started_at,
             exit_code: info.exit_code,

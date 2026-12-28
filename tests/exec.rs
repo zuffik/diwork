@@ -58,6 +58,7 @@ impl Run {
                 prefer: Vec::new(),
                 on: None,
                 locks: Vec::new(),
+                priority: 0,
                 timeout: Duration::from_secs(3600),
                 keep_children: false,
                 described: true,

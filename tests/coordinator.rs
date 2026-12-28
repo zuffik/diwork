@@ -195,6 +195,7 @@ fn submit(name: &str, weight: u32) -> Submit {
             prefer: Vec::new(),
             on: None,
             locks: Vec::new(),
+            priority: 0,
             timeout: Duration::from_secs(60),
             keep_children: false,
             described: true,
@@ -683,6 +684,115 @@ fn a_run_holds_the_locks_seen_in_it_but_nobody_may_rely_on_them() {
     sim.finish(&outer);
     sim.after(60);
     assert_eq!(sim.state_of(&waiting), RunState::Assigned);
+}
+
+fn prioritise(run: &str, priority: i32) -> Input {
+    Input::Prioritise {
+        run: run.into(),
+        priority,
+    }
+}
+
+#[test]
+fn a_changed_priority_counts_at_once_and_is_stored() {
+    let mut sim = Sim::with_box();
+    let active = sim.submit(submit("active", 6));
+    let older = sim.submit(submit("older", 6));
+    let run = sim.submit(submit("run", 6));
+    let effects = sim.apply(prioritise(&run, 10));
+    // Although its reason has just been announced.
+    assert_eq!(events(&effects), ["run.queued"]);
+    assert!(effects.contains(&Effect::Persist(run.clone())));
+    let Some(Effect::Emit(event)) = effects.iter().find(|e| matches!(e, Effect::Emit(_))) else {
+        panic!()
+    };
+    let (event, info) = (run_event(event).unwrap(), sim.info(&run));
+    assert_eq!((event.priority, info.priority), (10, 10));
+    assert_eq!(event.waiting_for, info.waiting_for);
+    assert!(event.runner.is_none() && event.waiting_for.is_some());
+    // The free slots are held for it from now on.
+    let small = sim.submit(submit("small", 1));
+    let why = sim.info(&small).waiting_for;
+    assert_eq!(why, Some(format!("box: free slots are held for {run}")));
+    assert!(sim.apply(prioritise(&run, 10)).is_empty());
+
+    sim.restart();
+    sim.apply(Input::RunnerUp(RunnerHello {
+        active: vec![active.clone()],
+        ..hello("box", 8)
+    }));
+    sim.report(calm());
+    assert_eq!(sim.info(&run).priority, 10);
+    // The snapshot keeps the order of submission.
+    let runs = sim.state.snapshot().runs;
+    let ids: Vec<_> = runs.iter().map(|r| &r.run).collect();
+    assert_eq!(ids, [&active, &older, &run, &small]);
+    sim.finish(&active);
+    assert_eq!(sim.state_of(&run), RunState::Assigned);
+    assert_eq!(sim.state_of(&older), RunState::Queued);
+    // Too late: nothing changes any more.
+    assert!(sim.apply(prioritise(&run, 5)).is_empty());
+    assert_eq!(sim.info(&run).priority, 10);
+}
+
+#[test]
+fn a_changed_priority_can_start_a_run_at_once() {
+    let mut sim = Sim::with_box();
+    sim.submit(submit("active", 4));
+    let mut big = submit("big", 6);
+    big.task.priority = 1;
+    sim.submit(big);
+    let small = sim.submit(submit("small", 1));
+    assert_eq!(sim.state_of(&small), RunState::Queued);
+    let effects = sim.apply(prioritise(&small, 1));
+    assert_eq!(events(&effects), ["run.queued", "run.assigned"]);
+}
+
+#[test]
+fn why_takes_the_priority_into_account() {
+    let mut sim = Sim::with_box();
+    sim.submit(submit("active", 4));
+    let big = sim.submit(submit("big", 6));
+    sim.after(300);
+    let why = |priority| {
+        let mut asked = submit("asked", 1);
+        asked.task.priority = priority;
+        sim.state.why(&asked, sim.now)
+    };
+    let held = format!("box: free slots are held for {big}");
+    assert_eq!(why(0), (None, held));
+    let starts = "box: can start now with 1 slots".to_string();
+    assert_eq!(why(1), (Some("box".into()), starts));
+}
+
+#[tokio::test]
+async fn only_the_priority_of_a_waiting_run_can_be_changed() {
+    let dir = state_dir();
+    let _coordinator = Coordinator::start(dir.path()).await;
+    let mut runner = box_with_8(dir.path()).await;
+    let (_a, ended) = submitted(dir.path(), submit("ended", 8)).await;
+    runner.start().await;
+    runner.finished(&ended, Some(0), None).await;
+    let (_b, active) = submitted(dir.path(), submit("active", 8)).await;
+    until_state(dir.path(), &active, RunState::Assigned).await;
+    let (_c, waiting) = submitted(dir.path(), submit("waiting", 8)).await;
+    let set = |run: &str| {
+        let run = run.to_string();
+        ask(dir.path(), Request::Priority { run, priority: -4 })
+    };
+    assert_eq!(set(&waiting).await, Response::Ok);
+    assert_eq!(info(dir.path(), &waiting).await.priority, -4);
+    for (run, expected) in [
+        (&*ended, "run_ended"),
+        (&active, "not_waiting"),
+        ("r-00000000", "unknown_run"),
+    ] {
+        match set(run).await {
+            Response::Error { code, .. } => assert_eq!(code, expected),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(info(dir.path(), &active).await.priority, 0);
 }
 
 #[tokio::test]
@@ -1439,6 +1549,13 @@ fn a_snapshot_and_events_give_the_next_snapshot() {
         ("a lock too", locking("port")),
         ("another lock", locking("studio")),
         ("has to wait", submit_as("b", submit("b", 2))),
+        (
+            "more urgent",
+            Input::Prioritise {
+                run: "b".into(),
+                priority: 7,
+            },
+        ),
         ("low memory", report(&[("editor", 2, Some(2))], Critical)),
         ("drained", drain(true)),
         ("away", Input::RunnerDown("box".into())),
