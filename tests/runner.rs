@@ -651,7 +651,7 @@ async fn kept_children_count_as_external_programs() {
     let program = format!("kept-{}", std::process::id());
     cfg.external = vec![rule("server", &program, None)];
     let _runner = place.runner(cfg, system());
-    let command = format!("cp /bin/sleep {program}; ./{program} 60 & echo $! > pid; sleep 3");
+    let command = format!("{}echo $! > pid; sleep 3", waits_as(&program));
     let mut submit = place.submit("app", &command);
     submit.task.keep_children = true;
     let run = place.submitted(submit).await;
@@ -864,6 +864,12 @@ async fn told_to_end_it_ends_its_runs_and_reports_them() {
     }
 }
 
+/// Starts a program of this name in the background, which waits for a minute. Not a copy of
+/// `sleep`: on some systems that is one program for many commands, and goes by its name.
+fn waits_as(name: &str) -> String {
+    format!("cp /bin/bash {name}; mkfifo {name}.wait; ./{name} -c 'read -t 60 <> {name}.wait' & ")
+}
+
 /// Starts a shared program in the process group of the command, one in a session of
 /// its own, and a `sleep` below the first one, whose parent then ends. Their pids
 /// get into files, and that of an ordinary process into `other`.
@@ -955,8 +961,9 @@ async fn a_shared_program_takes_slots_only_by_a_rule_and_never_as_a_part_of_a_ru
     cfg.external = vec![rule("server", &program, None)];
     let _runner = place.runner(cfg, system());
     let command = format!(
-        "cp /bin/sleep {program}; cp /bin/sleep unnoticed; \
-         ./unnoticed 60 & echo $! > first; ./{program} 60 & echo $! > second; {WAIT_FOR_GO}"
+        "{}echo $! > first; {}echo $! > second; {WAIT_FOR_GO}",
+        waits_as("unnoticed"),
+        waits_as(&program)
     );
     let run = place.submitted(place.submit("app", &command)).await;
     place.process("first").await;
