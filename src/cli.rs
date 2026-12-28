@@ -40,6 +40,8 @@ diwork logs [-f] <run>       the output of a run, with -f up to its end
 diwork wait <run>            wait for the end of a run and take its exit code
 diwork cancel <run>          end a run
 diwork priority <run> <N>    move a waiting run in the queue, higher ones start first
+diwork cleanup [<days>]      delete the output of runs that is older than that (7)
+  --dry-run                  only show how much that would be
 diwork runner list           the machines that run commands
 diwork runner drain <name>   start nothing new there, until: runner resume <name>
 
@@ -92,6 +94,10 @@ enum Action {
     },
     Wait {
         run: String,
+    },
+    Cleanup {
+        days: u32,
+        dry_run: bool,
     },
     Runners,
     Drain {
@@ -157,6 +163,9 @@ pub fn main() -> ! {
             client::socket()?,
         )),
         Action::Wait { run } => until_done(client::existing::wait(run, client::socket()?)),
+        Action::Cleanup { days, dry_run } => {
+            until_done(client::cleanup::cleanup(days, dry_run, &client::socket()?))
+        }
         Action::Runners => until_done(client::status::runners(&client::socket()?)),
         Action::Drain { runner, on } => {
             until_done(client::status::drain(runner, on, &client::socket()?))
@@ -202,6 +211,7 @@ fn parse(args: Vec<OsString>) -> anyhow::Result<Action> {
         Some("cancel") => "diwork cancel <run>",
         Some("priority") => "diwork priority <run> <N>, with a whole number",
         Some("wait") => "diwork wait <run>",
+        Some("cleanup") => "diwork cleanup [--dry-run] [<days>], with a whole number",
         Some("coordinator") => "diwork coordinator install [--force] or uninstall [--force]",
         Some("runner") => {
             "diwork runner list, drain <name>, resume <name>, \
@@ -244,6 +254,20 @@ fn parse_command(args: &[&str]) -> Option<Action> {
             priority: priority.parse().ok()?,
         },
         ["wait", run] => Action::Wait { run: name(run)? },
+        ["cleanup", ref rest @ ..] => {
+            let (days, dry_run) = match rest {
+                ["--dry-run", rest @ ..] | [rest @ .., "--dry-run"] => (rest, true),
+                rest => (rest, false),
+            };
+            Action::Cleanup {
+                days: match days {
+                    [] => 7,
+                    [days] => days.parse().ok()?,
+                    _ => return None,
+                },
+                dry_run,
+            }
+        }
         ["runner", "list"] => Action::Runners,
         ["runner", "drain", runner] => Action::Drain {
             runner: name(runner)?,

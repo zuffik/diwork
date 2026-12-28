@@ -21,7 +21,7 @@ mod trouble;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
@@ -38,7 +38,7 @@ use tokio::time::{Instant, sleep_until};
 use crate::config::RunnerConfig;
 use crate::paths;
 use crate::proto::{
-    FinishedRun, FromRunner, LogRecord, RUNNER_PROTOCOL, RunId, RunnerHello, RunnerPublic,
+    Cleaned, FinishedRun, FromRunner, LogRecord, RUNNER_PROTOCOL, RunId, RunnerHello, RunnerPublic,
     RunnerReport, ToRunner,
 };
 use crate::scheduler::Active;
@@ -50,7 +50,7 @@ use lifecycle::{Event, Settled, Start, follow, not_run, settle};
 use link::{Limits, Link, stopped};
 use machine::Machine;
 use procs::{FakeProcs, ProcSource, SystemProcs};
-use runlog::{delete_old, read_from};
+use runlog::{Deleted, KEEP, Old, delete_old, read_from};
 use trouble::Trouble;
 
 /// Tells a command which run it belongs to, and so diwork when the command calls it.
@@ -440,8 +440,9 @@ impl Service {
                 let (records, next, eof, error) = match read.unwrap_or_else(|e| Err(e.into())) {
                     Ok((records, next, eof)) => (records, next, eof, None),
                     Err(e) if e.kind() == ErrorKind::NotFound => {
-                        let error =
-                            format!("there is no output of {run}, it is deleted after 30 days");
+                        let error = format!(
+                            "there is no output of {run}, it is deleted after 30 days or by diwork cleanup"
+                        );
                         (Vec::new(), offset, true, Some(error))
                     }
                     Err(e) => (Vec::new(), offset, true, Some(e.to_string())),
@@ -454,6 +455,27 @@ impl Service {
                     error,
                 };
                 self.send(chunk).await;
+            }
+            ToRunner::Cleanup {
+                req,
+                older_than_s,
+                dry_run,
+            } => {
+                let old = self.old_logs(Duration::from_secs(older_than_s), dry_run);
+                let logs = self.logs.clone();
+                let delete = move || delete_old(&logs, &old, SystemTime::now());
+                let deleted = tokio::task::spawn_blocking(delete).await;
+                let deleted = deleted.unwrap_or_else(|e| Deleted {
+                    problem: Some(e.into()),
+                    ..Deleted::default()
+                });
+                let cleaned = Cleaned {
+                    runner: self.cfg.name.clone(),
+                    logs: deleted.logs,
+                    bytes: deleted.bytes,
+                    error: deleted.problem.map(|e| e.to_string()),
+                };
+                self.send(FromRunner::Cleaned { req, cleaned }).await;
             }
         }
     }
@@ -476,17 +498,26 @@ impl Service {
             return;
         }
         self.cleaned = Some(now);
+        let old = self.old_logs(KEEP, false);
+        let logs = self.logs.clone();
+        self.tasks.spawn_blocking(move || {
+            if let Some(e) = delete_old(&logs, &old, now).problem {
+                eprintln!("diwork: cannot delete old logs in {}: {e}", logs.display());
+            }
+        });
+    }
+
+    /// Those of that age, except of runs that are not over or whose end is still told.
+    fn old_logs(&self, age: Duration, dry_run: bool) -> Old {
         let starting = self.starting.iter().map(|s| &s.run);
         let pending = self.pending.iter().map(|s| &s.run);
         let finished = self.finished.iter().map(|f| &f.run.run);
         let needed = self.active.keys().chain(starting).chain(pending);
-        let needed: BTreeSet<RunId> = needed.chain(finished).cloned().collect();
-        let logs = self.logs.clone();
-        self.tasks.spawn_blocking(move || {
-            if let Err(e) = delete_old(&logs, &needed, now) {
-                eprintln!("diwork: cannot delete old logs in {}: {e}", logs.display());
-            }
-        });
+        Old {
+            age,
+            needed: needed.chain(finished).cloned().collect(),
+            dry_run,
+        }
     }
 
     // --- runs ---

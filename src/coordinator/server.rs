@@ -211,6 +211,18 @@ async fn converse(conn: &Conn, lines: &mut Reader, w: &mut OwnedWriteHalf) -> io
                     false => error("unknown_runner", message),
                 }
             }
+            Request::Cleanup {
+                older_than_s,
+                dry_run,
+            } => {
+                let answer = async {
+                    let runners = core.cleanup(older_than_s, dry_run).await;
+                    let runners = runners.map_err(closed)?;
+                    send(w, &Response::Cleanup { runners }).await
+                };
+                unless_closed(lines, answer).await?;
+                continue;
+            }
             Request::Hold { runners } => {
                 conn.hold(runners).map_err(closed)?;
                 Response::Ok

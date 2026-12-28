@@ -577,5 +577,8 @@ The output of each run is in a file of its own in `logs` there.
   output is thrown away, and `diwork` says so at the end. A command that would have ended
   with 0 then ends with 125, any other code stays.
 - Files that nobody has written to for 30 days are deleted, when the runner starts and once
-  a day. After that, `diwork logs` says that there is no output any more. The files of
+  a day. `diwork cleanup` does it at once on all connected runners for those older than 7 days,
+  `diwork cleanup 2` for 2 days, and `--dry-run` only shows how much it would be. Output of
+  runs that ended in about the last ten minutes stays.
+- After that, `diwork logs` says that there is no output any more. The files of
   runs that are still active are kept, and also files with other names.

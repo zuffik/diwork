@@ -119,6 +119,7 @@ diwork status                       # what runs, and why something waits
 diwork logs -f r-91bc               # the output of a run
 diwork cancel r-91bc
 diwork priority r-91bc 10           # moves a waiting run ahead of the others
+diwork cleanup --dry-run            # how much output of old runs there is to delete
 diwork --version                    # the version of this program
 ```
 
@@ -214,7 +215,7 @@ small client.
 - macOS may ask for permission, or deny it, when a command uses Desktop, Documents,
   Downloads or an external disk, because a service starts it and not your terminal. See
   [docs/configuration.md](docs/configuration.md#folders-that-macos-protects).
-- The output of a run is deleted after 30 days. The history of old runs is not deleted yet.
+- The output of a run is deleted after 30 days, or earlier with `diwork cleanup`. The history of old runs is not deleted yet.
   Both are in `~/.local/state/diwork`.
 
 ## Similar tools

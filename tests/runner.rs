@@ -811,7 +811,9 @@ async fn old_output_is_deleted_and_asking_for_it_says_so() {
     };
     match place.ask(ask).await {
         Response::Error { message, .. } => {
-            let expected = format!("there is no output of {run}, it is deleted after 30 days");
+            let expected = format!(
+                "there is no output of {run}, it is deleted after 30 days or by diwork cleanup"
+            );
             assert!(message.contains(&expected), "{message}");
         }
         other => panic!("not an error: {other:?}"),

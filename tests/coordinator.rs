@@ -3087,3 +3087,56 @@ async fn a_hold_ends_with_its_connection_and_a_nested_command_does_not() {
     assert_eq!(ask(dir.path(), end).await, Response::Ok);
     assert_eq!(runner.start().await.0, tool);
 }
+
+// --- cleanup -------------------------------------------------------------
+
+#[tokio::test]
+async fn every_runner_cleans_up_and_who_cannot_is_named() {
+    let dir = state_dir();
+    let coordinator = Coordinator::start(dir.path()).await;
+    let mut first = box_with_8(dir.path()).await;
+    let gone = runner(dir.path(), hello("attic", 8)).await;
+    let mut leaves = runner(dir.path(), hello("cellar", 8)).await;
+    drop(gone);
+    let mut client = Peer::connect(dir.path()).await;
+    let request = Request::Cleanup {
+        older_than_s: 60,
+        dry_run: true,
+    };
+    client.send(&ClientRequest::from(request)).await;
+    let cleaned = |runner: &str, logs, error: Option<&str>| Cleaned {
+        runner: runner.into(),
+        logs,
+        bytes: logs * 10,
+        error: error.map(Into::into),
+    };
+    let ToRunner::Cleanup {
+        req,
+        older_than_s: 60,
+        dry_run: true,
+    } = first.order().await
+    else {
+        panic!("not a cleanup");
+    };
+    let answer = FromRunner::Cleaned {
+        req,
+        cleaned: cleaned("box", 3, None),
+    };
+    first.send(&answer).await;
+    assert!(matches!(leaves.order().await, ToRunner::Cleanup { .. }));
+    drop(leaves);
+    let Response::Cleanup { mut runners } = client.recv().await else {
+        panic!("not the answer");
+    };
+    runners.sort_by(|a, b| a.runner.cmp(&b.runner));
+    let expected = [
+        cleaned("attic", 0, Some("not connected")),
+        cleaned("box", 3, None),
+        cleaned("cellar", 0, Some("not connected")),
+    ];
+    assert_eq!(runners, expected);
+    // The connection goes on.
+    let answer = client.request(Request::Status).await;
+    assert!(matches!(answer, Response::Snapshot(_)));
+    coordinator.stop().await;
+}

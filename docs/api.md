@@ -15,6 +15,7 @@ client in about a hundred lines.
 - [Running commands: `submit`, `why`, `attach`, `cancel`, `priority`, `nest`,
   `nest_end`](#running-commands)
 - [Runners: `drain`, `hold`](#runners-drain-and-hold)
+- [Old output: `cleanup`](#old-output-cleanup)
 - [Errors](#errors)
 - [Compatibility](#compatibility)
 - [What is not public](#what-is-not-public)
@@ -60,7 +61,7 @@ last one is complete:
 
 | Request | Its answer is complete after |
 |---|---|
-| `status`, `why`, `cancel`, `drain`, `hold`, `nest`, `nest_end` | one message |
+| `status`, `why`, `cancel`, `drain`, `hold`, `cleanup`, `nest`, `nest_end` | one message |
 | `submit` with `detach` | one message |
 | `submit` without `detach`, `attach` | the last `run`, or an `error` instead of the first message |
 | `logs` | `log_end` or `error` |
@@ -635,6 +636,26 @@ from the moment it connects. What runs there goes on, and may still ask for a di
 
 ```json request
 {"api":1,"type":"hold","runners":["mac"]}
+```
+
+## Old output: `cleanup`
+
+Every connected runner deletes the output of runs that nobody has written to for that many
+seconds. With `"dry_run":true` it only says what it would delete. Output of runs that are
+active, or that ended in about the last ten minutes, is always kept.
+
+```json request
+{"api":1,"type":"cleanup","older_than_s":604800,"dry_run":true}
+```
+
+The answer names all runners. `logs` is the number of runs that lose their output, `bytes`
+the size of it. With `error` there may be more to delete, for example because the runner is
+not connected. An answer may take up to 60 seconds.
+
+```json response
+{"type":"cleanup","runners":[
+   {"runner":"mac","logs":54,"bytes":81400000},
+   {"runner":"attic","logs":0,"bytes":0,"error":"not connected"}]}
 ```
 
 ## Errors

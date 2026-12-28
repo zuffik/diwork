@@ -275,6 +275,42 @@ fn priority_moves_a_waiting_run_and_refuses_any_other() {
 }
 
 #[test]
+fn cleanup_deletes_old_output_and_nothing_else() {
+    let place = Place::running();
+    let run = detached(&place, "echo new");
+    assert_eq!(place.client(["wait", &run]).end().code, Some(0));
+    let log = |name: &str| place.path("state/logs").join(name);
+    let day = std::time::Duration::from_secs(24 * 60 * 60);
+    for (name, days) in [
+        ("r-00000001.log", 9),
+        ("r-00000002.log", 5),
+        ("notes.log", 9),
+    ] {
+        std::fs::write(log(name), "12345").unwrap();
+        let file = std::fs::File::options().write(true).open(log(name));
+        let modified = std::time::SystemTime::now() - days * day;
+        file.unwrap().set_modified(modified).unwrap();
+    }
+    let cleanup = |args: &[&str]| {
+        let ended = place.client(["cleanup"].iter().chain(args)).end();
+        assert_eq!((ended.code, ended.err()), (Some(0), ""));
+        ended.out().to_string()
+    };
+    let dry = "box: would delete the output of 1 run, 5 B\n";
+    assert_eq!(cleanup(&["--dry-run"]), dry);
+    assert_eq!(cleanup(&["7", "--dry-run"]), dry);
+    assert!(log("r-00000001.log").exists());
+    assert_eq!(cleanup(&[]), "box: deleted the output of 1 run, 5 B\n");
+    assert!(!log("r-00000001.log").exists() && log("r-00000002.log").exists());
+    // The end of the new one may still have to be told, so its output stays.
+    assert_eq!(cleanup(&["0"]), "box: deleted the output of 1 run, 5 B\n");
+    assert!(!log("r-00000002.log").exists() && log("notes.log").exists());
+    assert_eq!(place.client(["logs", &run]).end().out(), "new\n");
+    let old = r#"{"type":"error","code":"bad_request","message":"not a request"}"#;
+    answered(&place, &["cleanup"], old).failed_with("the coordinator is older than this diwork");
+}
+
+#[test]
 fn the_beginning_of_an_id_is_enough_when_only_one_run_has_it() {
     let place = Place::running();
     let run = detached(&place, "exec sleep 100");

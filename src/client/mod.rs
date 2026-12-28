@@ -2,6 +2,7 @@
 //!
 //! What diwork itself has to say goes to stderr and starts with `diwork: `.
 
+pub mod cleanup;
 pub mod events;
 pub mod existing;
 mod nested;

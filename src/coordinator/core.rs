@@ -14,8 +14,8 @@ use super::model::{Effect, Input, Nested, Now, Timing};
 use super::state::State;
 use super::store::{Damaged, Store};
 use crate::proto::{
-    Event, EventBody, FinishedRun, FromRunner, LogRecord, RunEvent, RunId, RunInfo, RunState,
-    RunnerEvent, RunnerHello, RunnerOnline, Snapshot, Submit, ToRunner,
+    Cleaned, Event, EventBody, FinishedRun, FromRunner, LogRecord, RunEvent, RunId, RunInfo,
+    RunState, RunnerEvent, RunnerHello, RunnerOnline, Snapshot, Submit, ToRunner,
 };
 
 /// Events kept for `since`.
@@ -49,6 +49,7 @@ struct Inner {
     owners: HashMap<RunId, ConnId>,
     followed: HashMap<RunId, watch::Sender<Progress>>,
     reads: HashMap<u64, Read>,
+    cleanups: HashMap<u64, Cleaning>,
     next_id: u64,
 }
 
@@ -70,6 +71,11 @@ struct Link {
 struct Read {
     runner: String,
     reply: oneshot::Sender<Chunk>,
+}
+
+struct Cleaning {
+    runner: String,
+    reply: oneshot::Sender<Cleaned>,
 }
 
 pub struct Chunk {
@@ -214,6 +220,7 @@ impl Core {
             owners: HashMap::new(),
             followed: HashMap::new(),
             reads: HashMap::new(),
+            cleanups: HashMap::new(),
             next_id: 0,
         };
         inner.store.save(inner.state.seq(), &[], &[])?;
@@ -353,6 +360,57 @@ impl Core {
         answer.await.map_err(|_| Offline)
     }
 
+    /// Has every runner delete the output of old runs, all at once.
+    pub async fn cleanup(&self, older_than_s: u64, dry_run: bool) -> Result<Vec<Cleaned>, Stopped> {
+        let (answers, within) = {
+            let mut inner = self.lock()?;
+            let mut answers = Vec::new();
+            for runner in inner.state.snapshot().runners {
+                let runner = runner.name;
+                let (reply, answer) = oneshot::channel();
+                let req = inner.id();
+                let request = ToRunner::Cleanup {
+                    req,
+                    older_than_s,
+                    dry_run,
+                };
+                if let Some(link) = inner.runners.get_mut(&runner) {
+                    if link.messages.try_send(request).is_ok() {
+                        let runner = runner.clone();
+                        inner.cleanups.insert(req, Cleaning { runner, reply });
+                    } else {
+                        // It does not read, as in `apply`.
+                        link.kick = None;
+                    }
+                }
+                answers.push((req, runner, answer));
+            }
+            (answers, inner.timing.restart_grace)
+        };
+        let until = tokio::time::Instant::now() + within;
+        let mut all = Vec::new();
+        for (req, runner, answer) in answers {
+            let problem = match tokio::time::timeout_at(until, answer).await {
+                Ok(Ok(cleaned)) => {
+                    all.push(Cleaned { runner, ..cleaned });
+                    continue;
+                }
+                Ok(Err(_)) => "not connected",
+                Err(_) => {
+                    self.lock()?.cleanups.remove(&req);
+                    "does not answer"
+                }
+            };
+            all.push(Cleaned {
+                runner,
+                logs: 0,
+                bytes: 0,
+                error: Some(problem.into()),
+            });
+        }
+        Ok(all)
+    }
+
     /// Whether the run was still going.
     pub fn cancel(&self, run: &str) -> Result<Result<bool, Missing>, Stopped> {
         let mut inner = self.lock()?;
@@ -478,6 +536,13 @@ impl Core {
                         eof,
                         error,
                     });
+                }
+                return Ok(());
+            }
+            FromRunner::Cleaned { req, cleaned } => {
+                if let Some(cleanup) = inner.cleanups.remove(&req) {
+                    // Who asked may be gone.
+                    let _ = cleanup.reply.send(cleaned);
                 }
                 return Ok(());
             }
@@ -719,6 +784,7 @@ impl Drop for Conn {
         if let Some(name) = runner.map(|(name, _)| name.clone()) {
             inner.runners.remove(&name);
             inner.reads.retain(|_, read| read.runner != name);
+            inner.cleanups.retain(|_, cleanup| cleanup.runner != name);
             // An error is seen at the next tick.
             let _ = inner.apply(Input::RunnerDown(name));
         }

@@ -79,34 +79,68 @@ impl LogWriter {
 /// How long the output of a run is kept.
 pub const KEEP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
-/// Deletes the logs in `dir` that nobody has written to for longer than `KEEP`,
-/// except those of the runs in `needed`. Other files are left alone.
-pub fn delete_old(dir: &Path, needed: &BTreeSet<RunId>, now: SystemTime) -> io::Result<()> {
-    let mut problem = None;
+#[derive(Debug, Default)]
+pub struct Deleted {
+    pub logs: u64,
+    pub bytes: u64,
+    /// Why there may be more to delete.
+    pub problem: Option<io::Error>,
+}
+
+/// Which logs to delete.
+pub struct Old {
+    /// How long nobody has written to them.
+    pub age: Duration,
+    /// Runs whose logs are kept.
+    pub needed: BTreeSet<RunId>,
+    /// Only counts them.
+    pub dry_run: bool,
+}
+
+/// Deletes the logs in `dir` that are `old`. Other files are left alone.
+pub fn delete_old(dir: &Path, old: &Old, now: SystemTime) -> Deleted {
+    let mut deleted = Deleted::default();
+    if let Err(e) = delete_each(dir, old, now, &mut deleted) {
+        deleted.problem = Some(e);
+    }
+    deleted
+}
+
+fn delete_each(dir: &Path, old: &Old, now: SystemTime, deleted: &mut Deleted) -> io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name();
         let Some(run) = name.to_str().and_then(run_of) else {
             continue;
         };
-        // Of a link, not of what it leads to.
-        let is_old = entry.metadata().and_then(|m| {
+        if old.needed.contains(run) {
+            continue;
+        }
+        let delete = || -> io::Result<Option<u64>> {
+            // Of a link, not of what it leads to.
+            let m = entry.metadata()?;
             // A time in the future is not old.
             let age = now.duration_since(m.modified()?).unwrap_or_default();
-            Ok(m.is_file() && age > KEEP)
-        });
-        let deleted = match is_old {
-            Ok(true) if !needed.contains(run) => std::fs::remove_file(entry.path()),
-            other => other.map(|_| ()),
+            if !m.is_file() || age <= old.age {
+                return Ok(None);
+            }
+            if !old.dry_run {
+                std::fs::remove_file(entry.path())?;
+            }
+            Ok(Some(m.len()))
         };
-        // One that cannot be deleted must not keep the others.
-        if let Err(e) = deleted
-            && e.kind() != ErrorKind::NotFound
-        {
-            problem = Some(e);
+        match delete() {
+            Ok(None) => {}
+            Ok(Some(bytes)) => {
+                deleted.logs += 1;
+                deleted.bytes += bytes;
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            // One that cannot be deleted must not keep the others.
+            Err(e) => deleted.problem = Some(e),
         }
     }
-    problem.map_or(Ok(()), Err)
+    Ok(())
 }
 
 /// The run whose log has this name. Only names that diwork gives.
@@ -235,6 +269,22 @@ mod tests {
         assert_eq!(read_from(&path, 0, 1000).unwrap().0.len(), 2);
     }
 
+    fn file_age(path: &Path, modified: SystemTime) {
+        let file = OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(modified).unwrap();
+    }
+
+    #[test]
+    fn a_directory_that_cannot_be_read_is_a_problem() {
+        let old = Old {
+            age: KEEP,
+            needed: BTreeSet::new(),
+            dry_run: false,
+        };
+        let deleted = delete_old(Path::new("/nonexistent"), &old, SystemTime::now());
+        assert!(deleted.problem.is_some() && deleted.logs == 0);
+    }
+
     #[test]
     fn only_old_logs_of_runs_that_are_over_are_deleted() {
         let dir = tempfile::tempdir().unwrap();
@@ -267,18 +317,31 @@ mod tests {
         std::os::unix::fs::symlink(outside.path(), dir.path().join("r-00000005.log")).unwrap();
         // The directory and the link are old as well.
         let later = now + 400 * day;
-        let needed = BTreeSet::from(["r-00000003".to_string()]);
-        delete_old(dir.path(), &needed, now).unwrap();
+        let old = |dry_run| Old {
+            age: KEEP,
+            needed: BTreeSet::from(["r-00000003".to_string()]),
+            dry_run,
+        };
+        std::fs::write(dir.path().join("r-00000001.log"), "12345").unwrap();
+        file_age(&dir.path().join("r-00000001.log"), now - 31 * day);
+        let delete = |dry_run, now| {
+            let deleted = delete_old(dir.path(), &old(dry_run), now);
+            assert!(deleted.problem.is_none(), "{deleted:?}");
+            (deleted.logs, deleted.bytes)
+        };
         let there = |name: &str| dir.path().join(name).symlink_metadata().is_ok();
+        assert_eq!(delete(true, now), (2, 5));
+        assert!(there("r-00000001.log") && there("r-0123abcd.log"));
+        assert_eq!(delete(false, now), (2, 5));
         assert!(!there("r-00000001.log") && !there("r-0123abcd.log"));
         assert!(there("r-00000002.log") && there("r-00000003.log"));
-        delete_old(dir.path(), &needed, later).unwrap();
+        assert_eq!(delete(false, later), (1, 0));
         assert!(!there("r-00000002.log") && there("r-00000003.log"));
         assert!(there("r-00000004.log") && there("r-00000005.log"));
         assert!(foreign.into_iter().all(there));
         // A clock that was wrong.
         file("r-00000006.log", Duration::ZERO);
-        delete_old(dir.path(), &needed, now - 400 * day).unwrap();
+        assert_eq!(delete(false, now - 400 * day), (0, 0));
         assert!(there("r-00000006.log"));
     }
 

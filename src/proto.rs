@@ -95,6 +95,15 @@ pub enum Request {
         runner: String,
         on: bool,
     },
+    /// Deletes the output of old runs on every runner that is connected. That of a run
+    /// that is active, or has just ended, is kept.
+    Cleanup {
+        /// How long nobody has written to it.
+        older_than_s: u64,
+        /// Only says what would be deleted.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        dry_run: bool,
+    },
     /// Nothing new starts on these runners until this connection closes. For the
     /// installer. What the user has said with `Drain` is another matter.
     Hold {
@@ -403,6 +412,9 @@ pub enum Response {
         runner: Option<String>,
         reason: String,
     },
+    Cleanup {
+        runners: Vec<Cleaned>,
+    },
     Ok,
     Error {
         code: String,
@@ -411,6 +423,18 @@ pub enum Response {
     /// Sent bare: the `type` of an event is its own. Must stay last.
     #[serde(untagged)]
     Event(Event),
+}
+
+/// What a runner has deleted, or would delete.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Cleaned {
+    pub runner: String,
+    /// How many runs lose their output.
+    pub logs: u64,
+    pub bytes: u64,
+    /// Why there may be more to delete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -445,6 +469,11 @@ pub enum ToRunner {
         run: RunId,
         offset: u64,
         max: u32,
+    },
+    Cleanup {
+        req: u64,
+        older_than_s: u64,
+        dry_run: bool,
     },
 }
 
@@ -486,6 +515,11 @@ pub enum FromRunner {
         /// Why nothing could be read.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+    },
+    Cleaned {
+        req: u64,
+        #[serde(flatten)]
+        cleaned: Cleaned,
     },
 }
 
@@ -972,6 +1006,10 @@ mod tests {
             Request::Priority {
                 run: "r-1".into(),
                 priority: -1,
+            },
+            Request::Cleanup {
+                older_than_s: 5,
+                dry_run: true,
             },
             Request::Drain {
                 runner: "box".into(),
