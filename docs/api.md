@@ -85,7 +85,7 @@ The answer is a snapshot:
  "runners":[
    {"name":"mac","online":true,"version":"0.1.0","slots":8,"used":7,"blocked":null,
     "capabilities":["node","xcode"],
-    "external":[{"name":"editor","slots":3,"block_from":4}]},
+    "external":[{"name":"editor","slots":3,"block_from":4,"locks":["studio"]}]},
    {"name":"attic","online":false,"draining":true,"slots":4,"used":0,"blocked":"draining",
     "external":[]}],
  "runs":[
@@ -113,7 +113,7 @@ snapshot.
 | `used` | how many are taken, by runs and by programs outside of diwork. May be more than `slots` |
 | `blocked` | why nothing new starts there, apart from full slots, or null. For example `draining`, `memory is low`, `memory is critically low`, `load is too high`. A text for people |
 | `capabilities` | what it offers to runs that need something. Left out when empty |
-| `external` | programs outside of diwork that take slots now: `name`, `slots`, and `block_from`, the weight from which runs do not start beside it |
+| `external` | programs outside of diwork that take slots now: `name`, `slots`, `block_from`, the weight from which runs do not start beside it, and `locks`, which it holds against runs that need them. The last two are left out when there are none |
 
 `runs` has the runs that wait (oldest first), the active ones, and those that have
 ended within the last minute, in the order they were submitted:
@@ -128,7 +128,7 @@ ended within the last minute, in the order they were submitted:
 | `runner` | where it was assigned. Not there while it waits |
 | `runner_offline` | true when that runner is not connected, so nothing is known about how the run goes. Left out when false |
 | `weight` | how many slots it takes |
-| `locks` | the locks that it needs, and holds while it is active. Left out when empty |
+| `locks` | the locks that it needs, and holds while it is active. Left out when empty. It may hold more because of a program that runs in it; that is seen only in the `waiting_for` of others |
 | `submitted_at`, `started_at` | times. `started_at` only once the command has started |
 | `waiting_for` | why a queued run has not started. A text for people |
 | `exit_code` | the code of the command, only when `state` is `finished`. 128+n when signal n ended it |
@@ -248,7 +248,7 @@ Replace what you knew.
 ```json event
 {"seq":818,"ts":"2026-01-01T17:43:00Z","type":"runner.online","runner":"mac",
  "version":"0.1.0","slots":8,"used":3,"blocked":null,"capabilities":["node","xcode"],
- "external":[{"name":"editor","slots":3,"block_from":4}]}
+ "external":[{"name":"editor","slots":3,"block_from":4,"locks":["studio"]}]}
 ```
 
 `runner.offline`: it is no longer connected. `version` no longer applies, and `blocked` is
@@ -288,19 +288,19 @@ the new value of `blocked` in the snapshot.
 
 ### Programs outside of diwork
 
-`external.started`: such a program takes slots now. It is sent again when `slots` or
-`block_from` changes; there is only one program of each name on a runner.
+`external.started`: such a program takes slots now. It is sent again when `slots`,
+`block_from` or `locks` changes; there is only one program of each name on a runner.
 
 ```json event
 {"seq":824,"ts":"2026-01-01T17:47:00Z","type":"external.started","runner":"mac",
- "name":"editor","slots":3,"block_from":4}
+ "name":"editor","slots":3,"block_from":4,"locks":["studio"]}
 ```
 
 `external.stopped`: it no longer takes any.
 
 ```json event
 {"seq":825,"ts":"2026-01-01T17:48:00Z","type":"external.stopped","runner":"mac",
- "name":"editor","slots":3,"block_from":4}
+ "name":"editor","slots":3,"block_from":4,"locks":["studio"]}
 ```
 
 ### What events do not tell

@@ -140,6 +140,13 @@ process = ["ExampleEditor"]
 slots = 3
 block_from = 4
 
+# Only one of these at a time, whether diwork starts it or somebody else.
+[[external]]
+name = "emulator"
+process = ["example-emulator"]
+slots = 2
+locks = ["emulator"]
+
 # Builds of a game that somebody starts without diwork.
 [[external]]
 name = "game build"
@@ -158,13 +165,14 @@ per_instance = true
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `name` | string | required | What `diwork status` calls it. Rules with the same name are shown as one, with the slots added up and the lowest `block_from` |
+| `name` | string | required | What `diwork status` calls it. Rules with the same name are shown as one, with the slots added up, the lowest `block_from` and the locks of all of them |
 | `process` | list of strings, at least one | required | File names of executables. Any one of them is enough. Compared exactly, with upper and lower case |
 | `args_contain` | string | none | Only processes whose command line contains this text |
 | `slots` | whole number, at least 1 | required | How many slots it takes |
 | `when` | `"running"` or `"busy"` | `"running"` | `running`: as long as there is such a process. `busy`: only after it and its child processes have used more than half a core for 10 seconds |
 | `per_instance` | true or false | `false` | false: takes the slots once, however many processes there are. true: takes them for each process, except for those started by another one that matches |
 | `block_from` | whole number, at least 1 | none | While the program takes slots, runs that need this many or more wait, even if there is room. Without it the rule only takes slots |
+| `locks` | list of strings | `[]` | Locks that the program holds on this machine while it takes slots, see [below](#locks-of-programs) |
 
 - The slots are free again 15 seconds after the program was last seen, so they do not
   come and go between the steps of a build.
@@ -173,6 +181,24 @@ per_instance = true
 - Processes that belong to a run do not count as outside programs. But if a run contains
   processes that match rules, it takes at least the slots of those rules: a build that was
   submitted as a `test` counts with its real size.
+
+### Locks of programs
+
+With `locks`, a program that diwork did not start keeps out the runs that need the same
+lock, as if it were a run itself. With the rule for the `emulator` above, a task with
+`locks = ["emulator"]`, or a command with `--lock emulator`, does not start while somebody
+has the emulator open. `diwork status` then says `mac: lock emulator held by emulator`.
+
+- `--force` waits too, as for the lock of another run.
+- The program holds its locks exactly as long as its slots: with `when = "busy"` only while
+  it works, and for 15 seconds after it was last seen.
+- If processes of a run match the rule, that run holds the locks as long as they are there,
+  also if its task does not name them. So an emulator in a script without a task keeps the
+  others out as well. Name the lock in the task all the same. Otherwise the script starts
+  while another emulator is open, and a `diwork` inside of it
+  [cannot use the lock](#diwork-inside-of-diwork).
+- **diwork cannot keep you from opening the program** while a run holds the lock. Then both
+  are open.
 
 ### Programs that others use too
 
@@ -279,7 +305,7 @@ At the top:
 | `weight` | whole number, at least 1 | by `kind` | How many slots it takes |
 | `weight_on` | table of whole numbers, at least 1 | empty | Another weight on machines with these names |
 | `needs` | list of strings | `[]` | `capabilities` that the machine must have. A command that no machine can take is refused |
-| `locks` | list of strings | `[]` | Two runs with a lock of the same name never run at the same time, whatever their directories |
+| `locks` | list of strings | `[]` | Two runs with a lock of the same name never run at the same time, whatever their directories. A [program outside of diwork](#locks-of-programs) can hold one as well |
 | `timeout` | string: a number and `s`, `m` or `h` | `"60m"` | The run is ended when the command has run for this long. Waiting does not count |
 | `keep_children` | true or false | `false` | false: processes that the command leaves behind are ended with it. true: they go on, and count as programs outside of diwork |
 | `prefer` | list of strings | `[]` | Names of machines to choose before others. Makes no difference with one machine |
@@ -398,7 +424,9 @@ diwork: running inside r-91bc02aa, no slots of its own
   the largest one inside.
 - The outer run must hold every lock that the inner command needs. If one is missing,
   `diwork` ends with 125 and names it: waiting for it could take forever. The same holds for
-  `needs` that this machine does not have. Give the outer command these locks.
+  `needs` that this machine does not have. Give the outer command these locks. Only the
+  locks of its task and of `--lock` count here, not those that it holds because of
+  [a program in it](#locks-of-programs).
 - In another directory, the inner command keeps other runs out until it and its processes
   have ended. If its `diwork` is killed with `kill -9`, or if processes may be left, as with
   `keep_children`, that lasts until the outer run ends. If another run is active there,

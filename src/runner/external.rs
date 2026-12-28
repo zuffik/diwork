@@ -1,7 +1,7 @@
 //! Which processes belong to runs, and the slots that programs take by rules.
 
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use crate::config::{ExternalRule, When};
@@ -23,6 +23,8 @@ pub struct Observed {
     pub external: Vec<ExternalInfo>,
     /// For every tracked run, the slots its own processes would take by the rules.
     pub runs: BTreeMap<RunId, u32>,
+    /// The locks of those rules, for the runs that have any.
+    pub run_locks: BTreeMap<RunId, BTreeSet<String>>,
 }
 
 /// Tells the processes of diwork's runs from all others and counts both.
@@ -171,21 +173,25 @@ impl Tracker {
                     name: rule.name.clone(),
                     slots: rule.slots.saturating_mul(held),
                     block_from: rule.block_from,
+                    locks: rule.locks.clone(),
                 });
             }
         }
         for (id, run) in &mut self.runs {
             let members = inside.get(id.as_str()).map_or(&[][..], Vec::as_slice);
-            let weight = self
-                .rules
-                .iter()
-                .zip(&mut run.busy_since)
-                .map(|(rule, busy_since)| {
-                    let count = instances(rule, members, &by_pid, busy_since, now);
-                    rule.slots.saturating_mul(count)
-                })
-                .fold(0, u32::saturating_add);
+            let mut weight = 0u32;
+            let mut locks = BTreeSet::new();
+            for (rule, busy_since) in self.rules.iter().zip(&mut run.busy_since) {
+                let count = instances(rule, members, &by_pid, busy_since, now);
+                weight = weight.saturating_add(rule.slots.saturating_mul(count));
+                if count > 0 {
+                    locks.extend(rule.locks.iter().cloned());
+                }
+            }
             seen.runs.insert(id.clone(), weight);
+            if !locks.is_empty() {
+                seen.run_locks.insert(id.clone(), locks);
+            }
         }
         seen
     }
@@ -424,6 +430,14 @@ mod tests {
             when: When::Running,
             block_from: None,
             per_instance: false,
+            locks: BTreeSet::new(),
+        }
+    }
+
+    fn locking(lock: &str, rule: ExternalRule) -> ExternalRule {
+        ExternalRule {
+            locks: [lock.into()].into(),
+            ..rule
         }
     }
 
@@ -465,6 +479,7 @@ mod tests {
                 name: "editor".into(),
                 slots: 3,
                 block_from: Some(4),
+                locks: BTreeSet::new(),
             }]
         );
     }
@@ -687,6 +702,42 @@ mod tests {
         let seen = tracker.update(&[], now + secs(14));
         assert_eq!(slots(&seen), [("build", 4)]);
         assert_eq!(slots(&tracker.update(&[], now + secs(15))), []);
+    }
+
+    #[test]
+    fn a_program_holds_its_locks_exactly_as_long_as_its_slots() {
+        let mut busy = locking("disk", rule("indexer", "indexer", 2));
+        busy.when = When::Busy;
+        let mut tracker = Tracker::new(vec![locking("port", rule("server", "server", 1)), busy]);
+        let now = Instant::now();
+        let mut indexer = proc(11, 1, "indexer");
+        indexer.cpu_cores = 1.0;
+        let both = [proc(10, 1, "server"), indexer];
+        let mut locks = |procs: &[Proc], at| {
+            let seen = tracker.update(procs, now + secs(at)).external;
+            seen.into_iter().flat_map(|e| e.locks).collect::<Vec<_>>()
+        };
+        assert_eq!(locks(&both, 0), ["port"]);
+        assert_eq!(locks(&both, 10), ["port", "disk"]);
+        assert_eq!(locks(&[], 24), ["port", "disk"]);
+        assert!(locks(&[], 25).is_empty());
+    }
+
+    #[test]
+    fn a_run_holds_the_locks_of_the_rules_that_match_inside_of_it_while_they_do() {
+        let mut tracker = with_run(vec![
+            locking("studio", rule("editor", "Editor", 3)),
+            locking("port", rule("server", "server", 1)),
+        ]);
+        let now = Instant::now();
+        let inside = [proc(100, 1, "sh"), proc(101, 100, "Editor")];
+        let seen = tracker.update(&inside, now);
+        let studio = BTreeSet::from(["studio".to_string()]);
+        assert_eq!(seen.run_locks, BTreeMap::from([("r".to_string(), studio)]));
+        assert!(seen.external.is_empty());
+        // Like the slots, at once.
+        let seen = tracker.update(&inside[..1], now + secs(2));
+        assert!(seen.run_locks.is_empty());
     }
 
     #[test]

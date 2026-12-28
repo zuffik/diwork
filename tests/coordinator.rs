@@ -251,6 +251,7 @@ fn calm() -> RunnerReport {
     RunnerReport {
         external: Vec::new(),
         observed: BTreeMap::new(),
+        run_locks: BTreeMap::new(),
         pressure: Pressure::Normal,
         load_high: false,
     }
@@ -262,9 +263,31 @@ fn editor_open() -> RunnerReport {
             name: "editor".into(),
             slots: 3,
             block_from: Some(4),
+            locks: BTreeSet::new(),
         }],
         ..calm()
     }
+}
+
+/// Programs of these names, each with its locks and no slots.
+fn holding(programs: &[(&str, &[&str])]) -> RunnerReport {
+    let external = |(name, locks): &(&str, &[&str])| ExternalInfo {
+        name: name.to_string(),
+        slots: 0,
+        block_from: None,
+        locks: locks.iter().map(|l| l.to_string()).collect(),
+    };
+    RunnerReport {
+        external: programs.iter().map(external).collect(),
+        ..calm()
+    }
+}
+
+/// With the lock `port`.
+fn with_port(name: &str) -> Submit {
+    let mut submit = submit(name, 1);
+    submit.task.locks = vec!["port".into()];
+    submit
 }
 
 /// Joins as a runner without other programs.
@@ -614,6 +637,54 @@ fn observed_weight_raises_used() {
     assert_eq!(sim.state_of(&build), RunState::Assigned);
 }
 
+#[test]
+fn a_program_holds_its_locks_and_rules_of_one_name_hold_theirs_together() {
+    let mut sim = Sim::with_box();
+    let rules = [("server", &["disk"][..]), ("server", &["disk", "port"])];
+    assert_eq!(events(&sim.report(holding(&rules))), ["external.started"]);
+    let external = sim.state.snapshot().runners[0].external.clone();
+    assert_eq!(external, holding(&[("server", &["disk", "port"])]).external);
+    let waiting = sim.submit(with_port("a"));
+    let forced = sim.submit(Submit {
+        force: true,
+        ..with_port("b")
+    });
+    for run in [&waiting, &forced] {
+        let why = sim.info(run).waiting_for;
+        assert_eq!(why.as_deref(), Some("box: lock port held by server"));
+    }
+    // One of the rules no longer applies: only the locks are different.
+    let effects = sim.report(holding(&rules[..1]));
+    let expected = ["external.started", "run.assigned"];
+    assert_eq!(events(&effects), expected);
+    assert_eq!(sim.state_of(&waiting), RunState::Assigned);
+}
+
+#[test]
+fn a_run_holds_the_locks_seen_in_it_but_nobody_may_rely_on_them() {
+    let mut sim = Sim::with_box();
+    let outer = sim.submit(submit("outer", 1));
+    sim.started(&outer);
+    let seen = RunnerReport {
+        run_locks: [(outer.clone(), ["port".into()].into())].into(),
+        ..calm()
+    };
+    sim.report(seen.clone());
+    // A nested command asks for the locks that are told here.
+    assert!(sim.info(&outer).locks.is_empty());
+    let waiting = sim.submit(with_port("a"));
+    let why = sim.info(&waiting).waiting_for;
+    assert_eq!(why, Some(format!("box: lock port held by {outer}")));
+    sim.report(calm());
+    assert_eq!(sim.state_of(&waiting), RunState::Assigned);
+    // A refusal tells of them as well.
+    sim.refuse(&waiting, seen);
+    assert_eq!(sim.state_of(&waiting), RunState::Queued);
+    sim.finish(&outer);
+    sim.after(60);
+    assert_eq!(sim.state_of(&waiting), RunState::Assigned);
+}
+
 #[tokio::test]
 async fn owner_disconnect_cancels_but_detached_run_continues() {
     let dir = state_dir();
@@ -840,6 +911,7 @@ fn a_changed_reason_is_announced_but_a_flickering_one_is_not() {
             name: "server".into(),
             slots,
             block_from: None,
+            locks: BTreeSet::new(),
         }],
         ..calm()
     };
@@ -1026,6 +1098,7 @@ fn programs(count: usize) -> FromRunner {
         name: format!("program {i}"),
         slots: 0,
         block_from: None,
+        locks: BTreeSet::new(),
     };
     FromRunner::State(RunnerReport {
         external: (0..count).map(external).collect(),
@@ -1315,11 +1388,20 @@ fn a_snapshot_and_events_give_the_next_snapshot() {
                     name: name.to_string(),
                     slots: *slots,
                     block_from: *block_from,
+                    locks: BTreeSet::new(),
                 })
                 .collect(),
             pressure,
             ..calm()
         },
+    };
+    let locking = |lock: &str| {
+        let mut report = editor_open();
+        let editor = &mut report.external[0];
+        (editor.slots, editor.block_from) = (2, Some(2));
+        editor.locks.insert(lock.into());
+        let runner = "box".into();
+        Input::Report { runner, report }
     };
     let finished = |run: &str, code, reason: Option<&str>| Input::Finished {
         runner: "box".into(),
@@ -1354,6 +1436,8 @@ fn a_snapshot_and_events_give_the_next_snapshot() {
         ("a program", report(&[("editor", 1, None)], Normal)),
         ("blocks", report(&[("editor", 1, Some(2))], Normal)),
         ("more slots", report(&[("editor", 2, Some(2))], Normal)),
+        ("a lock too", locking("port")),
+        ("another lock", locking("studio")),
         ("has to wait", submit_as("b", submit("b", 2))),
         ("low memory", report(&[("editor", 2, Some(2))], Critical)),
         ("drained", drain(true)),

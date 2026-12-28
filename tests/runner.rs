@@ -467,6 +467,7 @@ fn rule(name: &str, process: &str, block_from: Option<u32>) -> ExternalRule {
         when: When::Running,
         block_from,
         per_instance: false,
+        locks: BTreeSet::new(),
     }
 }
 
@@ -514,6 +515,7 @@ async fn reports_external_programs_within_three_seconds() {
         name: "editor".into(),
         slots: 3,
         block_from: Some(4),
+        locks: BTreeSet::new(),
     };
     assert_eq!(now.runners[0].external, [editor]);
 }
@@ -1061,6 +1063,75 @@ async fn runs_that_no_longer_fit_together_are_refused() {
     assert!(!place.file("ran").exists());
     place.touch("go");
     assert_eq!(peer.finished("r-1").await, (Some(0), None));
+}
+
+/// The usual settings, but the editor has the lock `studio`.
+fn editor_with_lock() -> RunnerConfig {
+    let mut cfg = config();
+    cfg.external[0].locks.insert("studio".into());
+    cfg
+}
+
+#[tokio::test]
+async fn the_lock_of_a_program_counts_right_before_a_start_also_with_force() {
+    let place = Place::new().await;
+    let listener = place.listen();
+    let procs = Procs::default();
+    let _runner = place.runner(editor_with_lock(), procs.clone());
+    let (mut peer, _, first) = joined(&listener).await;
+    assert!(first.external.is_empty());
+    procs.open_editor();
+    for force in [false, true] {
+        let mut submit = place.submit("app", "touch ran");
+        submit.task.locks = vec!["studio".into()];
+        submit.force = force;
+        peer.give("r-1", &submit).await;
+        match peer.news().await {
+            FromRunner::Refused { run, report } => {
+                assert_eq!(run, "r-1");
+                assert!(report.external[0].locks.contains("studio"), "{report:?}");
+            }
+            other => panic!("not refused: {other:?}"),
+        }
+    }
+    assert!(!place.file("ran").exists());
+    // Another lock is free.
+    let mut other = place.submit("other", "true");
+    other.task.locks = vec!["port".into()];
+    peer.give("r-2", &other).await;
+    peer.started("r-2").await;
+}
+
+#[tokio::test]
+async fn a_program_inside_of_a_run_keeps_others_out_right_before_a_start() {
+    let place = Place::new().await;
+    let listener = place.listen();
+    let procs = Procs::default();
+    let _runner = place.runner(editor_with_lock(), procs.clone());
+    let (mut peer, ..) = joined(&listener).await;
+    let command = format!("echo $$ >new && mv new pid; {WAIT_FOR_GO}");
+    peer.give("r-1", &place.submit("first", &command)).await;
+    peer.started("r-1").await;
+    let read = || std::fs::read_to_string(place.file("pid")).ok();
+    let pid: i32 = eventually(read).await.trim().parse().unwrap();
+    procs.open_editor();
+    {
+        let mut now = procs.now.lock().unwrap();
+        (now[0].pid, now[0].pgid) = (pid, pid);
+        now[0].start = start_time(pid).unwrap();
+    }
+    let mut second = place.submit("second", "touch ran");
+    second.task.locks = vec!["studio".into()];
+    peer.give("r-2", &second).await;
+    match peer.news().await {
+        FromRunner::Refused { run, report } => {
+            assert_eq!((&*run, report.external.len()), ("r-2", 0));
+            assert!(report.run_locks["r-1"].contains("studio"), "{report:?}");
+        }
+        other => panic!("not refused: {other:?}"),
+    }
+    assert!(!place.file("ran").exists());
+    place.touch("go");
 }
 
 #[tokio::test]

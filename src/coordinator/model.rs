@@ -1,6 +1,6 @@
 //! What `state` works with: its inputs and effects, a run and a runner.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::AddAssign;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
@@ -221,6 +221,9 @@ pub struct Run {
     pub env: Option<Env>,
     /// Slots the run was last seen to take.
     pub observed: u32,
+    /// Locks of the programs that were last seen in it. It holds them, but a nested
+    /// command must not rely on that, so nobody is told.
+    pub observed_locks: BTreeSet<String>,
     /// Cancelled at this time unless its owner comes back.
     pub owner_due: Option<Instant>,
     /// Why it waits, as last announced. The snapshot shows the same, or a
@@ -244,6 +247,7 @@ impl Run {
             record,
             env,
             observed: 0,
+            observed_locks: BTreeSet::new(),
             owner_due: None,
             waiting_for: None,
             announced: None,

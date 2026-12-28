@@ -66,6 +66,9 @@ pub struct ExternalRule {
     /// While the program runs, runs needing this many slots or more wait.
     pub block_from: Option<u32>,
     pub per_instance: bool,
+    /// Held on its runner as long as the program takes slots.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub locks: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,6 +122,8 @@ struct ExternalFile {
     block_from: Option<u32>,
     #[serde(default)]
     per_instance: bool,
+    #[serde(default)]
+    locks: BTreeSet<String>,
 }
 
 fn unix() -> String {
@@ -244,6 +249,7 @@ fn validate_external(rule: ExternalFile) -> anyhow::Result<ExternalRule> {
         when: rule.when,
         block_from: rule.block_from,
         per_instance: rule.per_instance,
+        locks: rule.locks,
     })
 }
 
@@ -274,7 +280,7 @@ mod tests {
         assert!(c.env.is_empty() && c.shared.is_empty());
         assert_eq!(c.max_log, 1_000_000_000);
         assert_eq!(c.external[0].when, When::Running);
-        assert!(!c.external[0].per_instance);
+        assert!(!c.external[0].per_instance && c.external[0].locks.is_empty());
         assert_eq!(c.external[0].block_from, None);
         let os = if cfg!(target_os = "macos") {
             "macos"
@@ -317,6 +323,7 @@ mod tests {
             when = "busy"
             block_from = 4
             per_instance = true
+            locks = ["port", "simulator"]
             "#,
         )
         .unwrap();
@@ -340,6 +347,7 @@ mod tests {
                 when: When::Busy,
                 block_from: Some(4),
                 per_instance: true,
+                locks: BTreeSet::from(["port".into(), "simulator".into()]),
             }]
         );
     }

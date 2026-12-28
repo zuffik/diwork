@@ -559,6 +559,7 @@ mod tests {
             when: When::Running,
             block_from: None,
             per_instance: false,
+            locks: BTreeSet::new(),
         }
     }
 

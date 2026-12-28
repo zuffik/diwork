@@ -69,6 +69,7 @@ impl Machine {
         let nothing_seen = RunnerReport {
             external: Vec::new(),
             observed: BTreeMap::new(),
+            run_locks: BTreeMap::new(),
             pressure: Pressure::Normal,
             load_high: false,
         };
@@ -134,6 +135,7 @@ impl Machine {
         let report = RunnerReport {
             external: observed.external,
             observed: observed.runs,
+            run_locks: observed.run_locks,
             pressure,
             load_high: load > eyes.max_load,
         };

@@ -251,6 +251,13 @@ impl Plan {
             }
         }
 
+        for program in &r.external {
+            if let Some(lock) = q.task.locks.iter().find(|l| program.locks.contains(*l)) {
+                let reason = format!("{name}: lock {lock} held by {}", program.name);
+                return Some(Obstacle::Firm(reason));
+            }
+        }
+
         let weight = weight_on(q, r);
         let blocking: BTreeSet<&str> = r
             .external
@@ -388,6 +395,7 @@ mod tests {
             name: name.into(),
             slots,
             block_from,
+            locks: BTreeSet::new(),
         }
     }
 
@@ -670,6 +678,46 @@ mod tests {
         );
         let locked = task(run("a", 4), |t| t.locks = vec!["port".into()]);
         assert_eq!(check(forced(locked)), "wait: mac: lock port held by x");
+    }
+
+    /// A run that needs the lock `port`.
+    fn with_lock(id: &str, weight: u32) -> Queued {
+        task(run(id, weight), |t| t.locks = vec!["port".into()])
+    }
+
+    /// Eight slots, one of them taken by a program that holds the lock `port`.
+    fn mac_with_server() -> RunnerView {
+        RunnerView {
+            external: vec![ExternalInfo {
+                locks: ["port".into()].into(),
+                ..external("server", 1, None)
+            }],
+            ..mac(8)
+        }
+    }
+
+    #[test]
+    fn a_program_holds_its_lock_against_everyone_who_needs_it_even_with_force() {
+        let waits = "wait: mac: lock port held by server";
+        let queue = [
+            with_lock("a", 1),
+            forced(with_lock("b", 1)),
+            task(run("c", 1), |t| t.locks = vec!["other".into()]),
+            run("d", 1),
+        ];
+        let expected = [waits, waits, "mac/1", "mac/1"];
+        assert_eq!(outcomes(&queue, &[mac_with_server()], &[]), expected);
+        // It is a lock of that machine only.
+        let runners = [mac_with_server(), runner("box", 8)];
+        assert_eq!(outcome(with_lock("a", 1), &runners, &[]), "box/1");
+    }
+
+    #[test]
+    fn a_run_that_waits_for_the_lock_of_a_program_reserves_nothing() {
+        let queue = [waited(3600, with_lock("build", 6)), run("a", 1)];
+        let expected = ["wait: mac: lock port held by server", "mac/1"];
+        let busy = [active("x", "mac", 4)];
+        assert_eq!(outcomes(&queue, &[mac_with_server()], &busy), expected);
     }
 
     #[test]

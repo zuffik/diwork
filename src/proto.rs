@@ -252,6 +252,9 @@ pub struct ExternalInfo {
     pub slots: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub block_from: Option<u32>,
+    /// Held by the program as long as it takes slots. Left out when empty.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub locks: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -364,6 +367,9 @@ pub struct ExternalEvent {
     pub slots: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub block_from: Option<u32>,
+    /// Held by the program as long as it takes slots. Left out when empty.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub locks: BTreeSet<String>,
 }
 
 /// What the coordinator sends to a client.
@@ -536,6 +542,10 @@ pub struct RunnerReport {
     pub external: Vec<ExternalInfo>,
     /// Slots each active run was seen to take.
     pub observed: BTreeMap<RunId, u32>,
+    /// Locks of the rules that the processes of an active run match. The run holds them
+    /// as well as its own.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub run_locks: BTreeMap<RunId, BTreeSet<String>>,
     pub pressure: Pressure,
     pub load_high: bool,
 }
@@ -650,8 +660,10 @@ mod tests {
                 name: "editor".into(),
                 slots: 3,
                 block_from: Some(4),
+                locks: BTreeSet::from(["studio".into()]),
             }],
             observed: BTreeMap::from([("r-91bc".into(), 4)]),
+            run_locks: BTreeMap::from([("r-91bc".into(), BTreeSet::from(["port".into()]))]),
             pressure: Pressure::Warning,
             load_high: true,
         }
@@ -696,6 +708,7 @@ mod tests {
                     name: "editor".into(),
                     slots: 3,
                     block_from: None,
+                    locks: BTreeSet::new(),
                 }],
             }],
             runs: vec![
@@ -808,6 +821,7 @@ mod tests {
             name: "editor".into(),
             slots: 3,
             block_from: Some(4),
+            locks: BTreeSet::from(["studio".into()]),
         };
         let online = RunnerOnline {
             runner: "box".into(),
@@ -1069,6 +1083,26 @@ mod tests {
         let value = serde_json::to_value(RunnerPublic::from(&runner_config())).unwrap();
         assert!(value.get("env").is_none() && value.get("setup").is_none());
         assert_eq!(value["slots"], 8);
+    }
+
+    #[test]
+    fn a_report_and_a_rule_from_before_the_locks_of_programs_are_read() {
+        let report: RunnerReport = serde_json::from_value(json!({
+            "external": [{"name": "editor", "slots": 3}],
+            "observed": {"r-1": 4}, "pressure": "normal", "load_high": false
+        }))
+        .unwrap();
+        assert!(report.external[0].locks.is_empty() && report.run_locks.is_empty());
+        // Nothing new is sent as long as nobody uses it.
+        let value = serde_json::to_value(&report).unwrap();
+        assert!(value.get("run_locks").is_none(), "{value}");
+        assert!(value["external"][0].get("locks").is_none(), "{value}");
+        let rule: ExternalRule = serde_json::from_value(json!({
+            "name": "editor", "process": ["Editor"], "args_contain": null, "slots": 3,
+            "when": "running", "block_from": null, "per_instance": false
+        }))
+        .unwrap();
+        assert!(rule.locks.is_empty());
     }
 
     #[test]

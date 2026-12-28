@@ -360,20 +360,23 @@ impl State {
         runner.load_high = report.load_high;
         let before = std::mem::replace(&mut runner.external, report.external.clone());
         for run in self.runs.iter_mut().filter(|r| r.is_active_on(name)) {
-            run.observed = report.observed.get(&run.record.run).copied().unwrap_or(0);
+            let id = &run.record.run;
+            run.observed = report.observed.get(id).copied().unwrap_or(0);
+            run.observed_locks = report.run_locks.get(id).cloned().unwrap_or_default();
         }
         let event = |e: &ExternalInfo| ExternalEvent {
             runner: name.into(),
             name: e.name.clone(),
             slots: e.slots,
             block_from: e.block_from,
+            locks: e.locks.clone(),
         };
         for gone in &before {
             if !report.external.iter().any(|e| e.name == gone.name) {
                 self.emit(EventBody::ExternalStopped(event(gone)), now);
             }
         }
-        // Also when it now takes another number of slots.
+        // Also when it now takes another number of slots, or other locks.
         for new in report.external.iter().filter(|e| !before.contains(e)) {
             self.emit(EventBody::ExternalStarted(event(new)), now);
         }
@@ -407,6 +410,7 @@ impl State {
         run.record.runner = None;
         run.record.weight = run.record.submit.task.weight;
         run.observed = 0;
+        run.observed_locks.clear();
         run.announced = None;
         run.returned_by = Some(name.into());
         self.effects.push(Effect::Persist(run.record.run.clone()));
@@ -698,13 +702,14 @@ impl State {
         let mut active = Vec::new();
         for run in self.runs.iter().filter(|r| r.record.state.is_active()) {
             let record = &run.record;
+            let declared = record.submit.task.locks.iter();
             let own = Active {
                 run: record.run.clone(),
                 runner: record.runner.clone().unwrap_or_default(),
                 origin: record.submit.origin.clone(),
                 dir: record.submit.dir.clone(),
                 weight: run.weight(),
-                locks: record.submit.task.locks.clone(),
+                locks: declared.chain(&run.observed_locks).cloned().collect(),
             };
             let nested = record.nested.iter().map(|Nested { used, .. }| Active {
                 origin: used.origin.clone(),
@@ -730,6 +735,7 @@ fn by_name(programs: Vec<ExternalInfo>) -> Vec<ExternalInfo> {
                 same.slots = same.slots.saturating_add(program.slots);
                 let limits = [same.block_from, program.block_from];
                 same.block_from = limits.into_iter().flatten().min();
+                same.locks.extend(program.locks);
             }
             None => all.push(program),
         }

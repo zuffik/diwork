@@ -165,11 +165,14 @@ kind = "test"
 - A run starts when enough slots are free. Smaller runs may overtake a larger one. When
   the larger one has waited for 5 minutes only for slots, they are held for it.
 - There is one run at a time in a directory.
+- Runs that need the same lock never run at the same time. A program that you start without
+  diwork can hold a lock too, for example so that there is only one emulator on the machine.
 - Nothing new starts while macOS reports that memory is low, or while the load is above
   1.5 for each core.
 - What already runs is never paused. A run is ended after its time limit, 60 minutes by
   default.
-- `--force` starts a run without regard to slots, memory, load and other programs.
+- `--force` starts a run without regard to slots, memory, load and what other programs take. It
+  still waits for its directory and its locks.
 
 ## For other programs
 

@@ -60,7 +60,8 @@ pub async fn settle(
     log: io::Result<PathBuf>,
     cancelled: Arc<AtomicBool>,
 ) -> Settled {
-    if !start.submit.force {
+    // With force only a lock can keep it from starting.
+    if !start.submit.force || !start.submit.task.locks.is_empty() {
         let report = machine.look().await;
         if !fits(cfg, &report, &start, active) {
             return Settled::Refused(report);
@@ -86,6 +87,8 @@ fn fits(cfg: &RunnerConfig, report: &RunnerReport, start: &Start, mut active: Ve
     for a in &mut active {
         let observed = report.observed.get(&a.run).copied().unwrap_or(0);
         a.weight = a.weight.max(observed);
+        let locks = report.run_locks.get(&a.run).into_iter().flatten();
+        a.locks.extend(locks.cloned());
     }
     let runner = RunnerView {
         name: cfg.name.clone(),
@@ -107,7 +110,7 @@ fn fits(cfg: &RunnerConfig, report: &RunnerReport, start: &Start, mut active: Ve
         origin: start.submit.origin.clone(),
         dir: start.submit.dir.clone(),
         task: start.submit.task.clone(),
-        force: false,
+        force: start.submit.force,
         waited: Duration::ZERO,
     };
     let decision = decide(&[run], &[runner], &active).pop();

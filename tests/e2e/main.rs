@@ -170,6 +170,32 @@ fn build_waits_for_the_editor_and_starts_when_it_closes() {
 }
 
 #[test]
+fn the_lock_of_a_program_keeps_out_who_needs_it_even_with_force() {
+    let place = Place::new();
+    let editor = "[[external]]\nname = \"editor\"\nprocess = [\"Editor\"]\n\
+                  slots = 1\nlocks = [\"studio\"]\n";
+    std::fs::write(place.path("config/runner.toml"), runner_toml(editor)).unwrap();
+    place.processes(json!([{
+        "pid": 999_999, "ppid": 1, "pgid": 999_999, "start": 1,
+        "exe": "Editor", "args": "", "cpu_cores": 0.0,
+    }]));
+    place.start("coordinator");
+    place.start("runner");
+    let waits = "diwork: waiting: box: lock studio held by editor\n";
+    let mut plain = place.client(["--lock", "studio", "work", "echo plain"]);
+    plain.until_err(waits);
+    let mut forced = place.client(["--force", "--lock", "studio", "config", "echo forced"]);
+    forced.until_err(waits);
+    // Who does not need it does not wait.
+    let other = place.client(["home", "echo other"]).end();
+    assert_eq!((other.code, other.out()), (Some(0), "other\n"));
+    assert!(plain.is_running() && forced.is_running());
+    place.processes(json!([]));
+    assert_eq!(plain.end().out(), "plain\n");
+    assert_eq!(forced.end().out(), "forced\n");
+}
+
+#[test]
 fn symlinked_directory_shares_the_lock_with_the_real_one() {
     let place = Place::running();
     std::os::unix::fs::symlink(place.path("work"), place.path("link")).unwrap();
