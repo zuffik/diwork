@@ -134,21 +134,7 @@ impl Place {
 
     /// With more variables.
     pub fn start_with(&self, service: &'static str, env: &[(&str, &str)]) {
-        let log = File::options()
-            .create(true)
-            .append(true)
-            .open(self.path(service))
-            .unwrap();
-        let child = self
-            .diwork()
-            .args(["daemon", service])
-            .env("DIWORK_TEST_PROCS", self.path("procs.json"))
-            .envs(env.iter().copied())
-            .stdout(log.try_clone().unwrap())
-            .stderr(log)
-            .spawn()
-            .unwrap();
-        self.services.borrow_mut().push((service, child));
+        self.spawn(service, service, env);
         if service == "coordinator" {
             eventually("a coordinator", || {
                 UnixStream::connect(self.path("state/diwork.sock")).ok()
@@ -163,6 +149,25 @@ impl Place {
                 (self.ask(why)["runner"] == "box").then_some(())
             });
         }
+    }
+
+    /// Starts a service under a name, which its log has too.
+    pub fn spawn(&self, name: &'static str, service: &str, env: &[(&str, &str)]) {
+        let log = File::options()
+            .create(true)
+            .append(true)
+            .open(self.path(name))
+            .unwrap();
+        let child = self
+            .diwork()
+            .args(["daemon", service])
+            .env("DIWORK_TEST_PROCS", self.path("procs.json"))
+            .envs(env.iter().copied())
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        self.services.borrow_mut().push((name, child));
     }
 
     /// Sends a signal to a service and waits for its end.
@@ -246,7 +251,7 @@ impl Drop for Place {
             }
         }
         if std::thread::panicking() {
-            for service in ["coordinator", "runner"] {
+            for service in ["coordinator", "runner", "far"] {
                 let log = std::fs::read_to_string(self.path(service)).unwrap_or_default();
                 eprintln!("--- {service}:\n{log}");
             }

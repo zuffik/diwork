@@ -1,7 +1,7 @@
-//! The two services of diwork on this Mac, which launchd starts at login and keeps
-//! running. Each one is installed, updated and removed on its own.
+//! The two services of diwork on this machine, which launchd or systemd starts at login
+//! and keeps running. Each one is installed, updated and removed on its own.
 //!
-//! `Mac` has every place that is written to and the way to talk to launchd, so
+//! `Machine` has every place that is written to and the way to talk to them, so
 //! tests never touch the real ones.
 
 mod choice;
@@ -10,16 +10,19 @@ mod install;
 mod interrupt;
 mod launchd;
 mod log;
+mod network;
 mod program;
 mod record;
 mod runs;
 mod settings;
 mod staged;
+mod systemd;
 mod ui;
 mod uninstall;
 
 use std::ffi::{CStr, OsStr, OsString};
 use std::io;
+use std::net::SocketAddr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -33,6 +36,8 @@ pub use default_config::default_config;
 pub use interrupt::{Cancelled, Interrupt, listen};
 pub use launchd::{Reply, plist};
 pub use log::tidy_log;
+pub use network::Peer;
+pub use systemd::unit_file;
 pub use ui::{Plain, Terminal, Ui};
 
 const BINARY: &str = "diwork";
@@ -74,34 +79,93 @@ impl Service {
     }
 }
 
-/// Where the services live and how to reach launchd.
-pub struct Mac<'a> {
+/// Who starts the services and keeps them running.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Manager {
+    Launchd,
+    Systemd,
+}
+
+impl Manager {
+    fn ours() -> Manager {
+        match cfg!(target_os = "macos") {
+            true => Manager::Launchd,
+            false => Manager::Systemd,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Manager::Launchd => "launchd",
+            Manager::Systemd => "systemd",
+        }
+    }
+
+    /// Where it looks for the files of services, in the home directory.
+    fn directory(self) -> &'static str {
+        match self {
+            Manager::Launchd => AGENTS,
+            Manager::Systemd => systemd::UNITS,
+        }
+    }
+
+    fn file_of(self, service: Service) -> String {
+        match self {
+            Manager::Launchd => format!("{}.plist", service.label()),
+            Manager::Systemd => systemd::unit(service),
+        }
+    }
+
+    fn program_in(self, file: &str) -> Option<PathBuf> {
+        match self {
+            Manager::Launchd => launchd::program_in(file),
+            Manager::Systemd => systemd::program_in(file),
+        }
+    }
+
+    /// The file for a service that runs `exe`.
+    fn file(self, service: Service, exe: &Path, state: &Path) -> anyhow::Result<String> {
+        match self {
+            Manager::Launchd => Ok(plist(service, exe, &["daemon", service.name()], state)),
+            Manager::Systemd => unit_file(service, exe, state),
+        }
+    }
+}
+
+/// Where the services live and how to reach whoever keeps them running.
+pub struct Machine<'a> {
     /// This program, as it was started.
     pub exe: PathBuf,
     /// The directory for a copy of it, if one is needed.
     pub bin: PathBuf,
-    /// The directory of the property lists.
+    pub manager: Manager,
+    /// The directory of the property lists or units.
     pub agents: PathBuf,
     pub config: PathBuf,
     pub state: PathBuf,
-    /// The login session, `gui/<uid>`.
+    /// The login session for launchd, `gui/<uid>`.
     pub domain: String,
     /// The name of this machine.
     pub host: String,
     /// The PATH of the user.
     pub path: OsString,
-    /// Makes the `runner.toml` for a machine that has none, with this coordinator.
-    pub default_config: &'a dyn Fn(&str) -> String,
+    /// The name of the user, for others to log in with.
+    pub user: String,
+    /// Makes the `runner.toml` for a machine that has none, with this coordinator and how
+    /// it is reached with ssh, if that is on another machine.
+    pub default_config: &'a dyn Fn(&str, Option<&str>) -> String,
+    /// Other machines that may have a coordinator.
+    pub peers: &'a dyn Fn() -> Vec<Peer>,
     pub online_within: Duration,
-    /// Runs `launchctl` with these arguments.
-    pub launchctl: &'a dyn Fn(&[&str]) -> io::Result<Reply>,
+    /// Runs `launchctl` or `systemctl --user` with these arguments.
+    pub control: &'a dyn Fn(&[&str]) -> io::Result<Reply>,
     pub ui: &'a dyn Ui,
     pub interrupt: &'a Interrupt,
 }
 
-/// Installs or updates the coordinator on this machine.
-pub async fn install_coordinator(force: bool) -> anyhow::Result<i32> {
-    here(async |mac| mac.install_coordinator(force).await).await
+/// Installs or updates the coordinator on this machine. `listen` is for other machines.
+pub async fn install_coordinator(listen: Option<SocketAddr>, force: bool) -> anyhow::Result<i32> {
+    here(async |mac| mac.install_coordinator(listen, force).await).await
 }
 
 /// The same for the runner. `coordinator` is what `--coordinator` says.
@@ -115,30 +179,37 @@ pub async fn uninstall(service: Service, force: bool) -> anyhow::Result<i32> {
 }
 
 /// Returns the exit code. What went wrong is said as the rest was.
-async fn here(act: impl AsyncFnOnce(&Mac<'_>) -> anyhow::Result<()>) -> anyhow::Result<i32> {
+async fn here(act: impl AsyncFnOnce(&Machine<'_>) -> anyhow::Result<()>) -> anyhow::Result<i32> {
     ensure!(
-        cfg!(target_os = "macos"),
-        "the services can be installed only on macOS for now"
+        cfg!(any(target_os = "macos", target_os = "linux")),
+        "the services can be installed only on macOS and Linux"
     );
-    let home = home()?;
+    let (home, user) = account()?;
+    let manager = Manager::ours();
     let interrupt = listen();
     let ui = ui::ui(interrupt);
     let host = host();
-    let mac = Mac {
+    let mac = Machine {
         exe: std::env::current_exe().context("cannot find this program")?,
         bin: home.join(".local/bin"),
-        agents: home.join(AGENTS),
+        manager,
+        agents: home.join(manager.directory()),
         config: paths::config_dir()?,
         state: paths::state_dir()?,
         domain: format!("gui/{}", unsafe { libc::getuid() }),
         host: default_config::machine_name(&host),
         path: std::env::var_os("PATH").unwrap_or_default(),
-        default_config: &|coordinator| {
+        user,
+        default_config: &|coordinator, ssh| {
             let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-            default_config(coordinator, &host, cores, has_xcode(interrupt))
+            default_config(coordinator, ssh, &host, cores, &capabilities(interrupt))
         },
         online_within: ONLINE_WITHIN,
-        launchctl: &|args| launchd::launchctl(args, interrupt),
+        peers: &|| network::tailnet(interrupt),
+        control: &|args| match manager {
+            Manager::Launchd => launchd::launchctl(args, interrupt),
+            Manager::Systemd => systemd::systemctl(args, interrupt),
+        },
         ui: ui.as_ref(),
         interrupt,
     };
@@ -151,10 +222,14 @@ async fn here(act: impl AsyncFnOnce(&Mac<'_>) -> anyhow::Result<()>) -> anyhow::
     })
 }
 
-/// The property list of a service that is installed on this machine, also if launchd does
-/// not know it for now.
+/// The file of a service that is installed on this machine, also if launchd or systemd
+/// does not know it for now.
 pub fn list_if_installed(service: Service) -> Option<PathBuf> {
-    let list = launchd::list_in(&home().ok()?.join(AGENTS), service);
+    let manager = Manager::ours();
+    let home = account().ok()?.0;
+    let list = home
+        .join(manager.directory())
+        .join(manager.file_of(service));
     list.exists().then_some(list)
 }
 
@@ -170,15 +245,17 @@ fn path_hint(bin: &Path, path: &OsStr) -> Option<String> {
     })
 }
 
-/// The home directory that launchd gives to the services, if this process means
-/// the same directories as they will.
-fn home() -> anyhow::Result<PathBuf> {
+/// The home directory that the services get, if this process means the same directories
+/// as they will. And the name of the user.
+fn account() -> anyhow::Result<(PathBuf, String)> {
     let entry = unsafe { libc::getpwuid(libc::getuid()) };
     ensure!(!entry.is_null(), "there is no account for this user");
+    let user = unsafe { CStr::from_ptr((*entry).pw_name) };
+    let user = user.to_string_lossy().into_owned();
     let home = unsafe { CStr::from_ptr((*entry).pw_dir) };
     let home = PathBuf::from(OsStr::from_bytes(home.to_bytes()));
     same_places(&home, |name| std::env::var_os(name))?;
-    Ok(home)
+    Ok((home, user))
 }
 
 fn same_places(home: &Path, var: impl Fn(&str) -> Option<OsString>) -> anyhow::Result<()> {
@@ -198,7 +275,7 @@ fn same_places(home: &Path, var: impl Fn(&str) -> Option<OsString>) -> anyhow::R
     let text = home.to_str().unwrap_or("\0");
     ensure!(
         !text.contains(char::is_control),
-        "the path of the home directory cannot be written to a property list"
+        "the path of the home directory cannot be written to the file of a service"
     );
     Ok(())
 }
@@ -210,6 +287,15 @@ fn host() -> String {
     unsafe { libc::gethostname(name.as_mut_ptr().cast(), size) };
     let name = CStr::from_bytes_until_nul(&name).unwrap_or_default();
     name.to_string_lossy().into_owned()
+}
+
+/// What this machine can be seen to have.
+fn capabilities(interrupt: &Interrupt) -> Vec<&'static str> {
+    match cfg!(target_os = "macos") {
+        true if has_xcode(interrupt) => vec!["macos", "xcode"],
+        true => vec!["macos"],
+        false => vec!["linux"],
+    }
 }
 
 fn has_xcode(interrupt: &Interrupt) -> bool {
@@ -277,18 +363,21 @@ mod tests {
             })
         };
         let interrupt = Interrupt::new();
-        let mac = Mac {
+        let mac = Machine {
             exe: std::env::current_exe().unwrap(),
             bin: path("bin"),
+            manager: Manager::Launchd,
             agents: path("agents"),
             config: path("config"),
             state: path("state"),
             domain: "gui/1".into(),
             host: "box".into(),
             path: OsString::new(),
-            default_config: &|c| default_config(c, "box", 8, false),
+            user: "u".into(),
+            default_config: &|c, ssh| default_config(c, ssh, "box", 8, &[]),
+            peers: &Vec::new,
             online_within: Duration::from_secs(1),
-            launchctl: &launchctl,
+            control: &launchctl,
             ui: &Plain,
             interrupt: &interrupt,
         };

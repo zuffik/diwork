@@ -77,7 +77,10 @@ fn a_task_of_the_project_hides_a_global_one_as_described() {
     let config = root.path().join("config.toml");
     std::fs::write(&config, global).unwrap();
     std::fs::write(root.path().join("diwork.toml"), project).unwrap();
-    let task = |command| resolve(root.path(), command, &Overrides::default(), &config).unwrap();
+    let task = |command| {
+        let resolved = resolve(root.path(), command, &Overrides::default(), &config);
+        resolved.unwrap().0
+    };
     let (app, docs) = (task("make app"), task("make docs"));
     assert_eq!((app.weight, app.locks.len()), (4, 0));
     assert_eq!((docs.weight, docs.locks.len()), (6, 1));

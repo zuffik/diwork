@@ -37,10 +37,8 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
 
-  # The program compiles for Linux but does not work there yet (stage 2). Some helpers of the
-  # tests are unused there, so clippy looks only at the program, and no test runs.
   linux:
-    name: Compiles (${{ matrix.runner }})
+    name: Tests (${{ matrix.runner }})
     strategy:
       fail-fast: false
       matrix:
@@ -53,8 +51,8 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal --component clippy --no-self-update
       - run: rustup default stable
-      - run: cargo clippy --locked -- -D warnings
-      - run: cargo build --locked --all-targets
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
 
   minimum-rust:
     name: Oldest supported Rust

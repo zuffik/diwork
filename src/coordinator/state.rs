@@ -7,11 +7,13 @@ use std::time::{Duration, Instant};
 pub use super::model::{Effect, Env, Input, Nested, Now, RunRecord, RunnerRecord, Timing, UsedDir};
 use super::model::{Run, Runner, queued, rfc3339, since};
 use crate::proto::{
-    API, Event, EventBody, ExternalEvent, ExternalInfo, FinishedRun, RunEvent, RunId, RunInfo,
-    RunState, RunnerEvent, RunnerHello, RunnerOnline, RunnerReport, Snapshot, Submit, ToRunner,
+    API, CopyTo, Event, EventBody, ExternalEvent, ExternalInfo, FinishedRun, RunEvent, RunId,
+    RunInfo, RunState, RunnerEvent, RunnerHello, RunnerOnline, RunnerReport, Snapshot, Submit,
+    ToRunner,
 };
 use crate::scheduler::{Active, Outcome, Queued, RunnerView, decide};
 use crate::version::version;
+use crate::workdir::copy_name;
 
 /// The longest pause before a runner is given a run again that it keeps refusing.
 const MAX_RETRY_S: u64 = 30;
@@ -62,6 +64,10 @@ impl State {
             let owned = !record.submit.detach && !record.state.is_over();
             let mut run = Run::new(record, env, now);
             run.owner_due = owned.then_some(owner_due);
+            if run.record.state == RunState::Syncing {
+                // Its runner is not connected yet, so nothing could start there.
+                run.back_to_queue();
+            }
             state.runs.push(run);
         }
         for record in runners {
@@ -98,6 +104,7 @@ impl State {
                 run,
                 report,
             } => self.refused(&runner, &run, report, now),
+            Input::Copied { run, id, error } => self.copied(&run, id, error, now),
             Input::Finished { runner, ended } => {
                 if let Some(i) = self.active_on(&ended.run, &runner) {
                     self.finished(i, ended, now);
@@ -172,7 +179,9 @@ impl State {
     fn info_of(&self, run: &Run) -> RunInfo {
         let mut info = run.info();
         let runner = info.runner.as_ref().and_then(|r| self.runners.get(r));
-        info.runner_offline = info.state.is_active() && !runner.is_some_and(|r| r.online);
+        // What is left to do while it is `pulling` does not need the runner.
+        let needs_it = info.state.is_active() && info.state != RunState::Pulling;
+        info.runner_offline = needs_it && !runner.is_some_and(|r| r.online);
         info
     }
 
@@ -243,6 +252,7 @@ impl State {
             reason: None,
             incomplete: false,
             cancel: None,
+            copy_to: None,
             nested: Vec::new(),
         };
         self.next_order += 1;
@@ -256,8 +266,14 @@ impl State {
         run.owner_due = None;
         let state = &run.record.state;
         // An unknown state may be one before it has a runner.
-        let waits = *state == RunState::Queued || run.record.runner.is_none();
+        let waits =
+            matches!(state, RunState::Queued | RunState::Syncing) || run.record.runner.is_none();
         match state.is_over() {
+            // The command itself was not cancelled.
+            false if *state == RunState::Pulling => {
+                let why = format!("its outputs were not copied back: {reason}");
+                self.pulled(i, Some(why), now)
+            }
             false if waits => self.end(i, RunState::Cancelled, Some(reason.into()), now),
             false if run.record.cancel.is_none() => {
                 run.record.cancel = Some(reason.into());
@@ -307,6 +323,7 @@ impl State {
             let event = RunnerOnline {
                 runner: info.name,
                 version: info.version,
+                remote: info.remote,
                 draining: info.draining,
                 slots: info.slots,
                 used: info.used,
@@ -360,6 +377,13 @@ impl State {
         runner.version = None;
         // Not known any more. That it is offline says enough.
         runner.blocked = None;
+        for i in 0..self.runs.len() {
+            let run = &mut self.runs[i];
+            if run.record.state == RunState::Syncing && run.record.runner.as_deref() == Some(name) {
+                run.back_to_queue();
+                self.effects.push(Effect::Persist(run.record.run.clone()));
+            }
+        }
         let event = RunnerEvent {
             runner: name.into(),
         };
@@ -423,13 +447,7 @@ impl State {
             return self.end(i, RunState::Lost, Some(reason), now);
         }
         let run = &mut self.runs[i];
-        run.record.state = RunState::Queued;
-        run.record.runner = None;
-        run.record.weight = run.record.submit.task.weight;
-        run.observed = 0;
-        run.observed_locks.clear();
-        run.announced = None;
-        run.returned_by = Some(name.into());
+        run.back_to_queue();
         self.effects.push(Effect::Persist(run.record.run.clone()));
 
         // Usually the report explains the refusal and the scheduler waits. If it
@@ -446,6 +464,33 @@ impl State {
         }
     }
 
+    fn copied(&mut self, run: &str, id: u64, error: Option<String>, now: Now) {
+        let Some(i) = self.copying(run, id) else {
+            return;
+        };
+        let record = &self.runs[i].record;
+        let name = record.runner.clone().unwrap_or_default();
+        match (&record.state, error) {
+            (RunState::Pulling, error) => {
+                let why = error.map(|e| format!("its outputs were not copied back: {e}"));
+                self.pulled(i, why, now)
+            }
+            (_, Some(e)) => {
+                let reason = format!("its directory could not be copied to {name}: {e}");
+                self.end(i, RunState::Cancelled, Some(reason), now)
+            }
+            _ => self.start(i, name, now),
+        }
+    }
+
+    /// The end of a run whose outputs are back, or never will be.
+    fn pulled(&mut self, i: usize, problem: Option<String>, now: Now) {
+        let known = self.runs[i].record.reason.clone();
+        let reasons: Vec<String> = known.into_iter().chain(problem).collect();
+        let reason = (!reasons.is_empty()).then(|| reasons.join("; "));
+        self.end(i, RunState::Finished, reason, now);
+    }
+
     fn finished(&mut self, i: usize, ended: FinishedRun, now: Now) {
         let record = &mut self.runs[i].record;
         record.exit_code = ended.exit_code;
@@ -456,6 +501,14 @@ impl State {
                 let duration = Duration::try_from_secs_f64(ended.duration_s).unwrap_or_default();
                 record.started_at =
                     Some(rfc3339(now.wall.checked_sub(duration).unwrap_or(now.wall)));
+            }
+            let outputs = record.submit.copy.as_ref().map(|c| !c.outputs.is_empty());
+            if record.copy_to.is_some() && outputs == Some(true) && record.cancel.is_none() {
+                record.state = RunState::Pulling;
+                record.reason = ended.reason;
+                let event = EventBody::RunPulling(self.runs[i].event());
+                self.effects.push(Effect::Persist(ended.run));
+                return self.emit(event, now);
             }
             return self.end(i, RunState::Finished, ended.reason, now);
         }
@@ -556,18 +609,50 @@ impl State {
         if let Some(r) = self.runners.get_mut(&runner) {
             r.record.last_assigned = last.unwrap_or(0) + 1;
         }
+        let config = self.runners.get(&runner).map(|r| &r.record.config);
+        let copy_to = config.filter(|c| c.is_remote()).and_then(|config| {
+            let name = copy_name(&self.runs[i].record.submit)?;
+            Some(CopyTo {
+                // Each assignment has events of its own.
+                id: self.seq,
+                ssh: config.ssh.clone()?,
+                path: format!("{}/{name}", config.work.as_ref()?),
+            })
+        });
         let run = &mut self.runs[i];
-        run.record.state = RunState::Assigned;
         run.record.runner = Some(runner.clone());
+        run.record.copy_to = copy_to;
         run.record.weight = weight;
         run.waiting_for = None;
         run.retry_at = None;
+        self.effects.push(Effect::PersistRunner(runner.clone()));
+        if run.record.copy_to.is_none() {
+            return self.start(i, runner, now);
+        }
+        // Starts once the client has copied the directory.
+        run.record.state = RunState::Syncing;
+        let event = EventBody::RunSyncing(run.event());
+        self.effects.push(Effect::Persist(run.record.run.clone()));
+        self.emit(event, now);
+    }
+
+    /// Gives a run to its runner.
+    fn start(&mut self, i: usize, runner: String, now: Now) {
+        let run = &mut self.runs[i];
+        run.record.state = RunState::Assigned;
         let id = run.record.run.clone();
         let mut submit = run.record.submit.clone();
         submit.env = run.env.clone().unwrap_or_default();
+        if run.record.copy_to.is_some() {
+            // The others are about this machine, and may be secret.
+            let goes = submit.copy.as_ref().map(|c| c.env.as_slice());
+            submit
+                .env
+                .retain(|name, _| goes.unwrap_or_default().contains(name));
+        }
+        let weight = run.record.weight;
         let event = EventBody::RunAssigned(run.event());
         self.effects.push(Effect::Persist(id.clone()));
-        self.effects.push(Effect::PersistRunner(runner.clone()));
         self.emit(event, now);
         let start = ToRunner::Start {
             run: id,
@@ -694,6 +779,26 @@ impl State {
         self.runs.iter().position(|r| r.record.run == run)
     }
 
+    /// The run if its client is asked for this copy.
+    fn copying(&self, run: &str, id: u64) -> Option<usize> {
+        self.find(run).filter(|&i| {
+            let record = &self.runs[i].record;
+            record.is_copying() && record.copy_to.as_ref().is_some_and(|c| c.id == id)
+        })
+    }
+
+    pub fn is_copying(&self, run: &str, id: u64) -> bool {
+        self.copying(run, id).is_some()
+    }
+
+    /// The names of the copies on a runner that clients use now.
+    pub fn copies_in_use(&self, runner: &str) -> Vec<String> {
+        let runs = self.runs.iter().map(|r| &r.record);
+        runs.filter(|r| r.state.is_active() && r.runner.as_deref() == Some(runner))
+            .filter_map(|r| copy_name(&r.submit))
+            .collect()
+    }
+
     fn active_on(&self, run: &str, runner: &str) -> Option<usize> {
         self.find(run)
             .filter(|&i| self.runs[i].is_active_on(runner))
@@ -719,14 +824,16 @@ impl State {
         let mut active = Vec::new();
         for run in self.runs.iter().filter(|r| r.record.state.is_active()) {
             let record = &run.record;
-            let declared = record.submit.task.locks.iter();
+            // Its command has ended, so only the directory is still in use.
+            let pulls = record.state == RunState::Pulling;
+            let locks = record.submit.task.locks.iter().chain(&run.observed_locks);
             let own = Active {
                 run: record.run.clone(),
                 runner: record.runner.clone().unwrap_or_default(),
                 origin: record.submit.origin.clone(),
                 dir: record.submit.dir.clone(),
-                weight: run.weight(),
-                locks: declared.chain(&run.observed_locks).cloned().collect(),
+                weight: if pulls { 0 } else { run.weight() },
+                locks: locks.filter(|_| !pulls).cloned().collect(),
             };
             let nested = record.nested.iter().map(|Nested { used, .. }| Active {
                 origin: used.origin.clone(),

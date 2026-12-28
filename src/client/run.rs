@@ -4,6 +4,7 @@
 use std::cell::Cell;
 use std::future::{pending, poll_fn, ready};
 use std::io::{self, ErrorKind, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::ptr::null;
@@ -18,8 +19,9 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::oneshot;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 
+use super::copy::{Copier, Copying, MISSING};
 use super::print::{self, Messages, Output, Printing, Room};
-use super::{Conn, Incoming, Prepared, QUIET, RETRY, is_nested, nested, refusal, say};
+use super::{Asked, Conn, Incoming, Prepared, QUIET, RETRY, is_nested, nested, refusal, say};
 use crate::cli::FAILED;
 use crate::proto::{Request, Response, RunId, RunInfo, RunState};
 
@@ -35,11 +37,17 @@ const LEAVE_WITHIN: Duration = Duration::from_secs(20);
 
 /// Runs what was asked for and returns the exit code of the client.
 pub async fn run(prepared: Prepared) -> anyhow::Result<i32> {
-    let Prepared {
+    let Asked {
         request,
         socket,
         machine,
-    } = prepared;
+    } = match prepared {
+        Prepared::Here(asked) => *asked,
+        // Returns only if it fails.
+        Prepared::Elsewhere(mut command) => {
+            return Err(command.exec()).context("cannot start bash");
+        }
+    };
     // A signal still ends the client by itself: there is nothing to clean up.
     let mut conn = match is_nested() {
         true => Conn::open_patiently(&socket).await?,
@@ -57,6 +65,13 @@ pub async fn run(prepared: Prepared) -> anyhow::Result<i32> {
     let detach = match &request {
         Request::Submit(submit) => submit.detach,
         _ => return why(conn, request).await,
+    };
+    let copier = match &request {
+        Request::Submit(submit) => submit.copy.clone().map(|spec| Copier {
+            spec,
+            dir: submit.dir.clone(),
+        }),
+        _ => None,
     };
     let mut signals = Signals::new()?;
     let unknown = "it is not known whether the command was queued";
@@ -80,7 +95,7 @@ pub async fn run(prepared: Prepared) -> anyhow::Result<i32> {
         writeln!(io::stdout(), "{run}").with_context(|| format!("{run} is queued"))?;
         return Ok(0);
     }
-    follow(run, conn, socket, signals).await
+    follow(run, conn, socket, copier, signals).await
 }
 
 async fn why(mut conn: Conn, request: Request) -> anyhow::Result<i32> {
@@ -104,6 +119,7 @@ async fn follow(
     run: RunId,
     conn: Conn,
     socket: PathBuf,
+    copier: Option<Copier>,
     mut signals: Signals,
 ) -> anyhow::Result<i32> {
     let Printing {
@@ -116,6 +132,8 @@ async fn follow(
         run: run.clone(),
         socket: socket.clone(),
         owner: true,
+        copier,
+        copying: None,
         what: Follow::Output,
         next: 0,
         gap_at: None,
@@ -305,6 +323,8 @@ pub(super) async fn attach(
         run: run.clone(),
         socket,
         owner: false,
+        copier: None,
+        copying: None,
         what,
         next: 0,
         gap_at: None,
@@ -354,6 +374,9 @@ struct Follower {
     socket: PathBuf,
     /// The run is cancelled when the client does not come back.
     owner: bool,
+    /// Copies for a run on another machine.
+    copier: Option<Copier>,
+    copying: Option<Copying>,
     what: Follow,
     /// Where the output goes on that has not arrived yet.
     next: u64,
@@ -545,6 +568,10 @@ impl Follower {
                 self.going(info);
             }
             Response::Run(info) => {
+                // Without its outputs a command has not done what it should.
+                let back = "were not copied back: ";
+                let not_back = info.reason.as_deref().and_then(|r| r.split_once(back));
+                self.incomplete |= not_back.is_some_and(|(_, why)| !why.starts_with(MISSING));
                 return Heard::End(match self.incomplete {
                     true => End::Incomplete(Box::new(info)),
                     false => End::Over(Box::new(info)),
@@ -581,7 +608,34 @@ impl Follower {
         last != reason && (!differ_in_numbers(last, reason) || at.elapsed() >= NUMBERS_EVERY)
     }
 
+    /// Starts or ends a copy, if the run has come to that.
+    fn copy(&mut self, info: &RunInfo) {
+        let Some((to, copier)) = info.copy_to.as_ref().zip(self.copier.as_ref()) else {
+            self.copying = None;
+            return;
+        };
+        let current = self.copying.as_ref();
+        if current.is_some_and(|c| c.is_for(to.id, &info.state)) {
+            return;
+        }
+        // The old one first, as they would write to the same place.
+        self.copying = None;
+        let runner = info.runner.as_deref().unwrap_or_default();
+        self.messages.say(match info.state {
+            RunState::Pulling => format!("copying the outputs back from {runner}"),
+            _ => format!("copying {} to {runner}", info.project),
+        });
+        self.copying = Some(Copying::start(
+            copier.clone(),
+            self.run.clone(),
+            to.clone(),
+            info.state.clone(),
+            self.socket.clone(),
+        ));
+    }
+
     fn going(&mut self, info: RunInfo) {
+        self.copy(&info);
         if let Some(reason) = info.waiting_for
             && self.is_news(&reason)
         {
@@ -672,6 +726,7 @@ mod tests {
             locks: Vec::new(),
             priority: 0,
             reason: reason.map(Into::into),
+            copy_to: None,
         }
     }
 
@@ -759,6 +814,8 @@ mod tests {
         let follower = Follower {
             run: "r-1".into(),
             owner: true,
+            copier: None,
+            copying: None,
             what: Follow::Output,
             socket: dir.path().join("diwork.sock"),
             next: 0,
@@ -963,9 +1020,9 @@ mod tests {
         let line = |state: RunState, code| {
             serde_json::to_string(&Response::Run(info(state, code, None))).unwrap()
         };
-        let syncing = line(RunState::Unknown("syncing".into()), None);
+        let paused = line(RunState::Unknown("paused".into()), None);
         let end = line(RunState::Finished, Some(3));
-        let (end, asked) = after(&[&syncing, &end], vec![]).await;
+        let (end, asked) = after(&[&paused, &end], vec![]).await;
         assert_eq!(verdict("r-1", end, None), (3, None));
         assert!(asked.is_empty());
     }

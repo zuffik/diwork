@@ -101,13 +101,13 @@ fn what_a_later_version_adds_is_shown_as_it_is() {
                      "external": [], "new": 1}],
         "runs": [
             {"run": "r-aaaaaaaa", "project": "shop", "dir": "/work/shop", "id": "web",
-             "kind": "deploy", "state": "syncing", "runner": "box", "weight": 4, "new": {}},
+             "kind": "deploy", "state": "paused", "runner": "box", "weight": 4, "new": {}},
             {"run": "r-bbbbbbbb", "project": "game", "dir": "/work/game", "id": "all",
              "kind": "build", "state": "held", "weight": 2, "waiting_for": "somebody"}],
     });
     let snapshot = snapshot.to_string();
     let status = answered(&place, &["status"], &snapshot);
-    let expected = "box  4/8   shop web (deploy, syncing) 4\n\
+    let expected = "box  4/8   shop web (deploy, paused) 4\n\
                     held       game all (build, 2) · somebody\n";
     assert_eq!((status.code, status.out()), (Some(0), expected));
     let list = answered(&place, &["runner", "list"], &snapshot);

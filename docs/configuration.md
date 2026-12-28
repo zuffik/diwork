@@ -1,10 +1,11 @@
 # Configuration
 
-There are three files, all in [TOML](https://toml.io) and all with their own purpose:
+There are four files, all in [TOML](https://toml.io) and all with their own purpose:
 
 | File | What it describes | When a change takes effect |
 |---|---|---|
 | `~/.config/diwork/runner.toml` | [this machine](#runnertoml) | after `diwork runner install` |
+| `~/.config/diwork/coordinator.toml` | [where other machines connect](#other-machines) | after `diwork coordinator install` |
 | `diwork.toml` in a project | [the commands of the project](#diworktoml-and-configtoml) | with the next command |
 | `~/.config/diwork/config.toml` | commands in any project, with the same keys | with the next command |
 
@@ -22,6 +23,7 @@ A key that diwork does not know is an error that names the file and the key.
 
 - [Installing and updating the services](#installing-and-updating-the-services)
 - [`runner.toml`](#runnertoml)
+- [Other machines](#other-machines)
 - [Programs outside of diwork](#programs-outside-of-diwork)
 - [`diwork.toml` and `config.toml`](#diworktoml-and-configtoml)
 - [Which task a command gets](#which-task-a-command-gets)
@@ -36,8 +38,8 @@ A key that diwork does not know is an error that names the file and the key.
 
 ## Installing and updating the services
 
-The coordinator and the runner are installed on their own, each as a LaunchAgent of your
-user:
+The coordinator and the runner are installed on their own, each as a service of your
+user, a LaunchAgent on macOS and a unit of `systemd --user` on Linux:
 
 | Command | What it does |
 |---|---|
@@ -52,8 +54,11 @@ and the logs.
 **Which coordinator.** A runner is installed only if its coordinator answers. The first
 time, `diwork runner install` lists those that it finds and asks. Later it keeps
 `coordinator` from `runner.toml`. `--coordinator local` chooses the one on this machine without
-asking. It is needed in a script the first time, as nobody can be asked there. Coordinators
-on other machines are not supported yet.
+asking, and `--coordinator 192.0.2.1` the one at that address. One of the two is needed in a
+script the first time, as nobody can be asked there. See [Other machines](#other-machines).
+
+**On Linux** the services should run while you are not logged in. The installation asks
+systemd for that (`loginctl enable-linger`), and tells you the command if it is not allowed to.
 
 **Which program.** The services run the program where it is, for example
 `~/.cargo/bin/diwork`. With Homebrew they use the link in `bin`, which stays the same over
@@ -111,20 +116,89 @@ block_from = 4
 | `slots` | whole number, at least 1 | required | How much may run at once. A new file gets half of the processor cores, but at least 4, so that a `build` fits. A command that needs more slots than this is refused, unless it is started with `--force` |
 | `capabilities` | list of strings | `[]` | What a task can ask for with `needs`. Any names you like. The system (`macos`) and the processor (`arm64`, `x86_64`) are always added |
 | `nice` | whole number | `0` | How much commands give way to other programs, up to 20. A negative value has no effect without the right to it |
-| `start_on_memory_warning` | true or false | `false` | Whether to start something new while macOS reports that memory is getting low. When it is critically low, nothing starts in any case |
+| `start_on_memory_warning` | true or false | `false` | Whether to start something new while the system reports that memory is getting low. When it is critically low, nothing starts in any case |
 | `max_load_per_core` | number above 0 | `1.5` | Nothing new starts while the load average of the last minute, divided by the number of cores, is above this |
 | `setup` | string | none | Shell code for `bash`, run before every command in the same shell. If it fails, the command runs all the same |
 | `env` | table of strings | empty | Variables for every command. They win over those of whoever starts it |
 | `external` | list of tables | empty | [Programs outside of diwork](#programs-outside-of-diwork) |
 | `shared` | list of strings | `[]` | Programs that never belong to a run, see [below](#programs-that-others-use-too) |
 | `max_log` | string: a number and `KB`, `MB`, `GB` or `TB`, at least `1MB` | `"1GB"` | The most that the log of one run may have, see [Logs](#logs) |
-| `coordinator` | string | `"unix"` | Where the coordinator is, as chosen by `diwork runner install`. Nothing but `"unix"`, this machine, works yet |
-| `priority` | whole number | `0` | Planned for several machines: the highest is chosen first. No effect with one machine |
-| `ssh` | string | none | Planned for several machines: where files are copied to. No effect yet |
+| `coordinator` | string | `"unix"` | Where the coordinator is, as chosen by `diwork runner install`. `"unix"` is this machine, anything else an address with a port |
+| `priority` | whole number | `0` | Among the machines that can run a command now, one with the highest is chosen |
+| `ssh` | string | none | How the machine with the coordinator reaches this one with `ssh`. Needed if that is another machine. `diwork runner install` fills it in when the file is new |
 
-The new file contains `macos` in `capabilities`, and `xcode` if `xcodebuild -version`
+The new file contains `macos` or `linux` in `capabilities`, and `xcode` if `xcodebuild -version`
 works, which needs more than the command line tools. When you install Xcode later, add it
 yourself.
+
+## Other machines
+
+A runner on another machine takes commands from the same queue. The commands are given on the
+machine with the coordinator, never on the other one.
+
+**What has to be there.** diwork installs nothing on the other machine but itself, and only
+when you do it there:
+
+- everything that the commands need, in the same way as for a shell without a terminal. What
+  your shell sets up only when you log in goes into `setup` or `env` in `runner.toml`,
+- `rsync` on both machines, and `git` on the other one if you copy repositories,
+- an `ssh` server, which the machine with the coordinator can log in to without a password or a
+  question. Try it: `ssh user@192.0.2.7 true`.
+
+**Installing.** First let the coordinator listen on an address of its machine, which the other
+one can reach:
+
+```sh
+diwork coordinator install --listen 192.0.2.1
+```
+
+It is kept in `coordinator.toml` as `listen`, a list of addresses with a port, 7420 if you name
+none. Without that file, nobody can connect from elsewhere. If the address is not there yet,
+because its network starts later, the coordinator tries again.
+
+> **Nobody has to prove who they are at that address, and nothing is encrypted.** Whoever
+> can reach it can pretend to be a runner, and then gets your commands, their output, and
+> copies of the directories. Use an address in a network where you trust every machine, such as
+> [Tailscale](https://tailscale.com), which encrypts as well. `0.0.0.0`, everybody, is
+> refused. Nobody can start commands there or see what runs.
+
+Then, on the other machine:
+
+```sh
+diwork runner install
+```
+
+It looks for coordinators on this machine and on those of its Tailscale network, and asks
+which one to use. In any other network name it: `--coordinator 192.0.2.1`. If none answers,
+nothing is installed. Look at `ssh` in the new `runner.toml`.
+
+**Which commands go there.** Only those that say what they need: with a
+[task](#a-task), `--needs` or `--on`. Anything else runs on the machine where you give it, and
+so does whatever has `--detach`, as nobody would be left to copy. **Check your tasks before you
+add a machine:** each one may then run on any machine that has its `needs`, also when you count on what it
+leaves in the directory. Give such a task `needs` or `outputs`, or use `--on`.
+
+**What happens then:**
+
+1. The run gets its slots. The directory is copied with `rsync`, together with the git
+   repository that it is in, also what you have not committed. What is not there any more is
+   deleted in the copy. See [Copy](#copy) for what is left out.
+2. If it is a repository, the copy becomes one of its own, with everything in one commit, as
+   many tools ask git for files. It does not have your history or your branches.
+3. `prepare` runs. If it fails, the exit code is 125.
+4. The command runs in the copy. It gets the variables of its own machine, and of yours only
+   those named with `--env NAME`.
+5. `outputs` are copied back, also when the command has failed. If one is missing, that is said (not if
+   the other machine is a Mac with the `rsync` of Apple). If
+   they cannot be copied, the exit code is 125.
+
+If the other machine goes away while its command runs, the command goes on there, and `diwork` waits
+for it to come back. The copies are in `~/.local/state/diwork/work`, one for each directory, so
+the next run copies only what has changed. One that nobody has used for 14 days is deleted, and
+`diwork cleanup` deletes them earlier.
+
+A script on the other machine may call `diwork` as well: its command runs at once, as a part of
+the outer run.
 
 ## Programs outside of diwork
 
@@ -298,7 +372,7 @@ At the top:
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `tasks` | table of tasks | empty | `[tasks.NAME]` for each one. The name is shown by `diwork status`, and `--id NAME` picks the task |
-| `copy` | table | empty | Planned for several machines, see [below](#copy) |
+| `copy` | table | empty | How the directory gets to another machine, see [below](#copy) |
 
 ### A task
 
@@ -313,8 +387,8 @@ At the top:
 | `priority` | whole number, may be negative | `0` | Its place in the queue, see [below](#priority) |
 | `timeout` | string: a number and `s`, `m` or `h` | `"60m"` | The run is ended when the command has run for this long. Waiting does not count |
 | `keep_children` | true or false | `false` | false: processes that the command leaves behind are ended with it. true: they go on, and count as programs outside of diwork |
-| `prefer` | list of strings | `[]` | Names of machines to choose before others. Makes no difference with one machine |
-| `outputs` | list of paths inside of the directory | `[]` | Planned for several machines: what is copied back. No effect yet |
+| `prefer` | list of strings | `[]` | Names of machines to wait for as long as one of them is connected, even if another one is free |
+| `outputs` | list of paths inside of the directory | `[]` | What is copied back after the command has run on another machine. `--output` adds more |
 
 ### Priority
 
@@ -339,13 +413,13 @@ in `runner.toml` is something else: it is about machines.
 
 ### Copy
 
-Planned for commands that run on another machine. It is checked for mistakes, but has no
-effect yet.
+For commands that run on [another machine](#other-machines). Both files count: what one of
+them excludes is not copied, and `prepare` of the project wins.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `exclude` | list of strings | `[]` | Files that are not copied |
-| `prepare` | string | none | A command to run in the copy before the first one |
+| `exclude` | list of strings | `[]` | Files that are neither copied nor deleted there, as patterns of `rsync`. `.git`, `node_modules` and `target` are always left out |
+| `prepare` | string | none | Shell code that runs in the copy before every command, in the root of the repository. For example to install packages: it should take no time when there is nothing to do. It says something only if it fails |
 
 ### For all projects
 

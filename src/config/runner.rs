@@ -6,6 +6,9 @@ use std::path::Path;
 use anyhow::{Context, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 
+use crate::proto::LOCAL;
+use crate::workdir::is_host;
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunnerConfig {
     pub name: String,
@@ -30,6 +33,13 @@ pub struct RunnerConfig {
     pub max_log: u64,
     /// Where a client on another machine copies files to.
     pub ssh: Option<String>,
+}
+
+impl RunnerConfig {
+    /// Whether the coordinator is on another machine.
+    pub fn is_remote(&self) -> bool {
+        self.coordinator != LOCAL
+    }
 }
 
 /// Shows the names of the variables only.
@@ -127,7 +137,7 @@ struct ExternalFile {
 }
 
 fn unix() -> String {
-    "unix".to_string()
+    LOCAL.to_string()
 }
 
 fn default_max_log() -> String {
@@ -193,6 +203,12 @@ fn validate(file: RunnerFile) -> anyhow::Result<RunnerConfig> {
         file.max_load_per_core > 0.0,
         "`max_load_per_core` must be above 0"
     );
+    if let Some(ssh) = &file.ssh {
+        ensure!(
+            is_host(ssh),
+            "`ssh` must be a host or user@host, not `{ssh}`"
+        );
+    }
     for name in &file.shared {
         ensure!(
             !name.is_empty() && !name.contains('/'),

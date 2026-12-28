@@ -2,14 +2,21 @@
 
 /// The `runner.toml` of a machine that has none yet. A `#` right before a setting
 /// only turns that setting off, one before a space begins an explanation.
-pub fn default_config(coordinator: &str, host: &str, cores: usize, xcode: bool) -> String {
+pub fn default_config(
+    coordinator: &str,
+    ssh: Option<&str>,
+    host: &str,
+    cores: usize,
+    capabilities: &[&str],
+) -> String {
     let coordinator = toml::Value::from(coordinator);
     let name = machine_name(host);
     // With less, a build would be refused.
     let slots = (cores / 2).max(4);
-    let capabilities = match xcode {
-        true => r#"["macos", "xcode"]"#,
-        false => r#"["macos"]"#,
+    let capabilities = toml::Value::from(capabilities.to_vec());
+    let ssh = match ssh {
+        Some(ssh) => format!("ssh = {}", toml::Value::from(ssh)),
+        None => "#ssh = \"user@192.0.2.7\"".into(),
     };
     format!(
         r##"# What this machine offers to diwork, and what else runs on it.
@@ -31,18 +38,21 @@ capabilities = {capabilities}
 # How much the commands give way to other programs, from 0 (not at all) to 20.
 #nice = 0
 
-# Whether to start something new while macOS reports that memory is getting low.
+# Whether to start something new while the system reports that memory is getting low.
 #start_on_memory_warning = false
 
 # Nothing new starts while the load is higher than this for each core.
 #max_load_per_core = 1.5
 
-# Where the coordinator is, as chosen when this was installed. Nothing but "unix",
-# this machine, works yet.
+# Where the coordinator is, as chosen when this was installed: "unix" for this machine,
+# or the address of another one.
 coordinator = {coordinator}
 
-# Which machine is chosen first. It matters only with more than one, which is not
-# possible yet.
+# How the machine with the coordinator reaches this one with ssh. Needed only if that is
+# another machine: directories are copied with it. It must work without a password.
+{ssh}
+
+# Which machine is chosen first when a command may run on more than one.
 #priority = 0
 
 # Programs that others use too, for example a cache server for builds. diwork never
@@ -106,13 +116,28 @@ mod tests {
 
     #[test]
     fn the_default_configuration_fits_the_machine() {
-        let c = parsed(&default_config("unix", "Studio-2.example.com", 10, true));
+        let c = parsed(&default_config(
+            "unix",
+            None,
+            "Studio-2.example.com",
+            10,
+            &["macos", "xcode"],
+        ));
         assert_eq!((c.name.as_str(), c.slots), ("studio-2", 5));
         assert!(c.capabilities.contains("macos") && c.capabilities.contains("xcode"));
         assert!(c.external.is_empty());
-        let c = parsed(&default_config("unix", "x", 2, false));
+        let c = parsed(&default_config("unix", None, "x", 2, &[]));
         assert_eq!(c.slots, 4, "a build must fit");
         assert!(!c.capabilities.contains("xcode"));
+    }
+
+    #[test]
+    fn a_runner_of_another_machine_says_how_it_is_reached() {
+        let there = Some("me@192.0.2.7");
+        let c = parsed(&default_config("192.0.2.1:7420", there, "x", 4, &["linux"]));
+        assert_eq!(c.coordinator, "192.0.2.1:7420");
+        assert_eq!(c.ssh.as_deref(), there);
+        assert!(c.capabilities.contains("linux"));
     }
 
     #[test]
@@ -124,14 +149,17 @@ mod tests {
             ("", "mac"),
             ("\"\n", "mac"),
         ] {
-            assert_eq!(parsed(&default_config("unix", host, 8, false)).name, name);
+            assert_eq!(
+                parsed(&default_config("unix", None, host, 8, &[])).name,
+                name
+            );
         }
     }
 
     /// Lines that are only commented out have no space after the `#`.
     #[test]
     fn what_is_commented_out_in_the_default_configuration_is_valid_too() {
-        let text = default_config("unix", "mac", 8, false);
+        let text = default_config("unix", None, "mac", 8, &[]);
         let plain = parsed(&text);
         let lines = text.lines().map(|line| match line.strip_prefix('#') {
             Some(rest) if !rest.starts_with(' ') => rest,

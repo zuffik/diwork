@@ -8,9 +8,9 @@ use super::program::copied;
 use super::record::Record;
 use super::runs::Runs;
 use super::staged::{sweep, sweep_behind};
-use super::{Mac, Service};
+use super::{Machine, Service};
 
-impl Mac<'_> {
+impl Machine<'_> {
     /// Removes one service and leaves the configuration and the state where they are.
     pub async fn uninstall(&self, service: Service, force: bool) -> anyhow::Result<()> {
         let name = service.name();
@@ -122,6 +122,7 @@ impl Mac<'_> {
         self.interrupt.close()?;
         self.ui.step(&format!("stopping the {}", service.name()));
         self.stop(service).await?;
+        self.disable(service)?;
         self.ui.done(&format!("the {} is stopped", service.name()));
         Ok(())
     }

@@ -54,6 +54,7 @@ impl Place {
     }
 
     /// For the test that has `CHILDREN` for itself.
+    #[cfg(target_os = "macos")]
     fn alone() -> Place {
         Place::with(None)
     }
@@ -95,9 +96,9 @@ impl Place {
         let socket = self.state().join("diwork.sock");
         self.again(|| {
             let (dir, timing) = (self.state(), timing.clone());
-            Service::start(
-                |stop| async move { server::serve_until(&dir, timing, stopped(stop)).await },
-            )
+            Service::start(|stop| async move {
+                server::serve_until(&dir, timing, Vec::new(), stopped(stop)).await
+            })
         })
         .await
         .once(|| std::os::unix::net::UnixStream::connect(&socket).is_ok())
@@ -168,6 +169,7 @@ impl Place {
             detach: true,
             force: false,
             max_wait_s: None,
+            copy: None,
         }
     }
 
@@ -867,7 +869,7 @@ async fn told_to_end_it_ends_its_runs_and_reports_them() {
 /// get into files, and that of an ordinary process into `other`.
 const SERVERS: &str = r#"cp /bin/bash server; cp /bin/bash passer
     ./server -c 'echo $$ > near; sleep 60 & echo $! > worker; wait' > /dev/null 2>&1 &
-    ./passer -c './server -c "sleep 60 & echo \$! > orphan; sleep 3"; echo > ready; sleep 60' &
+    ./passer -c './server -c "sleep 60 & echo \$! > orphan; sleep 3; true"; echo > ready; sleep 60' &
     perl -MPOSIX -e 'POSIX::setsid(); exec "./server", "-c",
         "echo \$\$ > away; sleep 60 & wait"' > /dev/null 2>&1 &
     sleep 60 & echo $! > other; until [ -e ready ]; do sleep 0.05; done; echo > started; "#;

@@ -25,7 +25,7 @@ pub async fn cleanup(days: u32, dry_run: bool, socket: &Path) -> anyhow::Result<
     };
     let mut code = 0;
     for r in &runners {
-        if r.error.is_none() || r.logs > 0 {
+        if r.error.is_none() || r.logs + r.copies > 0 {
             to_stdout(line(r, dry_run).as_bytes())?;
         }
         if let Some(error) = &r.error {
@@ -39,6 +39,11 @@ pub async fn cleanup(days: u32, dry_run: bool, socket: &Path) -> anyhow::Result<
 fn line(r: &Cleaned, dry_run: bool) -> String {
     let what = if dry_run { "would delete" } else { "deleted" };
     let runs = if r.logs == 1 { "run" } else { "runs" };
+    let copies = match r.copies {
+        0 => String::new(),
+        1 => " and 1 copy of a directory".into(),
+        n => format!(" and {n} copies of directories"),
+    };
     let size = match r.bytes {
         n @ 0..1_000 => format!("{n} B"),
         n @ 1_000..1_000_000 => format!("{} KB", n / 1_000),
@@ -46,7 +51,7 @@ fn line(r: &Cleaned, dry_run: bool) -> String {
         n => format!("{:.1} GB", n as f64 / 1e9),
     };
     format!(
-        "{}: {what} the output of {} {runs}, {size}\n",
+        "{}: {what} the output of {} {runs}{copies}, {size}\n",
         r.runner, r.logs
     )
 }
@@ -60,6 +65,7 @@ mod tests {
         let cleaned = |logs, bytes| Cleaned {
             runner: "box".into(),
             logs,
+            copies: 0,
             bytes,
             error: None,
         };

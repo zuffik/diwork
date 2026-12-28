@@ -14,6 +14,7 @@ use tokio::sync::{Mutex, watch};
 use crate::config::RunnerConfig;
 use crate::proto::{Pressure, RunId, RunnerReport, Submit};
 use crate::runner::RUN_VARIABLE;
+use crate::runner::copies::in_copy;
 use crate::runner::exec::{Known, Output, Owned, Running, Settings, spawn};
 use crate::runner::external::Tracker;
 use crate::runner::health::Health;
@@ -33,6 +34,8 @@ pub struct Machine {
     report: watch::Sender<RunnerReport>,
     /// Directory of the scopes of all runs.
     scopes: PathBuf,
+    /// Directory of the copies.
+    work: PathBuf,
 }
 
 struct Eyes {
@@ -54,6 +57,7 @@ impl Machine {
         procs: Box<dyn ProcSource>,
         health: Box<dyn Health>,
         file: RunsFile,
+        work: PathBuf,
     ) -> Machine {
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         let scopes = file.scopes();
@@ -78,6 +82,7 @@ impl Machine {
             eyes: Mutex::new(eyes),
             report: watch::Sender::new(nothing_seen),
             scopes,
+            work,
         }
     }
 
@@ -187,10 +192,18 @@ impl Machine {
         let log = log.with_max(cfg.max_log);
         let tracked = Arc::new(OnceLock::new());
         let owned = self.owned(run.clone(), tracked.clone());
+        let mut here = None;
+        let mut setup = cfg.setup.clone();
+        if cfg.is_remote() {
+            let (submit, before) = in_copy(submit, &self.work)?;
+            here = Some(submit);
+            setup = Some([setup.unwrap_or_default(), before].join("\n"));
+        }
+        let submit = here.as_ref().unwrap_or(submit);
         let mut env = cfg.env.clone();
         env.insert(RUN_VARIABLE.into(), run.clone());
         let settings = Settings {
-            setup: cfg.setup.as_deref(),
+            setup: setup.as_deref(),
             env: &env,
             nice: cfg.nice,
             shared: &cfg.shared,

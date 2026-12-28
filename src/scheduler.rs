@@ -28,6 +28,8 @@ pub struct RunnerView {
     pub pressure: Pressure,
     pub load_high: bool,
     pub start_on_memory_warning: bool,
+    /// On another machine than the coordinator, so a run needs a copy there.
+    pub remote: bool,
     /// Sequence number of the last assignment to this runner.
     pub last_assigned: u64,
 }
@@ -42,6 +44,8 @@ pub struct Queued {
     /// Ignore slots, pressure, load and `block_from`.
     pub force: bool,
     pub waited: Duration,
+    /// Its directory can be copied to another machine.
+    pub can_move: bool,
 }
 
 /// A run that holds its slots, directory and locks.
@@ -167,6 +171,8 @@ impl Plan {
             .runners
             .iter()
             .filter(|r| only.is_none_or(|name| r.name == *name))
+            // Whoever calls itself like this machine is not this machine.
+            .filter(|r| q.task.on.is_some() || q.task.described || !r.remote)
             .collect();
         if known.is_empty() {
             return Outcome::Wait {
@@ -326,7 +332,7 @@ impl Plan {
             (
                 r.pressure != Pressure::Normal,
                 Reverse(r.priority),
-                r.name != q.origin,
+                r.remote || r.name != q.origin,
             )
         };
         runners.min_by(|a, b| {
@@ -361,6 +367,10 @@ impl Plan {
 
 /// Why `r` can never take `q`, whatever runs there now.
 fn unsuitable(q: &Queued, r: &RunnerView) -> Option<String> {
+    if r.remote && !q.can_move {
+        let why = "is another machine, and this run cannot be copied there";
+        return Some(format!("{}: {why}", r.name));
+    }
     let missing: Vec<&str> = q
         .task
         .needs
@@ -410,6 +420,7 @@ mod tests {
             pressure: Pressure::Normal,
             load_high: false,
             start_on_memory_warning: false,
+            remote: false,
             last_assigned: 0,
         }
     }
@@ -456,6 +467,7 @@ mod tests {
             },
             force: false,
             waited: Duration::ZERO,
+            can_move: true,
         }
     }
 

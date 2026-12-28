@@ -58,7 +58,8 @@ fn key(version: &str) -> Option<Key<'_>> {
 pub fn mismatch(snapshot: &Snapshot, ours: &str, installed: bool) -> Option<String> {
     // Only an old one does not tell its version.
     let coordinator = snapshot.version.as_deref().unwrap_or("of unknown version");
-    let runners = snapshot.runners.iter();
+    let (far, near): (Vec<_>, Vec<_>) = snapshot.runners.iter().partition(|r| r.remote);
+    let runners = near.into_iter();
     let runners = runners.filter_map(|r| {
         let version = r.version.as_deref()?;
         Some((format!("the runner {}", r.name), version, true))
@@ -87,6 +88,16 @@ pub fn mismatch(snapshot: &Snapshot, ours: &str, installed: bool) -> Option<Stri
             "{}, update this program, or look for a newer one with: which -a diwork",
             list(&ahead)
         ));
+    }
+    let far = far
+        .iter()
+        .filter_map(|r| Some((&r.name, r.version.as_deref()?)));
+    for (name, version) in far.filter(|(_, version)| *version != ours) {
+        let remedy = match is_older(ours, version) {
+            true => "update this program",
+            false => "to update, on that machine: diwork runner install",
+        };
+        parts.push(format!("the runner {name} is {version}, {remedy}"));
     }
     let text = format!("this is diwork {ours}, but {}", parts.join("; "));
     (!parts.is_empty()).then(|| text.replace(char::is_control, "\u{fffd}"))

@@ -6,6 +6,7 @@
 //! report back with an `Event`.
 
 mod awake;
+mod copies;
 pub mod exec;
 pub mod external;
 pub mod health;
@@ -16,7 +17,7 @@ mod machine;
 pub mod procs;
 pub mod runlog;
 pub mod scope;
-mod trouble;
+pub(crate) mod trouble;
 
 #[cfg(test)]
 mod tests;
@@ -43,11 +44,13 @@ use crate::proto::{
 };
 use crate::scheduler::Active;
 use crate::version::version;
+use crate::workdir::is_plain;
 use awake::Awake;
+use copies::{KEEP_COPIES, delete_copies};
 use health::{CalmHealth, Health, SystemHealth};
 use leftovers::{RunsFile, SavedRun, end_leftovers};
 use lifecycle::{Event, Settled, Start, follow, not_run, settle};
-use link::{Limits, Link, stopped};
+use link::{Limits, Link, Target, stopped};
 use machine::Machine;
 use procs::{FakeProcs, ProcSource, SystemProcs};
 use runlog::{Deleted, KEEP, Old, delete_old, read_from};
@@ -93,10 +96,20 @@ pub fn sources(cfg: &RunnerConfig) -> (Box<dyn ProcSource>, Box<dyn Health>) {
 
 /// Whether a runner can work with these settings.
 pub(crate) fn check(cfg: &RunnerConfig) -> anyhow::Result<()> {
-    ensure!(
-        cfg.coordinator == "unix",
-        "`coordinator` must be \"unix\", other machines are not supported yet"
-    );
+    if cfg.is_remote() {
+        ensure!(
+            cfg.ssh.is_some(),
+            "`ssh` is needed when the coordinator is on another machine: the user and address \
+             of this one, as `ssh` takes them there"
+        );
+        ensure!(
+            cfg.coordinator
+                .rsplit_once(':')
+                .is_some_and(|(h, p)| { !h.is_empty() && p.parse::<u16>().is_ok_and(|p| p > 0) }),
+            "`coordinator` must be \"unix\" or an address with a port, not \"{}\"",
+            cfg.coordinator
+        );
+    }
     Ok(())
 }
 
@@ -138,7 +151,15 @@ pub async fn serve_until(
 ) -> anyhow::Result<()> {
     check(&cfg)?;
     let logs = state_dir.join("logs");
-    for dir in [state_dir, &logs] {
+    let work = state_dir.join("work");
+    if cfg.is_remote() {
+        ensure!(
+            is_plain(&work.to_string_lossy()),
+            "{} has characters in its path that a shell would need quotes for",
+            work.display()
+        );
+    }
+    for dir in [state_dir, &logs, &work] {
         paths::private_dir(dir).with_context(|| format!("cannot use {}", dir.display()))?;
     }
     // Another runner would take the runs of this one for leftovers.
@@ -156,7 +177,7 @@ pub async fn serve_until(
     }
 
     let cfg = Arc::new(cfg);
-    let machine = Arc::new(Machine::new(cfg.clone(), procs, health, file));
+    let machine = Arc::new(Machine::new(cfg.clone(), procs, health, file, work));
     let mut tasks = JoinSet::new();
     tasks.spawn(machine.clone().keep_looking());
     let (stopping, stopped) = watch::channel(false);
@@ -176,7 +197,8 @@ pub async fn serve_until(
 struct Service {
     cfg: Arc<RunnerConfig>,
     logs: PathBuf,
-    socket: PathBuf,
+    work: PathBuf,
+    coordinator: Target,
     machine: Arc<Machine>,
     /// Ended along with the service.
     tasks: JoinSet<()>,
@@ -268,9 +290,13 @@ impl Service {
         stopped: watch::Receiver<bool>,
     ) -> Service {
         Service {
-            cfg,
             logs: state_dir.join("logs"),
-            socket: state_dir.join("diwork.sock"),
+            work: state_dir.join("work"),
+            coordinator: match cfg.is_remote() {
+                true => Target::Network(cfg.coordinator.clone()),
+                false => Target::Socket(state_dir.join("diwork.sock")),
+            },
+            cfg,
             machine,
             tasks,
             events,
@@ -340,15 +366,19 @@ impl Service {
 
     async fn connect(&mut self) {
         self.forget_old_ends();
+        let mut config = RunnerPublic::from(&*self.cfg);
+        if self.cfg.is_remote() {
+            config.work = Some(self.work.to_string_lossy().into_owned());
+        }
         let hello = RunnerHello {
             protocol: RUNNER_PROTOCOL,
             version: version().into(),
-            config: RunnerPublic::from(&*self.cfg),
+            config,
             active: self.active.keys().cloned().collect(),
             finished: self.finished.iter().map(|f| f.run.clone()).collect(),
         };
         // Nothing else happens meanwhile, so the hello stays true.
-        match Link::open(&self.socket, hello, &mut self.limits).await {
+        match Link::open(&self.coordinator, hello, &mut self.limits).await {
             Ok(link) => {
                 self.link = Some(link);
                 self.connected.set(true);
@@ -460,23 +490,38 @@ impl Service {
                 req,
                 older_than_s,
                 dry_run,
+                keep,
             } => {
-                let old = self.old_logs(Duration::from_secs(older_than_s), dry_run);
-                let logs = self.logs.clone();
-                let delete = move || delete_old(&logs, &old, SystemTime::now());
-                let deleted = tokio::task::spawn_blocking(delete).await;
-                let deleted = deleted.unwrap_or_else(|e| Deleted {
-                    problem: Some(e.into()),
-                    ..Deleted::default()
-                });
-                let cleaned = Cleaned {
-                    runner: self.cfg.name.clone(),
-                    logs: deleted.logs,
-                    bytes: deleted.bytes,
-                    error: deleted.problem.map(|e| e.to_string()),
+                let age = Duration::from_secs(older_than_s);
+                let old = self.old_logs(age, dry_run);
+                let (logs, work) = (self.logs.clone(), self.work.clone());
+                let keep = keep.into_iter().collect();
+                let delete = move || {
+                    let now = SystemTime::now();
+                    let mut deleted = delete_old(&logs, &old, now);
+                    delete_copies(&work, age, &keep, dry_run, now, &mut deleted);
+                    deleted
                 };
-                self.send(FromRunner::Cleaned { req, cleaned }).await;
+                let (runner, events) = (self.cfg.name.clone(), self.events.clone());
+                // A large copy takes a while, and the coordinator must hear from us meanwhile.
+                self.tasks.spawn(async move {
+                    let deleted = tokio::task::spawn_blocking(delete).await;
+                    let deleted = deleted.unwrap_or_else(|e| Deleted {
+                        problem: Some(e.into()),
+                        ..Deleted::default()
+                    });
+                    let cleaned = Cleaned {
+                        runner,
+                        logs: deleted.logs,
+                        copies: deleted.copies,
+                        bytes: deleted.bytes,
+                        error: deleted.problem.map(|e| e.to_string()),
+                    };
+                    let _ = events.send(Event::Cleaned { req, cleaned }).await;
+                });
             }
+            // It was heard.
+            ToRunner::Ping => {}
         }
     }
 
@@ -499,10 +544,26 @@ impl Service {
         }
         self.cleaned = Some(now);
         let old = self.old_logs(KEEP, false);
-        let logs = self.logs.clone();
+        let (logs, work) = (self.logs.clone(), self.work.clone());
         self.tasks.spawn_blocking(move || {
             if let Some(e) = delete_old(&logs, &old, now).problem {
                 eprintln!("diwork: cannot delete old logs in {}: {e}", logs.display());
+            }
+            let mut deleted = Deleted::default();
+            // One in use was used a short while ago.
+            delete_copies(
+                &work,
+                KEEP_COPIES,
+                &Default::default(),
+                false,
+                now,
+                &mut deleted,
+            );
+            if let Some(e) = deleted.problem {
+                eprintln!(
+                    "diwork: cannot delete old copies in {}: {e}",
+                    work.display()
+                );
             }
         });
     }
@@ -566,6 +627,9 @@ impl Service {
             }
             Event::Grew { run, len } => {
                 self.send(FromRunner::LogGrew { run, len }).await;
+            }
+            Event::Cleaned { req, cleaned } => {
+                self.send(FromRunner::Cleaned { req, cleaned }).await;
             }
             Event::Ended { run, exit } => {
                 self.active.remove(&run);

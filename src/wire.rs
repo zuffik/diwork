@@ -1,6 +1,7 @@
 //! Framing: one JSON message per line.
 
 use std::io;
+use std::time::Duration;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -9,6 +10,11 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Longest line accepted, without its newline.
 pub const MAX_LINE: usize = 16 * 1024 * 1024;
+
+/// Over a network each side says something at least this often.
+pub const TALK_EVERY: Duration = Duration::from_secs(10);
+/// After this long without a word the connection is dead.
+pub const SILENCE: Duration = Duration::from_secs(30);
 
 /// Writes `m` as one line and flushes it.
 ///

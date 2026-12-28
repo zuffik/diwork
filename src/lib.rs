@@ -11,3 +11,4 @@ pub mod scheduler;
 pub mod service;
 pub mod version;
 pub mod wire;
+pub mod workdir;

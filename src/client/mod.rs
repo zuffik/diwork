@@ -3,6 +3,7 @@
 //! What diwork itself has to say goes to stderr and starts with `diwork: `.
 
 pub mod cleanup;
+mod copy;
 pub mod events;
 pub mod existing;
 mod nested;
@@ -30,7 +31,7 @@ pub use print::Closed;
 
 use crate::cli::RunArgs;
 use crate::config::tasks::git_root;
-use crate::config::{RunnerConfig, load_runner, resolve};
+use crate::config::{CopySpec, RunnerConfig, load_runner, resolve};
 use crate::paths;
 use crate::proto::{ClientRequest, Request, Response, Snapshot, Submit};
 use crate::runner::RUN_VARIABLE;
@@ -100,8 +101,11 @@ impl Conn {
             socket.display()
         );
         let absent = format!("the coordinator is not running at {}", socket.display());
+        let elsewhere = elsewhere_at().map(|address| {
+            format!("the coordinator of this machine is at {address}: use diwork there")
+        });
         if !is_service(std::env::var_os("DIWORK_STATE_DIR").as_deref()) {
-            bail!(absent);
+            bail!(elsewhere.unwrap_or(absent));
         }
         let mut known = true;
         let started = async {
@@ -120,6 +124,9 @@ impl Conn {
         let started = timeout(START_WITHIN, started).await.ok().flatten();
         started.with_context(|| {
             let log = socket.with_file_name("coordinator.log");
+            if let Some(elsewhere) = elsewhere {
+                return elsewhere;
+            }
             let launchd = match list_if_installed(Service::Coordinator) {
                 _ if known => Launchd::Knows,
                 Some(list) => Launchd::HasOnly(list),
@@ -304,6 +311,12 @@ enum Launchd {
 fn not_started(absent: &str, launchd: &Launchd, log: &Path) -> String {
     match launchd {
         Launchd::Knows => {}
+        Launchd::HasOnly(_) if !cfg!(target_os = "macos") => {
+            return format!(
+                "{absent}. It is installed, but systemd could not start it, see: \
+                 systemctl --user status diwork-coordinator"
+            );
+        }
         Launchd::HasOnly(list) => {
             let uid = unsafe { libc::getuid() };
             return format!(
@@ -362,7 +375,22 @@ fn is_service(state_dir: Option<&OsStr>) -> bool {
     state_dir.is_none_or(OsStr::is_empty)
 }
 
+/// Where the coordinator is, if not on this machine.
+fn elsewhere_at() -> Option<String> {
+    let machine = load_runner(&paths::config_dir().ok()?.join("runner.toml")).ok()?;
+    machine.is_remote().then_some(machine.coordinator)
+}
+
 fn kickstart() -> Command {
+    if !cfg!(target_os = "macos") {
+        let mut command = Command::new("systemctl");
+        command
+            .args(["--user", "start", "diwork-coordinator.service"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        return command;
+    }
     let mut command = Command::new("launchctl");
     let uid = unsafe { libc::getuid() };
     command
@@ -378,8 +406,15 @@ pub fn socket() -> anyhow::Result<PathBuf> {
     Ok(paths::state_dir()?.join("diwork.sock"))
 }
 
-/// What is needed to have a command run.
-pub struct Prepared {
+/// How a command gets run.
+pub enum Prepared {
+    Here(Box<Asked>),
+    /// Without a coordinator, as a part of the run that has called it.
+    Elsewhere(Box<Command>),
+}
+
+/// What is needed to ask for it.
+pub struct Asked {
     /// `Submit` or `Why`.
     request: Request,
     socket: PathBuf,
@@ -400,7 +435,7 @@ pub fn prepare(args: RunArgs) -> anyhow::Result<Prepared> {
         "the path of the directory is not valid UTF-8: {}",
         dir.display()
     );
-    let task = resolve(
+    let (task, copy) = resolve(
         &dir,
         &args.command,
         &args.overrides,
@@ -415,6 +450,17 @@ pub fn prepare(args: RunArgs) -> anyhow::Result<Prepared> {
             "variables that are not valid UTF-8 are left out: {names}"
         ));
     }
+    for name in &args.env {
+        ensure!(env.contains_key(name), "--env {name}: it is not set");
+    }
+    if machine.is_remote() {
+        // The coordinator is elsewhere and does not take commands from here.
+        return Ok(Prepared::Elsewhere(Box::new(elsewhere(
+            &dir,
+            &args.command,
+            &machine,
+        )?)));
+    }
     let submit = Box::new(Submit {
         origin: machine.name.clone(),
         project: project(&dir),
@@ -425,16 +471,36 @@ pub fn prepare(args: RunArgs) -> anyhow::Result<Prepared> {
         detach: args.detach,
         force: args.force,
         max_wait_s: args.max_wait.map(|d| d.as_secs()),
+        // Nobody is left to copy for one that is detached.
+        copy: (!args.detach).then_some(CopySpec {
+            env: args.env,
+            ..copy
+        }),
     });
     let request = match args.why {
         true => Request::Why(submit),
         false => Request::Submit(submit),
     };
-    Ok(Prepared {
+    Ok(Prepared::Here(Box::new(Asked {
         request,
         socket,
         machine,
-    })
+    })))
+}
+
+/// On a machine without the coordinator: a command that the command of a run has called
+/// is a part of it. It ends with the run, as its descendant.
+fn elsewhere(dir: &Path, command: &str, machine: &RunnerConfig) -> anyhow::Result<Command> {
+    ensure!(
+        is_nested(),
+        "the coordinator of this machine is at {}, give commands to diwork there",
+        machine.coordinator
+    );
+    let setup = machine.setup.as_deref().unwrap_or_default();
+    let mut bash = Command::new("bash");
+    bash.arg("-c").arg(format!("{setup}\n{command}"));
+    bash.current_dir(dir).envs(&machine.env);
+    Ok(bash)
 }
 
 /// The variables that can be sent, and the names of the others.
@@ -517,6 +583,7 @@ mod tests {
         let message = not_started("it is not running", &list, &log);
         assert!(!message.contains("diwork coordinator install"), "{message}");
         assert!(message.contains("It is installed"), "{message}");
+        #[cfg(target_os = "macos")]
         assert!(message.ends_with(" '/u/x.plist'"), "{message}");
     }
 
@@ -525,12 +592,13 @@ mod tests {
         assert!(is_service(None));
         assert!(is_service(Some("".as_ref())));
         assert!(!is_service(Some("/tmp/state".as_ref())));
-        let command = kickstart();
-        let args: Vec<_> = command.get_args().map(|a| a.to_str().unwrap()).collect();
+        let command = format!("{:?}", kickstart());
         let uid = unsafe { libc::getuid() };
-        let service = format!("gui/{uid}/dev.diwork.coordinator");
-        assert_eq!(command.get_program(), "launchctl");
-        assert_eq!(args, ["kickstart", &service]);
+        let expected = match cfg!(target_os = "macos") {
+            true => format!(r#""launchctl" "kickstart" "gui/{uid}/dev.diwork.coordinator""#),
+            false => r#""systemctl" "--user" "start" "diwork-coordinator.service""#.into(),
+        };
+        assert_eq!(command, expected);
     }
 
     #[test]

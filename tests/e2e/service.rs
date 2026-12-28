@@ -19,7 +19,8 @@ use std::time::{Duration, Instant};
 use diwork::config::load_runner;
 use diwork::service::Service::{Coordinator, Runner};
 use diwork::service::{
-    Cancelled, Interrupt, Mac, Reply, Service, Terminal, Ui, default_config, listen,
+    Cancelled, Interrupt, Machine, Manager, Peer, Reply, Service, Terminal, Ui, default_config,
+    listen,
 };
 use libc::{SIGINT, SIGKILL, SIGTERM};
 use serde_json::{Value, json};
@@ -70,6 +71,8 @@ struct Launchd<'a> {
     instead: Cell<Option<&'static str>>,
     /// Services that start from now on claim to be of this version.
     version: Cell<Option<&'static str>>,
+    /// Other machines in the network.
+    peers: RefCell<Vec<Peer>>,
 }
 
 impl Ui for Launchd<'_> {
@@ -132,6 +135,7 @@ impl<'a> Launchd<'a> {
             disabled: Cell::new(None),
             instead: Cell::new(None),
             version: Cell::new(None),
+            peers: RefCell::default(),
         }
     }
 
@@ -294,7 +298,7 @@ impl<'a> Launchd<'a> {
         list["ProgramArguments"][0].as_str().unwrap().into()
     }
 
-    fn act(&self, act: impl AsyncFnOnce(&Mac<'_>) -> anyhow::Result<()>) -> anyhow::Result<()> {
+    fn act(&self, act: impl AsyncFnOnce(&Machine<'_>) -> anyhow::Result<()>) -> anyhow::Result<()> {
         self.act_with(self, self.interrupt.get(), act)
     }
 
@@ -302,28 +306,31 @@ impl<'a> Launchd<'a> {
         &self,
         ui: &dyn Ui,
         interrupt: &Interrupt,
-        act: impl AsyncFnOnce(&Mac<'_>) -> anyhow::Result<()>,
+        act: impl AsyncFnOnce(&Machine<'_>) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         let place = self.place;
-        let mac = Mac {
+        let mac = Machine {
             exe: self.exe.borrow().clone(),
             bin: place.path("home/.local/bin"),
+            manager: Manager::Launchd,
             agents: self.agents(),
             config: place.path("config"),
             state: place.path("state"),
             domain: "gui/1".into(),
             host: "new-box".into(),
             path: "/bin".into(),
-            default_config: &|coordinator| {
+            user: "me".into(),
+            peers: &|| self.peers.borrow().clone(),
+            default_config: &|coordinator, ssh| {
                 self.defaults.set(self.defaults.get() + 1);
-                default_config(coordinator, "New-Box.example", 12, false)
+                default_config(coordinator, ssh, "New-Box.example", 12, &["macos"])
             },
             online_within: match self.instead.get() {
                 // It has already ended.
                 Some(_) => Duration::ZERO,
                 None => Duration::from_secs(30),
             },
-            launchctl: &|args| self.launchctl(args),
+            control: &|args| self.launchctl(args),
             ui,
             interrupt,
         };
@@ -341,7 +348,7 @@ impl<'a> Launchd<'a> {
 
     fn install_with(&self, service: Service, force: bool) -> Result<(), String> {
         match service {
-            Coordinator => said(self.act(async |mac| mac.install_coordinator(force).await)),
+            Coordinator => said(self.act(async |mac| mac.install_coordinator(None, force).await)),
             Runner => self.install_runner(Some("local"), force),
         }
     }
@@ -901,7 +908,8 @@ fn a_runner_needs_a_coordinator_that_answers() {
     refused(Some("local"), how);
     refused(Some("unix"), how);
     refused(None, "--coordinator local");
-    refused(Some("box:7117"), "other machines are not supported yet");
+    refused(Some("a b"), "is not an address");
+    refused(Some("127.0.0.1:1"), "diwork coordinator install --listen");
     launchd.answer.set(Some(Some(0)));
     refused(None, how);
     // Nobody listens on a socket that a killed one has left.
@@ -1705,7 +1713,7 @@ fn on_a_terminal(keys: &[u8], signal: Option<i32>, env: &[(&str, &str)]) -> (Str
         ws_ypixel: 0,
     };
     let null = std::ptr::null_mut();
-    let opened = unsafe { libc::openpty(&mut ours, &mut theirs, null, null.cast(), &mut size) };
+    let opened = unsafe { libc::openpty(&mut ours, &mut theirs, null, null.cast(), &raw mut size) };
     assert_eq!(opened, 0);
     let (ours, theirs) = unsafe { (OwnedFd::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs)) };
     // The other side is gone together with the session.

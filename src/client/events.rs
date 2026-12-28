@@ -89,6 +89,8 @@ fn render(event: &Event) -> String {
     use EventBody::*;
     let (name, text) = match &event.body {
         RunQueued(e) => ("run.queued", run(e)),
+        RunSyncing(e) => ("run.syncing", run(e)),
+        RunPulling(e) => ("run.pulling", run(e)),
         RunAssigned(e) => ("run.assigned", run(e)),
         RunStarted(e) => ("run.started", run(e)),
         RunFinished(e) => ("run.finished", run(e)),

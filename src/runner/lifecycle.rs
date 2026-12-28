@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::config::RunnerConfig;
-use crate::proto::{FinishedRun, RunId, RunnerReport, Submit};
+use crate::proto::{Cleaned, FinishedRun, RunId, RunnerReport, Submit};
 use crate::runner::GRACE;
 use crate::runner::exec::{Exit, Running};
 use crate::runner::machine::Machine;
@@ -31,6 +31,11 @@ pub enum Event {
     Grew {
         run: RunId,
         len: u64,
+    },
+    /// The answer to a request to clean up.
+    Cleaned {
+        req: u64,
+        cleaned: Cleaned,
     },
     /// None when it is not known how, because of a bug.
     Ended {
@@ -103,6 +108,7 @@ fn fits(cfg: &RunnerConfig, report: &RunnerReport, start: &Start, mut active: Ve
         pressure: report.pressure,
         load_high: report.load_high,
         start_on_memory_warning: cfg.start_on_memory_warning,
+        remote: cfg.is_remote(),
         last_assigned: 0,
     };
     let run = Queued {
@@ -112,6 +118,7 @@ fn fits(cfg: &RunnerConfig, report: &RunnerReport, start: &Start, mut active: Ve
         task: start.submit.task.clone(),
         force: start.submit.force,
         waited: Duration::ZERO,
+        can_move: start.submit.copy.is_some(),
     };
     let decision = decide(&[run], &[runner], &active).pop();
     matches!(decision, Some((_, Outcome::Assign { .. })))

@@ -51,7 +51,7 @@ impl Coordinator {
         let (stop, stopped) = oneshot::channel::<()>();
         let state_dir = dir.to_path_buf();
         let task = tokio::spawn(async move {
-            serve_until(&state_dir, timing, async {
+            serve_until(&state_dir, timing, Vec::new(), async {
                 let _ = stopped.await;
             })
             .await
@@ -204,6 +204,7 @@ fn submit(name: &str, weight: u32) -> Submit {
         detach: true,
         force: false,
         max_wait_s: None,
+        copy: None,
     }
 }
 
@@ -235,6 +236,7 @@ fn config(name: &str, slots: u32) -> RunnerPublic {
         max_load_per_core: 1.5,
         external: Vec::new(),
         ssh: None,
+        work: None,
     }
 }
 
@@ -1660,7 +1662,7 @@ async fn a_state_of_a_later_version_is_neither_ended_nor_free() {
     let (_c, next) = submitted(dir.path(), submit("next", 1)).await;
     coordinator.stop().await;
     let db = rusqlite::Connection::open(dir.path().join("diwork.db")).unwrap();
-    let sql = "UPDATE runs SET record = replace(replace(record, '\"running\"', '\"syncing\"'),
+    let sql = "UPDATE runs SET record = replace(replace(record, '\"running\"', '\"paused\"'),
                '\"other\"', '\"deploy\"') WHERE run = ?";
     assert_eq!(db.execute(sql, [&held]).unwrap(), 1);
     drop(db);
@@ -1675,7 +1677,7 @@ async fn a_state_of_a_later_version_is_neither_ended_nor_free() {
         peer.send(&json!({"type": "status"})).await;
         peer.recv::<Value>().await
     };
-    let later = (json!("syncing"), json!("deploy"));
+    let later = (json!("paused"), json!("deploy"));
     assert_eq!(shown(status().await), later);
     let hello = RunnerHello {
         active: vec![held.clone()],
@@ -2261,7 +2263,7 @@ async fn stale_socket_file_is_replaced_but_a_live_coordinator_is_not() {
     assert!(socket(dir.path()).exists());
     let coordinator = Coordinator::start(dir.path()).await;
 
-    let second = serve_until(dir.path(), fast(), std::future::pending());
+    let second = serve_until(dir.path(), fast(), Vec::new(), std::future::pending());
     let error = tokio::time::timeout(PATIENCE, second)
         .await
         .unwrap()
@@ -2273,12 +2275,12 @@ async fn stale_socket_file_is_replaced_but_a_live_coordinator_is_not() {
 
     // Whoever listens there is left alone, even without the lock.
     let other = std::os::unix::net::UnixListener::bind(socket(dir.path())).unwrap();
-    let second = serve_until(dir.path(), fast(), std::future::pending());
+    let second = serve_until(dir.path(), fast(), Vec::new(), std::future::pending());
     assert!(second.await.is_err());
     drop(other);
     std::fs::remove_file(socket(dir.path())).unwrap();
     std::fs::write(socket(dir.path()), "a file of somebody").unwrap();
-    let second = serve_until(dir.path(), fast(), std::future::pending());
+    let second = serve_until(dir.path(), fast(), Vec::new(), std::future::pending());
     assert!(second.await.is_err());
     assert!(socket(dir.path()).exists());
 }
@@ -2507,9 +2509,14 @@ async fn why_shows_the_decision_and_queues_nothing() {
 
 /// Answers one `ReadLog` from a real log file.
 async fn answer_read(runner: &mut Peer, log: &Path) {
+    let order = runner.recv().await;
+    reply(runner, log, order).await;
+}
+
+async fn reply(runner: &mut Peer, log: &Path, order: ToRunner) {
     let ToRunner::ReadLog {
         req, offset, max, ..
-    } = runner.recv().await
+    } = order
     else {
         panic!("not a read");
     };
@@ -2869,10 +2876,16 @@ async fn a_client_that_stops_reading_holds_up_nobody() {
     runner.start().await;
     runner.started(&run).await;
     let mut writer = LogWriter::create(&log).unwrap();
-    writer.append(Stream::Out, &vec![b'x'; 2_000_000]).unwrap();
-    // Read once and never again, because the client does not take it.
-    answer_read(&mut runner, &log).await;
-    runner.silent().await;
+    writer.append(Stream::Out, &vec![b'x'; 20_000_000]).unwrap();
+    // Read a few times and never again, because the client does not take it. How often
+    // depends on how much the socket keeps, which is more on Linux.
+    let mut pieces = 0;
+    while let Ok(order) = tokio::time::timeout(MOMENT, runner.recv::<ToRunner>()).await {
+        reply(&mut runner, &log, order).await;
+        pieces += 1;
+        assert!(pieces < 40, "it reads all of it");
+    }
+    assert!(pieces > 0);
     let (_c, other) = submitted(dir.path(), submit("other", 1)).await;
     assert_eq!(runner.start().await.0, other);
     status(dir.path()).await;
@@ -3107,6 +3120,7 @@ async fn every_runner_cleans_up_and_who_cannot_is_named() {
     let cleaned = |runner: &str, logs, error: Option<&str>| Cleaned {
         runner: runner.into(),
         logs,
+        copies: 0,
         bytes: logs * 10,
         error: error.map(Into::into),
     };
@@ -3114,6 +3128,7 @@ async fn every_runner_cleans_up_and_who_cannot_is_named() {
         req,
         older_than_s: 60,
         dry_run: true,
+        ..
     } = first.order().await
     else {
         panic!("not a cleanup");

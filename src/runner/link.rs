@@ -1,17 +1,16 @@
 //! The connection to the coordinator.
 
-use std::path::Path;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use serde::Serialize;
-use tokio::io::BufReader;
-use tokio::net::UnixStream;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{AsyncRead, AsyncWrite, BufReader};
+use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::watch;
-use tokio::time::{Instant, sleep_until};
+use tokio::time::{Instant, sleep_until, timeout_at};
 
 use crate::proto::{ClientRequest, Request, Response, RunnerHello, ToRunner};
-use crate::wire::{Lines, send};
+use crate::wire::{Lines, SILENCE, send};
 
 /// How long the coordinator may take to read or answer a message.
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -20,9 +19,38 @@ pub const RETRY: Duration = Duration::from_secs(1);
 /// The same when it turned this runner away for good, until one is updated.
 const RETRY_REFUSED: Duration = Duration::from_secs(60);
 
+/// Where the coordinator is.
+pub enum Target {
+    Socket(PathBuf),
+    /// Host and port.
+    Network(String),
+}
+
+type Reader = Box<dyn AsyncRead + Send + Unpin>;
+type Writer = Box<dyn AsyncWrite + Send + Unpin>;
+
+impl Target {
+    async fn connect(&self) -> std::io::Result<(Reader, Writer)> {
+        Ok(match self {
+            Target::Socket(path) => {
+                let (r, w) = UnixStream::connect(path).await?.into_split();
+                (Box::new(r), Box::new(w))
+            }
+            Target::Network(address) => {
+                let stream = TcpStream::connect(address).await?;
+                stream.set_nodelay(true)?;
+                let (r, w) = stream.into_split();
+                (Box::new(r), Box::new(w))
+            }
+        })
+    }
+}
+
 pub struct Link {
-    lines: Lines<BufReader<OwnedReadHalf>>,
-    writer: OwnedWriteHalf,
+    lines: Lines<BufReader<Reader>>,
+    writer: Writer,
+    /// When something came last, if a dead connection would not be noticed otherwise.
+    heard: Option<Instant>,
 }
 
 /// Why there is no connection.
@@ -66,7 +94,7 @@ pub async fn stopped(signal: &mut watch::Receiver<bool>) {
 impl Link {
     /// Connects and introduces this runner.
     pub async fn open(
-        socket: &Path,
+        target: &Target,
         hello: RunnerHello,
         limits: &mut Limits,
     ) -> Result<Link, NoLink> {
@@ -74,11 +102,12 @@ impl Link {
             why: format!("cannot reach the coordinator: {why}"),
             retry: RETRY,
         };
-        let stream = limits.within(UnixStream::connect(socket)).await;
-        let (reader, writer) = stream.map_err(failed)?.into_split();
+        let stream = limits.within(target.connect()).await;
+        let (reader, writer) = stream.map_err(failed)?;
         let mut link = Link {
             lines: Lines::new(BufReader::new(reader)),
             writer,
+            heard: matches!(target, Target::Network(_)).then(Instant::now),
         };
         let hello = ClientRequest::from(Request::RunnerHello(hello));
         link.send(&hello, limits).await.map_err(failed)?;
@@ -110,7 +139,15 @@ impl Link {
     /// The next message. Loses nothing when dropped early. After an error the
     /// connection cannot be used any more.
     pub async fn next(&mut self) -> Result<ToRunner, String> {
-        match self.lines.next().await {
+        let message = match self.heard {
+            Some(at) => match timeout_at(at + SILENCE, self.lines.next()).await {
+                Ok(message) => message,
+                Err(_) => return Err("it is silent".into()),
+            },
+            None => self.lines.next().await,
+        };
+        self.heard = self.heard.map(|_| Instant::now());
+        match message {
             Ok(Some(message)) => Ok(message),
             Ok(None) => Err("it closed the connection".into()),
             Err(e) => Err(e.to_string()),

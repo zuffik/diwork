@@ -183,7 +183,9 @@ impl Filter {
 fn run_event(body: &EventBody) -> Option<&RunEvent> {
     match body {
         EventBody::RunQueued(e)
+        | EventBody::RunSyncing(e)
         | EventBody::RunAssigned(e)
+        | EventBody::RunPulling(e)
         | EventBody::RunStarted(e)
         | EventBody::RunFinished(e)
         | EventBody::RunCancelled(e)
@@ -373,6 +375,7 @@ impl Core {
                     req,
                     older_than_s,
                     dry_run,
+                    keep: inner.state.copies_in_use(&runner),
                 };
                 if let Some(link) = inner.runners.get_mut(&runner) {
                     if link.messages.try_send(request).is_ok() {
@@ -404,6 +407,7 @@ impl Core {
             all.push(Cleaned {
                 runner,
                 logs: 0,
+                copies: 0,
                 bytes: 0,
                 error: Some(problem.into()),
             });
@@ -479,6 +483,23 @@ impl Core {
         let known = inner.state.runner_record(&runner).is_some();
         if known {
             inner.apply(Input::Drain { runner, on })?;
+        }
+        Ok(known)
+    }
+
+    /// Whether this is the name of a runner that uses the socket.
+    pub fn is_ours(&self, runner: &str) -> Result<bool, Stopped> {
+        let inner = self.lock()?;
+        let known = inner.state.runner_record(runner);
+        Ok(known.is_some_and(|r| !r.config.is_remote()))
+    }
+
+    /// Whether this copy was asked for.
+    pub fn copied(&self, run: RunId, id: u64, error: Option<String>) -> Result<bool, Stopped> {
+        let mut inner = self.lock()?;
+        let known = inner.state.is_copying(&run, id);
+        if known {
+            inner.apply(Input::Copied { run, id, error })?;
         }
         Ok(known)
     }

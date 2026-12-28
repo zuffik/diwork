@@ -71,6 +71,9 @@ pub struct Overrides {
     #[serde(default)]
     pub priority: Option<i32>,
     pub timeout: Option<Duration>,
+    /// More than those of the task.
+    #[serde(default)]
+    pub outputs: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -120,6 +123,31 @@ mod whole_seconds {
     }
 }
 
+/// How the directory of a run gets to another machine and back.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CopySpec {
+    /// What is copied: the git repository that the directory is in, or itself.
+    pub root: PathBuf,
+    /// `root` is a git repository, so its copy becomes one too.
+    #[serde(default)]
+    pub git: bool,
+    /// Patterns of rsync for what is not copied.
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    /// Shell code that runs in the copy of `root` before the command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepare: Option<String>,
+    /// What is copied back, below the directory of the run.
+    #[serde(default)]
+    pub outputs: Vec<PathBuf>,
+    /// The only variables that go along.
+    #[serde(default)]
+    pub env: Vec<String>,
+}
+
+/// Never copied: they belong to the machine that has made them.
+const NOT_COPIED: [&str; 3] = [".git", "node_modules", "target"];
+
 /// Both `diwork.toml` and the global `config.toml`.
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -127,18 +155,16 @@ struct TasksFile {
     /// Kept as a table so that the order of writing survives.
     #[serde(default)]
     tasks: toml::Table,
-    /// Validated now, used once directories are copied to other machines.
-    #[serde(default, rename = "copy")]
-    _copy: CopyFile,
+    #[serde(default)]
+    copy: CopyFile,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CopyFile {
-    #[serde(default, rename = "exclude")]
-    _exclude: Vec<String>,
-    #[serde(rename = "prepare")]
-    _prepare: Option<String>,
+    #[serde(default)]
+    exclude: Vec<String>,
+    prepare: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -162,7 +188,6 @@ struct TaskFile {
     timeout: Option<String>,
     #[serde(default)]
     keep_children: bool,
-    /// Validated now, copied back once runs can happen on other machines.
     #[serde(default)]
     outputs: Vec<PathBuf>,
 }
@@ -201,17 +226,17 @@ pub fn resolve(
     command: &str,
     o: &Overrides,
     global: &Path,
-) -> anyhow::Result<TaskSpec> {
+) -> anyhow::Result<(TaskSpec, CopySpec)> {
     ensure!(o.weight != Some(0), "--weight must be at least 1");
     ensure!(
         o.timeout != Some(Duration::ZERO),
         "--timeout must be above 0"
     );
-    let project = match project_file(dir)? {
+    let (project, project_copy) = match project_file(dir)? {
         Some(path) => load_tasks(&path)?,
-        None => Vec::new(),
+        None => Default::default(),
     };
-    let global = load_tasks(global)?;
+    let (global, global_copy) = load_tasks(global)?;
 
     let tasks = || project.iter().chain(&global);
     // `--id` picks the task of that name. Without one it is only a label and
@@ -251,7 +276,26 @@ pub fn resolve(
         o.locks.clone()
     };
 
-    Ok(TaskSpec {
+    let mut outputs = file.map(|f| f.outputs.clone()).unwrap_or_default();
+    for output in &o.outputs {
+        check_output(output).context("--output")?;
+        outputs.push(output.clone());
+    }
+    let excluded = [global_copy.exclude, project_copy.exclude].concat();
+    let root = git_root(dir);
+    let copy = CopySpec {
+        root: root.unwrap_or(dir).into(),
+        git: root.is_some(),
+        exclude: NOT_COPIED
+            .map(String::from)
+            .into_iter()
+            .chain(excluded)
+            .collect(),
+        prepare: project_copy.prepare.or(global_copy.prepare),
+        outputs,
+        env: Vec::new(),
+    };
+    let task = TaskSpec {
         id,
         kind,
         weight,
@@ -267,7 +311,8 @@ pub fn resolve(
             .unwrap_or(DEFAULT_TIMEOUT),
         keep_children: file.is_some_and(|f| f.keep_children),
         described: task.is_some() || !o.needs.is_empty() || o.on.is_some(),
-    })
+    };
+    Ok((task, copy))
 }
 
 /// The nearest `diwork.toml` between `dir` and the root of its git repository.
@@ -289,22 +334,33 @@ pub fn git_root(dir: &Path) -> Option<&Path> {
     dir.ancestors().find(|a| a.join(".git").exists())
 }
 
-/// The tasks of a file in the order of writing. A missing file has none.
-fn load_tasks(path: &Path) -> anyhow::Result<Vec<Task>> {
+/// The tasks of a file in the order of writing, and how to copy. A missing file has none.
+fn load_tasks(path: &Path) -> anyhow::Result<(Vec<Task>, CopyFile)> {
     let in_file = || path.display().to_string();
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
         Err(e) => return Err(e).with_context(in_file),
     };
     let file: TasksFile = toml::from_str(&text).with_context(in_file)?;
-    file.tasks
-        .into_iter()
-        .map(|(id, value)| {
-            let context = format!("{}: task `{id}`", path.display());
-            load_task(id, value).context(context)
-        })
-        .collect()
+    let tasks = file.tasks.into_iter().map(|(id, value)| {
+        let context = format!("{}: task `{id}`", path.display());
+        load_task(id, value).context(context)
+    });
+    Ok((tasks.collect::<anyhow::Result<_>>()?, file.copy))
+}
+
+/// It must not lead out of the directory, on neither machine.
+fn check_output(output: &Path) -> anyhow::Result<()> {
+    let mut parts = output.components();
+    let inside = parts.all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+    if !inside || output.file_name().is_none() {
+        bail!(
+            "`outputs` must be paths inside the directory, not `{}`",
+            output.display()
+        );
+    }
+    Ok(())
 }
 
 fn load_task(id: String, value: toml::Value) -> anyhow::Result<Task> {
@@ -315,15 +371,7 @@ fn load_task(id: String, value: toml::Value) -> anyhow::Result<Task> {
         "`weight_on` must be at least 1"
     );
     for output in &file.outputs {
-        let inside = output
-            .components()
-            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
-        if !inside || output.as_os_str().is_empty() {
-            bail!(
-                "`outputs` must be paths inside the directory, not `{}`",
-                output.display()
-            );
-        }
+        check_output(output)?;
     }
     let matches = match &file.pattern {
         Some(pattern) => Some(Glob::new(pattern).context("`match`")?.compile_matcher()),
@@ -390,7 +438,7 @@ mod tests {
         }
 
         fn resolve(&self, command: &str, o: &Overrides) -> anyhow::Result<TaskSpec> {
-            resolve(&self.dir(), command, o, &self.global())
+            Ok(resolve(&self.dir(), command, o, &self.global())?.0)
         }
 
         fn plain(&self, command: &str) -> TaskSpec {
@@ -539,7 +587,7 @@ mod tests {
         let f = Fixture::new().project_file("[tasks.t]\nmatch = \"make\"\nkind = \"test\"\n");
         let sub = f.dir().join("a/b");
         std::fs::create_dir_all(&sub).unwrap();
-        let t = resolve(&sub, "make", &Overrides::default(), &f.global()).unwrap();
+        let (t, _) = resolve(&sub, "make", &Overrides::default(), &f.global()).unwrap();
         assert_eq!((t.id.as_str(), t.described), ("t", true));
     }
 

@@ -12,7 +12,7 @@ use tokio::time::sleep;
 
 use super::interrupt::{Interrupt, NOTICE};
 use super::log::log_of;
-use super::{LOOK_AGAIN, Mac, Service};
+use super::{LOOK_AGAIN, Machine, Manager, Service};
 use crate::paths;
 
 /// How long launchd waits after SIGTERM. The runner needs up to 15 s for its runs.
@@ -86,16 +86,20 @@ pub(super) fn run_within(
     })
 }
 
-impl Mac<'_> {
-    fn launchctl(&self, args: &[&str]) -> anyhow::Result<Reply> {
-        let reply = (self.launchctl)(args);
+impl Machine<'_> {
+    /// Runs `launchctl` or `systemctl`.
+    pub(super) fn control(&self, args: &[&str]) -> anyhow::Result<Reply> {
+        let reply = (self.control)(args);
         // Whatever it says then.
         self.interrupt.check()?;
-        reply.context("cannot run launchctl")
+        reply.with_context(|| format!("cannot talk to {}", self.manager.name()))
     }
 
     pub(super) fn has_session(&self) -> anyhow::Result<()> {
-        let session = self.launchctl(&["print", &self.domain])?;
+        if self.manager == Manager::Systemd {
+            return self.systemd_has_session();
+        }
+        let session = self.control(&["print", &self.domain])?;
         ensure!(
             session.code == 0,
             "there is no login session {}: log in on the screen of this Mac as the same user, \
@@ -108,8 +112,11 @@ impl Mac<'_> {
     /// launchd remembers `launchctl disable` for good, and `bootstrap` then fails
     /// without saying why.
     pub(super) fn not_disabled(&self, service: Service) -> anyhow::Result<()> {
+        if self.manager == Manager::Systemd {
+            return self.systemd_not_disabled(service);
+        }
         let (domain, label) = (&self.domain, service.label());
-        let list = self.launchctl(&["print-disabled", domain])?.text;
+        let list = self.control(&["print-disabled", domain])?.text;
         let entry = format!("\"{label}\" => ");
         let mut states = list.lines().filter_map(|l| l.trim().strip_prefix(&entry));
         // Older versions of macOS say `true`.
@@ -124,7 +131,7 @@ impl Mac<'_> {
     /// What launchd says about a service that it knows.
     fn loaded(&self, service: Service) -> anyhow::Result<Option<String>> {
         let target = format!("{}/{}", self.domain, service.label());
-        let reply = self.launchctl(&["print", &target])?;
+        let reply = self.control(&["print", &target])?;
         match reply.code {
             0 => Ok(Some(reply.text)),
             // No such session, no such service.
@@ -138,7 +145,10 @@ impl Mac<'_> {
     }
 
     pub(super) fn is_loaded(&self, service: Service) -> anyhow::Result<bool> {
-        Ok(self.loaded(service)?.is_some())
+        match self.manager {
+            Manager::Launchd => Ok(self.loaded(service)?.is_some()),
+            Manager::Systemd => self.systemd_has(service),
+        }
     }
 
     /// Whether there is anything of it, also after somebody has removed a part.
@@ -149,9 +159,12 @@ impl Mac<'_> {
     /// The program that a service is to run, or that it runs if its list is gone.
     pub(super) fn program_of(&self, service: Service) -> anyhow::Result<Option<PathBuf>> {
         if let Ok(list) = std::fs::read_to_string(self.list_of(service))
-            && let Some(program) = program_in(&list)
+            && let Some(program) = self.manager.program_in(&list)
         {
             return Ok(Some(program));
+        }
+        if self.manager == Manager::Systemd {
+            return Ok(None);
         }
         let text = self.loaded(service)?.unwrap_or_default();
         let mut lines = text.lines();
@@ -159,7 +172,7 @@ impl Mac<'_> {
     }
 
     pub(super) fn list_of(&self, service: Service) -> PathBuf {
-        list_in(&self.agents, service)
+        self.agents.join(self.manager.file_of(service))
     }
 
     /// Whether there is a process, whoever has started it.
@@ -171,8 +184,9 @@ impl Mac<'_> {
     pub(super) fn not_by_hand(&self, service: Service) -> anyhow::Result<()> {
         ensure!(
             self.is_loaded(service)? || !self.is_running(service)?,
-            "a {} is running that was not started by launchd, end it first",
-            service.name()
+            "a {} is running that was not started by {}, end it first",
+            service.name(),
+            self.manager.name()
         );
         Ok(())
     }
@@ -182,13 +196,17 @@ impl Mac<'_> {
             return Ok(());
         }
         let label = service.label();
-        let reply = self.launchctl(&["bootout", &format!("{}/{label}", self.domain)])?;
+        let reply = match self.manager {
+            Manager::Launchd => self.control(&["bootout", &format!("{}/{label}", self.domain)])?,
+            Manager::Systemd => self.systemd_stop(service)?,
+        };
         let begin = Instant::now();
         while self.is_loaded(service)? || self.is_running(service)? {
             let text = &reply.text;
             ensure!(
                 begin.elapsed() < GONE_WITHIN,
-                "launchd did not end {label}: {text}"
+                "{} did not end {label}: {text}",
+                self.manager.name()
             );
             sleep(LOOK_AGAIN).await;
         }
@@ -196,11 +214,14 @@ impl Mac<'_> {
     }
 
     pub(super) async fn start(&self, service: Service) -> anyhow::Result<()> {
+        if self.manager == Manager::Systemd {
+            return self.systemd_start(service);
+        }
         let list = self.list_of(service);
         let list = list.to_str().context("a path is not valid UTF-8")?;
         let begin = Instant::now();
         loop {
-            let reply = self.launchctl(&["bootstrap", &self.domain, list])?;
+            let reply = self.control(&["bootstrap", &self.domain, list])?;
             if reply.code == 0 || self.is_loaded(service)? {
                 return Ok(());
             }
@@ -215,12 +236,8 @@ impl Mac<'_> {
     }
 }
 
-pub(super) fn list_in(agents: &Path, service: Service) -> PathBuf {
-    agents.join(format!("{}.plist", service.label()))
-}
-
 /// The program in a list that `plist` has made.
-fn program_in(list: &str) -> Option<PathBuf> {
+pub(super) fn program_in(list: &str) -> Option<PathBuf> {
     let (_, args) = list.split_once("<key>ProgramArguments</key>")?;
     let (_, program) = args.split_once("<string>")?;
     let (program, _) = program.split_once("</string>")?;
@@ -280,7 +297,7 @@ fn escaped(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use std::io::Write;
 
@@ -308,7 +325,6 @@ mod tests {
         plist(Service::Runner, exe, &["daemon", "runner"], state)
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn plist_is_valid() {
         let file = tempfile::NamedTempFile::new().unwrap();
@@ -318,7 +334,6 @@ mod tests {
         assert!(lint.status.success(), "{lint:?}");
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn plist_keeps_alive_is_interactive_and_raises_file_limit() {
         let files = json!({"NumberOfFiles": 65536});
@@ -337,7 +352,6 @@ mod tests {
         assert_eq!(read(&runner_plist()), expected);
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn paths_with_spaces_and_ampersands_are_escaped() {
         let exe = Path::new("/u/a & b <c> &lt;/diwork");

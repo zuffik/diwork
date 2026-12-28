@@ -2,19 +2,20 @@
 
 use std::fs::Permissions;
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::PermissionsExt;
+use std::net::SocketAddr;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
 use serde_json::Value;
-use tokio::io::BufReader;
+use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::JoinSet;
-use tokio::time::MissedTickBehavior;
+use tokio::time::{MissedTickBehavior, sleep, timeout};
 
 use super::core::{Conn, Core, Filter, First, Missing, NotNested};
 use super::logs::{Mode, closed, follow};
@@ -25,15 +26,22 @@ use crate::config::Kind;
 use crate::paths;
 use crate::proto::{
     API, ClientRequest, FromRunner, RUNNER_PROTOCOL, Request, Response, RunState, RunnerHello,
-    Submit,
+    RunnerInfo, Snapshot, Submit, ToRunner,
 };
+use crate::runner::trouble::Trouble;
 use crate::version::version;
-use crate::wire::{Lines, WireError, send};
+use crate::wire::{Lines, SILENCE, TALK_EVERY, WireError, send};
+use crate::workdir::{is_host, is_plain};
 
 type Reader = Lines<BufReader<OwnedReadHalf>>;
 
+/// How long somebody in the network may take to say who it is.
+const INTRODUCED_WITHIN: Duration = Duration::from_secs(10);
+/// How often to try to listen on an address that this machine does not have yet.
+const LISTEN_AGAIN: Duration = Duration::from_secs(5);
+
 /// Runs the coordinator until it is told to end by SIGTERM or SIGINT.
-pub async fn serve(state_dir: &Path) -> anyhow::Result<()> {
+pub async fn serve(state_dir: &Path, listen: Vec<SocketAddr>) -> anyhow::Result<()> {
     let mut term = signal(SignalKind::terminate())?;
     let mut int = signal(SignalKind::interrupt())?;
     let stop = async move {
@@ -42,7 +50,7 @@ pub async fn serve(state_dir: &Path) -> anyhow::Result<()> {
             _ = int.recv() => {}
         }
     };
-    serve_until(state_dir, timing()?, stop).await
+    serve_until(state_dir, timing()?, listen, stop).await
 }
 
 /// The usual times. For tests, `DIWORK_TEST_GRACE_S` sets how long clients and
@@ -63,6 +71,7 @@ fn timing() -> anyhow::Result<Timing> {
 pub async fn serve_until(
     state_dir: &Path,
     timing: Timing,
+    listen: Vec<SocketAddr>,
     stop: impl Future<Output = ()>,
 ) -> anyhow::Result<()> {
     paths::private_dir(state_dir)
@@ -83,7 +92,7 @@ pub async fn serve_until(
         .with_context(|| format!("cannot listen on {}", socket.display()))?;
     std::fs::set_permissions(&socket, Permissions::from_mode(0o600))?;
 
-    let ended = accept(&core, &listener, tick, stop).await;
+    let ended = accept(&core, &listener, listen, tick, stop).await;
     let _ = std::fs::remove_file(&socket);
     ended
 }
@@ -91,10 +100,14 @@ pub async fn serve_until(
 async fn accept(
     core: &Arc<Core>,
     listener: &UnixListener,
+    listen: Vec<SocketAddr>,
     tick: Duration,
     stop: impl Future<Output = ()>,
 ) -> anyhow::Result<()> {
     let mut connections = JoinSet::new();
+    for address in listen {
+        connections.spawn(network(core.clone(), address));
+    }
     // Dropped before the connections, whose end must not cancel any run.
     let _closing = Closing(core);
     let mut tick = tokio::time::interval(tick);
@@ -134,6 +147,13 @@ impl Drop for Closing<'_> {
 
 /// Removes the socket of a coordinator that crashed, and nothing else.
 async fn remove_stale(socket: &Path) -> anyhow::Result<()> {
+    match socket.symlink_metadata() {
+        // Linux refuses a connection to any file.
+        Ok(file) if !file.file_type().is_socket() => {
+            bail!("{} is there already and is no socket", socket.display())
+        }
+        _ => {}
+    }
     match UnixStream::connect(socket).await {
         Ok(_) => bail!("a coordinator is already running"),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
@@ -147,6 +167,98 @@ pub fn error(code: &str, message: impl Into<String>) -> Response {
         code: code.into(),
         message: message.into(),
     }
+}
+
+/// Takes connections from other machines. The address may come and go with its network.
+async fn network(core: Arc<Core>, address: SocketAddr) {
+    let mut trouble = Trouble::default();
+    let listener = loop {
+        match TcpListener::bind(address).await {
+            Ok(listener) => break listener,
+            Err(e) => trouble.say(format!("cannot listen on {address}, trying again: {e}")),
+        }
+        sleep(LISTEN_AGAIN).await;
+    };
+    eprintln!("diwork: runners of other machines can connect to {address}");
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            Some(_) = connections.join_next() => {}
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nodelay(true);
+                    connections.spawn(guest(core.clone(), stream));
+                }
+                Err(_) => sleep(Duration::from_millis(100)).await,
+            },
+        }
+    }
+}
+
+/// Somebody in the network: a runner, or one that asks which diwork this is. Nothing
+/// else can be done from there.
+async fn guest(core: Arc<Core>, stream: TcpStream) {
+    let (r, mut w) = stream.into_split();
+    let mut lines = Lines::new(BufReader::new(r));
+    let first = timeout(INTRODUCED_WITHIN, lines.next::<Value>()).await;
+    let Ok(Ok(Some(message))) = first else {
+        return;
+    };
+    let answer = match parse(message) {
+        Ok(Request::RunnerHello(hello)) => match not_remote(&core, &hello) {
+            None => {
+                if let Ok(conn) = core.connect() {
+                    let _ = runner(&conn, &mut lines, &mut w, hello, true).await;
+                }
+                return;
+            }
+            Some(why) => error("runner_config", why),
+        },
+        Ok(Request::Status) => Response::Snapshot(Snapshot {
+            api: API,
+            version: Some(version().into()),
+            seq: 0,
+            // For an installation, which waits until its runner is there.
+            runners: far_runners(&core),
+            runs: Vec::new(),
+        }),
+        Ok(_) => error("runners_only", "only runners may connect here"),
+        Err(refusal) => {
+            if let Some((runner, version)) = refusal.outdated {
+                let _ = core.runner_outdated(runner, version);
+            }
+            refusal.answer
+        }
+    };
+    let _ = send(&mut w, &answer).await;
+}
+
+/// The other machines, without what goes on there.
+fn far_runners(core: &Core) -> Vec<RunnerInfo> {
+    let runners = core.snapshot().map(|s| s.runners).unwrap_or_default();
+    let far = runners.into_iter().filter(|r| r.remote);
+    far.map(|r| RunnerInfo {
+        used: 0,
+        external: Vec::new(),
+        ..r
+    })
+    .collect()
+}
+
+/// Why this cannot be a runner on another machine.
+fn not_remote(core: &Core, hello: &RunnerHello) -> Option<String> {
+    let config = &hello.config;
+    if core.is_ours(&config.name).unwrap_or(true) {
+        // It would get the commands that are only for this machine.
+        let name = &config.name;
+        return Some(format!(
+            "the runner of the coordinator's own machine is named {name}, choose another name"
+        ));
+    }
+    let is_usable = config.is_remote()
+        && config.ssh.as_deref().is_some_and(is_host)
+        && config.work.as_deref().is_some_and(is_plain);
+    (!is_usable).then(|| "it does not say where to copy directories to".into())
 }
 
 async fn connection(core: Arc<Core>, stream: UnixStream) {
@@ -222,6 +334,17 @@ async fn converse(conn: &Conn, lines: &mut Reader, w: &mut OwnedWriteHalf) -> io
                 };
                 unless_closed(lines, answer).await?;
                 continue;
+            }
+            Request::Copied {
+                run,
+                id,
+                error: why,
+            } => {
+                let message = format!("{run} does not wait for this copy");
+                match core.copied(run, id, why).map_err(closed)? {
+                    true => Response::Ok,
+                    false => error("not_copying", message),
+                }
             }
             Request::Hold { runners } => {
                 conn.hold(runners).map_err(closed)?;
@@ -301,7 +424,7 @@ async fn converse(conn: &Conn, lines: &mut Reader, w: &mut OwnedWriteHalf) -> io
                 };
                 return unless_closed(lines, stream_events(core, w, since, filter)).await;
             }
-            Request::RunnerHello(hello) => return runner(conn, lines, w, hello).await,
+            Request::RunnerHello(hello) => return runner(conn, lines, w, hello, false).await,
         };
         send(w, &answer).await?;
     }
@@ -433,11 +556,13 @@ async fn stream_events(
     }
 }
 
+/// `far`: over a network, where a connection may be dead without anybody noticing.
 async fn runner(
     conn: &Conn,
-    lines: &mut Reader,
-    w: &mut OwnedWriteHalf,
+    lines: &mut Lines<impl AsyncBufRead + Unpin>,
+    w: &mut (impl AsyncWrite + Unpin),
     hello: RunnerHello,
+    far: bool,
 ) -> io::Result<()> {
     let name = hello.config.name.clone();
     let Some(mut queue) = conn.runner_up(hello).map_err(closed)? else {
@@ -446,14 +571,24 @@ async fn runner(
     };
     let write = async {
         send(w, &Response::Ok).await?;
-        while let Some(message) = queue.messages.recv().await {
-            send(w, &message).await?;
+        let mut ping = tokio::time::interval(TALK_EVERY);
+        loop {
+            tokio::select! {
+                message = queue.messages.recv() => match message {
+                    Some(message) => send(w, &message).await?,
+                    None => return io::Result::Ok(()),
+                },
+                _ = ping.tick(), if far => send(w, &ToRunner::Ping).await?,
+            }
         }
-        io::Result::Ok(())
     };
     let read = async {
         loop {
-            match lines.next::<FromRunner>().await {
+            let limit = if far { SILENCE } else { Duration::MAX };
+            let Ok(message) = timeout(limit, lines.next::<FromRunner>()).await else {
+                return Err(io::Error::other("silent"));
+            };
+            match message {
                 Ok(Some(message)) => conn.core.runner_says(&name, message).map_err(closed)?,
                 Ok(None) => return Ok(()),
                 Err(e) => {

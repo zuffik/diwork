@@ -10,12 +10,15 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{ExternalRule, Kind, RunnerConfig, TaskSpec};
+use crate::config::{CopySpec, ExternalRule, Kind, RunnerConfig, TaskSpec};
 
 /// Version of the public API.
 pub const API: u32 = 1;
 /// Version of the protocol between the coordinator and a runner.
 pub const RUNNER_PROTOCOL: u32 = 1;
+
+/// The `coordinator` of a runner that uses the socket.
+pub const LOCAL: &str = "unix";
 
 /// `r-` followed by 8 hex digits.
 pub type RunId = String;
@@ -125,6 +128,15 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         why: bool,
     },
+    /// The client has copied what `copy_to` of the run asked for, or could not. Only for
+    /// the `id` that is there now: an older one changes nothing and is answered with the
+    /// code `not_copying`.
+    Copied {
+        run: RunId,
+        id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
     /// The command from `Nest` and all that belongs to it have ended.
     NestEnd {
         run: RunId,
@@ -154,6 +166,10 @@ pub struct Submit {
     pub force: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_wait_s: Option<u64>,
+    /// The client stays and can copy the directory to another machine and back. Without
+    /// it the run never leaves its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy: Option<CopySpec>,
 }
 
 /// Shows the names of the variables only.
@@ -169,6 +185,7 @@ impl std::fmt::Debug for Submit {
             .field("detach", &self.detach)
             .field("force", &self.force)
             .field("max_wait_s", &self.max_wait_s)
+            .field("copy", &self.copy)
             .finish()
     }
 }
@@ -177,8 +194,12 @@ impl std::fmt::Debug for Submit {
 #[serde(rename_all = "snake_case")]
 pub enum RunState {
     Queued,
+    /// It has a runner on another machine, and the client copies the directory there.
+    Syncing,
     Assigned,
     Running,
+    /// The command has ended, and the client copies its outputs back.
+    Pulling,
     Finished,
     Cancelled,
     Lost,
@@ -192,7 +213,11 @@ impl RunState {
     pub fn is_active(&self) -> bool {
         matches!(
             self,
-            RunState::Assigned | RunState::Running | RunState::Unknown(_)
+            RunState::Syncing
+                | RunState::Assigned
+                | RunState::Running
+                | RunState::Pulling
+                | RunState::Unknown(_)
         )
     }
 
@@ -239,6 +264,20 @@ pub struct RunInfo {
     pub duration_s: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// While it is `syncing` or `pulling`: where the client has to copy to or from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_to: Option<CopyTo>,
+}
+
+/// The copy of a directory on another machine.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CopyTo {
+    /// Another one each time the run gets a runner, see `Copied`.
+    pub id: u64,
+    /// The host as `ssh` takes it.
+    pub ssh: String,
+    /// The copy of the `root`.
+    pub path: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -249,6 +288,9 @@ pub struct RunnerInfo {
     /// away because of its version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// It is on another machine than the coordinator. Left out when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remote: bool,
     /// Left out when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub draining: bool,
@@ -299,6 +341,10 @@ pub struct Event {
 pub enum EventBody {
     #[serde(rename = "run.queued")]
     RunQueued(RunEvent),
+    #[serde(rename = "run.syncing")]
+    RunSyncing(RunEvent),
+    #[serde(rename = "run.pulling")]
+    RunPulling(RunEvent),
     #[serde(rename = "run.assigned")]
     RunAssigned(RunEvent),
     #[serde(rename = "run.started")]
@@ -370,6 +416,8 @@ pub struct RunnerOnline {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remote: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub draining: bool,
     pub slots: u32,
     pub used: u32,
@@ -431,6 +479,10 @@ pub struct Cleaned {
     pub runner: String,
     /// How many runs lose their output.
     pub logs: u64,
+    /// How many copies of directories go. Left out when 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub copies: u64,
+    /// The size of both.
     pub bytes: u64,
     /// Why there may be more to delete.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -474,7 +526,12 @@ pub enum ToRunner {
         req: u64,
         older_than_s: u64,
         dry_run: bool,
+        /// Copies that a client uses.
+        #[serde(default)]
+        keep: Vec<String>,
     },
+    /// Only says that the coordinator is there. Sent over a network.
+    Ping,
 }
 
 /// Runner to coordinator, after its `RunnerHello`.
@@ -549,6 +606,16 @@ pub struct RunnerPublic {
     pub external: Vec<ExternalRule>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ssh: Option<String>,
+    /// The directory with the copies, on a machine without the coordinator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<String>,
+}
+
+impl RunnerPublic {
+    /// Whether it is on another machine than the coordinator.
+    pub fn is_remote(&self) -> bool {
+        self.coordinator != LOCAL
+    }
 }
 
 impl From<&RunnerConfig> for RunnerPublic {
@@ -564,6 +631,7 @@ impl From<&RunnerConfig> for RunnerPublic {
             max_load_per_core: c.max_load_per_core,
             external: c.external.clone(),
             ssh: c.ssh.clone(),
+            work: None,
         }
     }
 }
@@ -637,6 +705,7 @@ mod tests {
             detach: false,
             force: true,
             max_wait_s: Some(30),
+            copy: None,
         }
     }
 
@@ -678,6 +747,7 @@ mod tests {
             exit_code: None,
             duration_s: None,
             reason: None,
+            copy_to: None,
         }
     }
 
@@ -746,6 +816,7 @@ mod tests {
                 name: "box".into(),
                 online: true,
                 version: None,
+                remote: false,
                 draining: false,
                 slots: 8,
                 used: 7,
@@ -783,6 +854,7 @@ mod tests {
             name: "box".into(),
             online: true,
             version: Some("0.2.0".into()),
+            remote: false,
             draining: true,
             slots: 8,
             used: 0,
@@ -873,6 +945,7 @@ mod tests {
         let online = RunnerOnline {
             runner: "box".into(),
             version: Some("0.2.0".into()),
+            remote: false,
             draining: true,
             slots: 8,
             used: 3,
@@ -956,6 +1029,7 @@ mod tests {
             detach: false,
             force: false,
             max_wait_s: None,
+            copy: None,
             ..sent
         };
         assert_eq!(parsed, expected);
@@ -1201,10 +1275,10 @@ mod tests {
     #[test]
     fn unknown_states_and_kinds_keep_their_text() {
         let mut value = serde_json::to_value(run_info()).unwrap();
-        value["state"] = json!("syncing");
+        value["state"] = json!("paused");
         value["kind"] = json!("deploy");
         let run: RunInfo = serde_json::from_value(value.clone()).unwrap();
-        assert_eq!(run.state, RunState::Unknown("syncing".into()));
+        assert_eq!(run.state, RunState::Unknown("paused".into()));
         assert!(run.state.is_active() && !run.state.is_over());
         assert_eq!(run.kind.name(), "deploy");
         assert_eq!(serde_json::to_value(run).unwrap(), value);

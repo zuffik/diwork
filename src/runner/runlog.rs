@@ -82,6 +82,8 @@ pub const KEEP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 #[derive(Debug, Default)]
 pub struct Deleted {
     pub logs: u64,
+    /// Copies of directories.
+    pub copies: u64,
     pub bytes: u64,
     /// Why there may be more to delete.
     pub problem: Option<io::Error>,

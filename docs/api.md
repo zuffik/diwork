@@ -12,7 +12,7 @@ client in about a hundred lines.
 - [The state: `status`](#the-state-status)
 - [Events: `subscribe`](#events-subscribe)
 - [Output: `logs`](#output-logs)
-- [Running commands: `submit`, `why`, `attach`, `cancel`, `priority`, `nest`,
+- [Running commands: `submit`, `why`, `attach`, `cancel`, `priority`, `copied`, `nest`,
   `nest_end`](#running-commands)
 - [Runners: `drain`, `hold`](#runners-drain-and-hold)
 - [Old output: `cleanup`](#old-output-cleanup)
@@ -61,7 +61,7 @@ last one is complete:
 
 | Request | Its answer is complete after |
 |---|---|
-| `status`, `why`, `cancel`, `drain`, `hold`, `cleanup`, `nest`, `nest_end` | one message |
+| `status`, `why`, `cancel`, `copied`, `drain`, `hold`, `cleanup`, `nest`, `nest_end` | one message |
 | `submit` with `detach` | one message |
 | `submit` without `detach`, `attach` | the last `run`, or an `error` instead of the first message |
 | `logs` | `log_end` or `error` |
@@ -109,6 +109,7 @@ snapshot.
 | `name` | its name, which identifies it |
 | `online` | whether it is connected. If not, `slots`, `used`, `capabilities` and `external` are as they were last known |
 | `version` | the version of diwork that it runs, while it is connected, and also while it tries to connect and is turned away because of that version. Left out otherwise |
+| `remote` | true when it is on another machine than the coordinator. Left out when false |
 | `draining` | true when nothing new may start there, see [`drain`](#runners-drain-and-hold). Left out when false |
 | `slots` | how many slots it has |
 | `used` | how many are taken, by runs and by programs outside of diwork. May be more than `slots` |
@@ -137,6 +138,7 @@ equals:
 | `waiting_for` | why a queued run has not started. A text for people |
 | `exit_code` | the code of the command, only when `state` is `finished`. 128+n when signal n ended it |
 | `duration_s` | how many seconds the command ran, as a decimal number |
+| `copy_to` | where to copy the directory to, or the outputs from, see [`copied`](#copied). Only while the `state` is `syncing` or `pulling` |
 | `reason` | why it was cancelled or lost. With an `exit_code`: what else went wrong. A text for people |
 
 The states:
@@ -144,13 +146,15 @@ The states:
 | State | Meaning |
 |---|---|
 | `queued` | waits |
+| `syncing` | has its slots on another machine. Its owner copies the directory there |
 | `assigned` | has its slots, the command is about to start |
 | `running` | the command runs |
+| `pulling` | the command has ended on another machine. Its owner copies the outputs back. It takes no slots any more |
 | `finished` | the command ended by itself, with any exit code |
 | `cancelled` | it was cancelled, ran out of time, or could not be started |
 | `lost` | its runner came back without it, or what was stored about it is damaged. How it ended is not known, or whether it ever started |
 
-The last three are final. An `assigned` run can go back to `queued`.
+The last three are final. A `syncing` or `assigned` run can go back to `queued`.
 
 ## Events: `subscribe`
 
@@ -171,15 +175,17 @@ is later than it happened if the runner was away. When the command started is in
 ### Runs
 
 Each of them has all that a snapshot has about the run, except for `state`, which
-follows from the type of the event, and `runner_offline`, see
-[Runners](#runners). So replace what you know about the run: a field that is not there
+follows from the type of the event, `runner_offline`, see [Runners](#runners), and `copy_to`,
+which is only for the owner. So replace what you know about the run: a field that is not there
 no longer applies.
 
 | Event | `state` |
 |---|---|
 | `run.queued` | `queued` |
+| `run.syncing` | `syncing` |
 | `run.assigned` | `assigned` |
 | `run.started` | `running` |
+| `run.pulling` | `pulling` |
 | `run.finished` | `finished` |
 | `run.cancelled` | `cancelled` |
 | `run.lost` | `lost` |
@@ -208,6 +214,15 @@ to no runner: this is the only event in which `runner` is not the runner of the 
  "submitted_at":"2026-01-01T17:36:10Z"}
 ```
 
+`run.syncing`: it got a runner on another machine. Its slots are taken from now on, and it
+starts there once its owner has copied the directory. `run.assigned` follows then.
+
+```json event
+{"seq":813,"ts":"2026-01-01T17:38:00Z","type":"run.syncing","run":"r-5a1c03ee",
+ "project":"shop","dir":"/work/shop","id":"tests","kind":"test","runner":"attic","weight":1,
+ "submitted_at":"2026-01-01T17:37:59Z"}
+```
+
 `run.started`: the command runs.
 
 ```json event
@@ -223,6 +238,15 @@ to no runner: this is the only event in which `runner` is not the runner of the 
  "project":"shop","dir":"/work/shop","id":"ios","kind":"build","runner":"mac","weight":4,
  "submitted_at":"2026-01-01T17:35:48Z","started_at":"2026-01-01T17:35:50Z",
  "exit_code":0,"duration_s":253.1}
+```
+
+`run.pulling`: the command has ended on another machine, and its owner copies the outputs
+back. `run.finished` follows with the exit code.
+
+```json event
+{"seq":815,"ts":"2026-01-01T17:39:00Z","type":"run.pulling","run":"r-5a1c03ee",
+ "project":"shop","dir":"/work/shop","id":"tests","kind":"test","runner":"attic","weight":1,
+ "submitted_at":"2026-01-01T17:37:59Z","started_at":"2026-01-01T17:38:02Z"}
 ```
 
 `run.cancelled`: it was ended, or never started. `reason` says why.
@@ -440,6 +464,7 @@ here, and the command does not wait for it.
 | `detach` | true: the run does not depend on this connection. Default false |
 | `force` | true: start it without regard to slots, load and what other programs take. Locks still count. Default false |
 | `max_wait_s` | cancel it if it has not started after this many seconds. Time in which the machine of the coordinator sleeps does not count, except when the coordinator restarts meanwhile. Default: wait forever |
+| `copy` | how the directory gets to another machine, see [`copied`](#copied). Optional: without it, the run stays on the machine `origin`. Leave it out, together with `detach` in any case, unless you do the copying |
 | `task` | see below |
 
 The task:
@@ -450,7 +475,7 @@ The task:
 | `kind` | `test`, `e2e`, `build`, `check` or `other` |
 | `weight` | how many slots it takes, at least 1 |
 | `timeout_s` | end it after it has run for this many seconds |
-| `described` | false: it may run only on the machine `origin`. True: on any that has what it `needs` |
+| `described` | false: it may run only on the machine `origin`. True, and there is a `copy`: on any that has what it `needs` |
 | `weight_on` | another weight on some runners, like `{"attic":2}`. Optional |
 | `needs` | capabilities that the runner must have. Optional |
 | `prefer` | names of runners to wait for, as long as one of them is online. Optional |
@@ -539,6 +564,36 @@ This only means that it was asked for. It is also the answer when the runner is 
 the run is then ended when the runner comes back. A command that runs gets SIGTERM, and
 SIGKILL after 10 seconds. The event `run.cancelled` says when it is over. If the command ends by
 itself in that moment, it is `run.finished`.
+
+### `copied`
+
+For a run whose `submit` had a `copy`, and only from its owner. When the run becomes
+`syncing`, copy the `root` to the machine in `copy_to`, for example with rsync:
+
+| Field of `copy` | Meaning |
+|---|---|
+| `root` | the directory to copy: `dir`, or one that it is in |
+| `git` | true: the copy becomes a git repository with one commit. Default false |
+| `exclude` | what you do not copy. Only for people. Optional |
+| `prepare` | shell code that runs in the copy of `root` before the command. Optional |
+| `outputs` | paths in `dir`. If there are any, the run becomes `pulling` after the command, and you copy them back |
+| `env` | names. Only these variables from `env` go to another machine. Optional |
+
+| Field of `copy_to` | Meaning |
+|---|---|
+| `ssh` | the machine, as `ssh` takes it |
+| `path` | the copy of `root` there. It may not exist yet, or have an older state |
+| `id` | tells this copy from an earlier one for the same run |
+
+Then say that it is done, on another connection. With `error`, a text, the run ends:
+`cancelled` if it was `syncing`, or `finished` with that in its `reason`.
+
+```json request
+{"api":1,"type":"copied","run":"r-5a1c03ee","id":813}
+```
+
+The answer is `ok`, or the error `not_copying` if the run has moved on. Stop copying when the
+run is no longer in that state, or `copy_to` has another `id`.
 
 ### `priority`
 
@@ -641,20 +696,21 @@ from the moment it connects. What runs there goes on, and may still ask for a di
 ## Old output: `cleanup`
 
 Every connected runner deletes the output of runs that nobody has written to for that many
-seconds. With `"dry_run":true` it only says what it would delete. Output of runs that are
+seconds, and copies of directories that nobody has used for so long. With `"dry_run":true` it only says what it would delete. Output of runs that are
 active, or that ended in about the last ten minutes, is always kept.
 
 ```json request
 {"api":1,"type":"cleanup","older_than_s":604800,"dry_run":true}
 ```
 
-The answer names all runners. `logs` is the number of runs that lose their output, `bytes`
-the size of it. With `error` there may be more to delete, for example because the runner is
+The answer names all runners. `logs` is the number of runs that lose their output, `copies` the
+number of directories, left out when 0, and `bytes` the size of both. With `error` there may be more to delete, for example because the runner is
 not connected. An answer may take up to 60 seconds.
 
 ```json response
 {"type":"cleanup","runners":[
    {"runner":"mac","logs":54,"bytes":81400000},
+   {"runner":"shed","logs":3,"copies":1,"bytes":52400000},
    {"runner":"attic","logs":0,"bytes":0,"error":"not connected"}]}
 ```
 
@@ -676,12 +732,15 @@ Decide by `code`. The `message` is for people and may change.
 | `run_ended` | `cancel` or `priority` for a run that has already ended | stays |
 | `not_waiting` | `priority` for a run that has a runner already | stays |
 | `unknown_runner` | `drain` for a runner that has never connected | stays |
+| `not_copying` | `copied`: the run does not wait for this copy | stays |
 | `not_running` | `nest`: the run waits or has already ended | stays |
 | `directory_in_use` | `nest`: another run uses the directory | stays |
 | `runner_offline` | `logs`: the runner that has the output is not connected | stays |
 | `log` | some of the output cannot be read, was not stored, or did not come within 60 seconds. For `logs` this is the end of the answer, after `submit` and `attach` the result follows | stays |
 | `runner_protocol` | only for runners: its version does not fit | is closed |
 | `runner_name` | only for runners: one with this name is connected | is closed |
+| `runner_config` | only for runners: its settings do not fit | is closed |
+| `runners_only` | on an address in the network: only runners may connect there | is closed |
 
 When the coordinator ends, connections are closed without an error.
 
@@ -705,5 +764,8 @@ yours says `unsupported_api`.
 Runners use the same socket. They begin with a request of the type `runner_hello`, and
 what follows is internal: it has a version of its own and may change at any time. Do not
 send it. A connection that does counts as a runner, and would be given commands to run.
+
+The addresses in `coordinator.toml`, where runners of other machines connect, are only for
+them. Nothing can be submitted there, and no run can be seen.
 
 The files in the state directory, the database among them, are internal as well.

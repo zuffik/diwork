@@ -274,6 +274,7 @@ fn lost_record(order: u64, run: RunId, json: ValueRef, now: SystemTime) -> RunRe
         detach: false,
         force: false,
         max_wait_s: None,
+        copy: None,
     });
     RunRecord {
         order,
@@ -290,6 +291,7 @@ fn lost_record(order: u64, run: RunId, json: ValueRef, now: SystemTime) -> RunRe
         reason: Some("what was stored about it is damaged".into()),
         incomplete: false,
         cancel: None,
+        copy_to: None,
         nested: Vec::new(),
     }
 }
@@ -344,6 +346,7 @@ mod tests {
                 detach: true,
                 force: false,
                 max_wait_s: None,
+                copy: None,
             },
             state,
             runner: None,
@@ -356,6 +359,7 @@ mod tests {
             reason: None,
             incomplete: false,
             cancel: None,
+            copy_to: None,
             nested: Vec::new(),
         }
     }

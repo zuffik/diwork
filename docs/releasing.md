@@ -169,7 +169,7 @@ the registry.
 Only the chapter "Installing" speaks of releases. Its beginning, up to the warning about setting
 up the machine, becomes:
 
-> diwork runs on macOS. On a Mac with Apple silicon, install it with [Homebrew](https://brew.sh):
+> diwork runs on macOS and on Linux with systemd. On a Mac with Apple silicon, install it with [Homebrew](https://brew.sh):
 > `brew install zuffik/tap/diwork`. On any Mac you can build it with
 > [Rust](https://www.rust-lang.org/tools/install) 1.89 or newer and the command line tools of
 > Xcode (`xcode-select --install`): `cargo install diwork`.
@@ -180,7 +180,7 @@ up the machine, becomes:
 - To update: `brew upgrade diwork` or `cargo install diwork`, and then the same two commands. To
   remove it: the two `uninstall` commands first, then `brew uninstall diwork` or
   `cargo uninstall diwork`.
-- The last sentence becomes: "Linux and a `.deb` package are planned, but do not exist yet."
+- The last sentence becomes: "A `.deb` package is planned, but does not exist yet."
 
 ## When something fails
 
@@ -250,14 +250,13 @@ against copies.
 
 ## Linux
 
-The Linux archives and the `.deb` packages for amd64 and arm64 are prepared but not built,
-because diwork does not work on Linux yet. When it does:
+The Linux archives and the `.deb` packages for amd64 and arm64 are prepared but not built
+yet. To have them:
 
 1. Set the repository variable `LINUX_PACKAGES` to `true`. `ci.yml` then builds them for every
    push and pull request, and the next release has them. Do this before a release, and look at
    the packages of a normal run first: Actions → CI → the run → Artifacts.
-2. Let the job `linux` in `ci.yml` run the tests too.
-3. Add the Linux archives to `packaging/homebrew/diwork.rb.in` if Homebrew on Linux should have
+2. Add the Linux archives to `packaging/homebrew/diwork.rb.in` if Homebrew on Linux should have
    them, and say in the README how to install the `.deb`.
 
 They are built on Ubuntu 22.04, so they need glibc 2.35 or newer. The `.deb` holds the

@@ -7,10 +7,12 @@ use anyhow::{Context, bail, ensure};
 use tokio::time::{sleep, timeout};
 
 use super::log::{Tail, log_of};
+use super::network;
 use super::settings::load;
-use super::{LOOK_AGAIN, Mac, Service};
+use super::{LOOK_AGAIN, Machine, Service};
 use crate::client::Conn;
-use crate::proto::{Request, Response, Snapshot};
+use crate::config::load_runner;
+use crate::proto::{LOCAL, Request, Response, RunnerInfo, Snapshot};
 use crate::runner;
 use crate::scheduler::HELD;
 use crate::version::version;
@@ -32,7 +34,7 @@ pub(super) enum Runs {
 /// Nothing new starts on the runner as long as this is there, if there is a coordinator.
 pub(super) struct Hold(#[allow(dead_code)] Option<Conn>);
 
-impl Mac<'_> {
+impl Machine<'_> {
     pub(super) fn what_runs_around(&self) -> Option<String> {
         let (us, session) = unsafe { (libc::getpid(), libc::getsid(0)) };
         let mut runs = runner::living_runs(&self.state).into_iter();
@@ -61,16 +63,17 @@ impl Mac<'_> {
 
     /// Every active run, wherever it is.
     pub(super) async fn what_runs(&self) -> anyhow::Result<Runs> {
-        self.what_runs_if(true).await
+        self.what_runs_if(true, true).await
     }
 
     /// The runs that end with the runner. Without one, the coordinator may still wait to
     /// hear how some have ended, which needs a runner.
     async fn what_would_end(&self) -> anyhow::Result<Runs> {
-        self.what_runs_if(self.has_runner()?).await
+        self.what_runs_if(self.has_runner()?, false).await
     }
 
-    async fn what_runs_if(&self, ask: bool) -> anyhow::Result<Runs> {
+    /// `far`: also on other machines.
+    async fn what_runs_if(&self, ask: bool, far: bool) -> anyhow::Result<Runs> {
         if let Some(run) = self.what_runs_around() {
             return Ok(Runs::Around(run));
         }
@@ -81,7 +84,12 @@ impl Mac<'_> {
         // Whatever it says then.
         self.interrupt.check()?;
         let runs = match snapshot {
-            Ok(Some(snapshot)) => active_runs(&snapshot),
+            Ok(Some(mut snapshot)) => {
+                let others = snapshot.runners.iter().filter(|r| r.remote);
+                let others: Vec<_> = others.map(|r| Some(r.name.clone())).collect();
+                snapshot.runs.retain(|r| far || !others.contains(&r.runner));
+                active_runs(&snapshot)
+            }
             // The runner goes on without it.
             Ok(None) => {
                 let runs = runner::living_runs(&self.state).into_iter();
@@ -169,9 +177,9 @@ impl Mac<'_> {
         let Some(snapshot) = self.ask_snapshot().await? else {
             return Ok(Hold(None));
         };
-        // Only the runner of this machine can be connected yet. It may still have
-        // another name than the settings.
-        let online = snapshot.runners.into_iter().filter(|r| r.online);
+        // The runner of this machine may still have another name than the settings.
+        let ours = |r: &RunnerInfo| r.online && !r.remote;
+        let online = snapshot.runners.into_iter().filter(ours);
         let named = load(&self.runner_toml()).ok();
         let runners = online.map(|r| r.name).chain(named).collect();
         match self.connect_and_ask(Request::Hold { runners }).await? {
@@ -255,7 +263,10 @@ impl Mac<'_> {
         let begin = Instant::now();
         while begin.elapsed() < CONNECTS_WITHIN.min(self.online_within) {
             if let Ok(Some(snapshot)) = self.ask_snapshot().await
-                && let Some(version) = snapshot.runners.into_iter().find_map(|r| r.version)
+                && let Some(version) = snapshot
+                    .runners
+                    .into_iter()
+                    .find_map(|r| r.version.filter(|_| !r.remote))
             {
                 return Some(version);
             }
@@ -268,8 +279,16 @@ impl Mac<'_> {
     pub(super) async fn online(&self, name: &str, logs: [&Tail; 2]) -> anyhow::Result<u32> {
         let [coordinator, runner] = logs;
         let begin = Instant::now();
+        let address = load_runner(&self.runner_toml())?.coordinator;
         loop {
-            let (why, log) = match self.snapshot().await {
+            let snapshot = match address == LOCAL {
+                true => self.snapshot().await,
+                false => {
+                    let asked = self.interrupt.or(network::ask(&address)).await?;
+                    asked.map(|(snapshot, _)| Some(snapshot))
+                }
+            };
+            let (why, log) = match snapshot {
                 Ok(Some(snapshot)) => {
                     let ours = snapshot.runners.into_iter().find(|r| r.name == name);
                     match ours {

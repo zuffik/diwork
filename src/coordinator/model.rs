@@ -8,8 +8,8 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use crate::proto::{
-    Event, ExternalInfo, FinishedRun, Pressure, RunEvent, RunId, RunInfo, RunState, RunnerHello,
-    RunnerInfo, RunnerPublic, RunnerReport, Submit, ToRunner,
+    CopyTo, Event, ExternalInfo, FinishedRun, Pressure, RunEvent, RunId, RunInfo, RunState,
+    RunnerHello, RunnerInfo, RunnerPublic, RunnerReport, Submit, ToRunner,
 };
 use crate::scheduler::{Active, HELD, Queued, RunnerView, guard, used};
 
@@ -104,6 +104,12 @@ pub enum Input {
         run: RunId,
         report: RunnerReport,
     },
+    /// The client has copied what it was asked for, or could not.
+    Copied {
+        run: RunId,
+        id: u64,
+        error: Option<String>,
+    },
     Finished {
         runner: String,
         ended: FinishedRun,
@@ -179,6 +185,9 @@ pub struct RunRecord {
     pub incomplete: bool,
     /// Why it is to be killed. It counts as active until its runner says it ended.
     pub cancel: Option<String>,
+    /// Where the copy is, if its runner is on another machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_to: Option<CopyTo>,
     /// Commands inside of it that use another directory. Only their clients know when
     /// all has ended there, so what one that was killed has left here stays until the
     /// end of the run.
@@ -187,6 +196,11 @@ pub struct RunRecord {
 }
 
 impl RunRecord {
+    /// Whether it is in the hands of its client, and its runner does not have it.
+    pub fn is_copying(&self) -> bool {
+        matches!(self.state, RunState::Syncing | RunState::Pulling)
+    }
+
     pub fn info(&self) -> RunInfo {
         RunInfo {
             run: self.run.clone(),
@@ -207,6 +221,7 @@ impl RunRecord {
             exit_code: self.exit_code,
             duration_s: self.duration_s,
             reason: self.reason.clone(),
+            copy_to: self.copy_to.clone().filter(|_| self.is_copying()),
         }
     }
 }
@@ -264,7 +279,8 @@ impl Run {
     }
 
     pub fn is_active_on(&self, runner: &str) -> bool {
-        self.record.state.is_active() && self.record.runner.as_deref() == Some(runner)
+        let has_it = self.record.state.is_active() && !self.record.is_copying();
+        has_it && self.record.runner.as_deref() == Some(runner)
     }
 
     pub fn weight(&self) -> u32 {
@@ -303,6 +319,17 @@ impl Run {
         }
     }
 
+    /// Gives it back from its runner, which has not started it.
+    pub fn back_to_queue(&mut self) {
+        self.record.state = RunState::Queued;
+        self.returned_by = self.record.runner.take();
+        self.record.copy_to = None;
+        self.record.weight = self.record.submit.task.weight;
+        self.observed = 0;
+        self.observed_locks.clear();
+        self.announced = None;
+    }
+
     pub fn is_paused(&self, now: Now) -> bool {
         self.retry_at.is_some_and(|at| now.steady < at)
     }
@@ -326,6 +353,7 @@ pub fn queued(run: &str, submit: &Submit, waited: Duration) -> Queued {
         task: submit.task.clone(),
         force: submit.force,
         waited,
+        can_move: submit.copy.is_some(),
     }
 }
 
@@ -375,6 +403,7 @@ impl Runner {
         RunnerInfo {
             online: self.online,
             version: self.version.clone().or_else(turned_away),
+            remote: view.remote,
             draining: view.draining,
             slots: view.slots,
             used: used(&view, active),
@@ -399,6 +428,7 @@ impl Runner {
             pressure: self.pressure,
             load_high: self.load_high,
             start_on_memory_warning: config.start_on_memory_warning,
+            remote: config.is_remote(),
             last_assigned: self.record.last_assigned,
         }
     }

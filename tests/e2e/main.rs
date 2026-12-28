@@ -5,7 +5,10 @@
 mod commands;
 mod harness;
 mod nested;
+mod remote;
+#[cfg(target_os = "macos")] // with property lists, as launchd has them
 mod service;
+mod systemd;
 mod versions;
 
 use std::ffi::OsString;
@@ -700,8 +703,8 @@ fn wrong_arguments_are_125_with_a_message() {
         (vec!["--timeout", "0s", "work", "true"], "--timeout"),
         (vec!["--max-wait", "0s", "work", "true"], "--max-wait"),
         (vec!["--weight", "0", "work", "true"], "--weight"),
-        (vec!["--output", "x", "work", "true"], "remote runners"),
-        (vec!["--env", "X", "work", "true"], "remote runners"),
+        (vec!["--output", "../x", "work", "true"], "--output"),
+        (vec!["--env", "X", "work", "true"], "--env X: it is not set"),
         (vec!["--nonsense", "work", "true"], "--nonsense"),
         (vec!["daemon"], "coordinator or runner"),
     ] {

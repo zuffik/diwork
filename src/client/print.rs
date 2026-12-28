@@ -275,7 +275,8 @@ mod tests {
         let printing = start_on(out, err).unwrap();
         for _ in 0..ROOM {
             let room = printing.output.room().await;
-            let piece = vec![0; 64 * 1024];
+            // More than the socket keeps, on every system.
+            let piece = vec![0; 1024 * 1024];
             printing.output.print(Stream::Out, piece, Some(room));
         }
         // One piece at most has left through the socket.

@@ -1,5 +1,6 @@
 //! Which coordinator a new runner belongs to.
 
+use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure};
@@ -7,11 +8,11 @@ use tokio::time::sleep;
 
 use super::interrupt::Cancelled;
 use super::log::log_of;
-use super::{LOOK_AGAIN, Mac, Service};
+use super::network::{self, Peer};
+use super::{LOOK_AGAIN, Machine, Service};
+use crate::proto::LOCAL;
 use crate::version::version;
 
-/// The address of the coordinator on this machine, as `runner.toml` has it.
-const LOCAL: &str = "unix";
 /// How long one that launchd has just started may take to listen.
 const LISTENS_WITHIN: Duration = Duration::from_secs(5);
 
@@ -23,46 +24,64 @@ pub(super) struct Candidate {
     /// Where it is, for people.
     pub place: String,
     pub version: Option<String>,
+    /// How it reaches this machine with ssh, if it is on another one.
+    pub ssh: Option<String>,
 }
 
-impl Mac<'_> {
+impl Machine<'_> {
     /// `given` comes from `--coordinator`, and `stored` from `runner.toml`.
     pub(super) async fn choose(
         &self,
         given: Option<&str>,
         stored: Option<&str>,
     ) -> anyhow::Result<Candidate> {
-        const OTHERS: &str = "other machines are not supported yet";
-        let wanted = match given {
-            Some("local" | LOCAL) => Some(LOCAL),
-            Some(address) => bail!(
-                "cannot use the coordinator at {address}: {OTHERS}. \
-                 For the one on this machine: --coordinator local"
-            ),
-            None => stored,
+        let wanted = match given.or(stored) {
+            Some("local" | LOCAL) => Some(LOCAL.to_string()),
+            Some(address) => Some(network::with_port(address)?),
+            None => None,
         };
-        if let Some(address) = wanted.filter(|address| *address != LOCAL) {
-            bail!(
-                "`coordinator` in runner.toml is {address}, but {OTHERS}. \
-                 To use the one on this machine: diwork runner install --coordinator local"
-            );
+        if let Some(address) = wanted.as_ref().filter(|address| *address != LOCAL) {
+            self.ui
+                .step(&format!("looking for the coordinator at {address}"));
+            let asked = self.interrupt.or(network::ask(address)).await?;
+            let (snapshot, ours) = asked.map_err(|e| {
+                e.context(format!(
+                    "the coordinator at {address} cannot be used, so nothing was installed. It \
+                     has to listen there: diwork coordinator install --listen <address>, on \
+                     its own machine. To use the one on this machine: diwork runner install \
+                     --coordinator local"
+                ))
+            })?;
+            let peer = Peer {
+                name: address.clone(),
+                address: address.clone(),
+            };
+            let one = self.remote(peer, snapshot.version, ours.ip());
+            self.ui
+                .done(&format!("the coordinator at {address} answers"));
+            return Ok(one);
         }
         ensure!(
             wanted.is_some() || self.ui.can_ask(),
             "there is no terminal to ask which coordinator to use, name it with: \
-             diwork runner install --coordinator local"
+             diwork runner install --coordinator local, or with the address of another machine"
         );
 
         self.ui.step("looking for coordinators");
-        let (mut found, troubles) = self.candidates().await?;
-        if let Some(address) = wanted {
-            found.retain(|c| c.address == address);
+        let (mut found, troubles) = self.candidates(wanted.is_none()).await?;
+        if let Some(address) = &wanted {
+            found.retain(|c| c.address == *address);
         }
         if found.is_empty() {
             let why: String = troubles.iter().map(|t| format!(" ({t})")).collect();
+            let places = match wanted {
+                Some(_) => "on this machine",
+                None => "on this machine or in its Tailscale network",
+            };
             bail!(
-                "no coordinator was found on this machine{why}, so nothing was installed. \
-                 To have one here: diwork coordinator install. After that, try again"
+                "no coordinator was found {places}{why}, so nothing was installed. \
+                 To have one here: diwork coordinator install. For one on another machine: \
+                 --coordinator <address>. After that, try again"
             );
         }
         if wanted.is_some() {
@@ -89,16 +108,36 @@ impl Mac<'_> {
         }
     }
 
-    /// All that can be found, and why others were left out. Finding some in the network
-    /// belongs here.
-    async fn candidates(&self) -> anyhow::Result<(Vec<Candidate>, Vec<String>)> {
+    fn remote(&self, peer: Peer, version: Option<String>, ours: IpAddr) -> Candidate {
+        Candidate {
+            name: peer.name,
+            place: format!("at {}", peer.address),
+            address: peer.address,
+            version,
+            ssh: Some(format!("{}@{ours}", self.user)),
+        }
+    }
+
+    /// All that can be found, and why others were left out. `far`: also on others.
+    async fn candidates(&self, far: bool) -> anyhow::Result<(Vec<Candidate>, Vec<String>)> {
         let local = self.local().await;
         // Whatever it says then.
         self.interrupt.check()?;
-        Ok(match local {
+        let (mut found, troubles) = match local {
             Ok(local) => (local.into_iter().collect(), Vec::new()),
             Err(e) => (Vec::new(), vec![format!("{e:#}")]),
-        })
+        };
+        if far {
+            let peers = (self.peers)();
+            self.interrupt.check()?;
+            let others = self.interrupt.or(network::find(peers)).await?;
+            found.extend(
+                others
+                    .into_iter()
+                    .map(|(peer, snapshot, ours)| self.remote(peer, snapshot.version, ours.ip())),
+            );
+        }
+        Ok((found, troubles))
     }
 
     /// Starts a coordinator that is installed, but was stopped, perhaps by an
@@ -147,6 +186,7 @@ impl Mac<'_> {
             address: LOCAL.into(),
             place: "this machine".into(),
             version: snapshot.version,
+            ssh: None,
         }))
     }
 }

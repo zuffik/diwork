@@ -8,7 +8,8 @@ use std::time::Duration;
 use anyhow::{Context, bail, ensure};
 
 use crate::client::{self, say};
-use crate::config::{Kind, Overrides, load_runner, parse_duration};
+use crate::config::coordinator::parse_listen;
+use crate::config::{Kind, Overrides, load_coordinator, load_runner, parse_duration};
 use crate::service::Service;
 use crate::version::{say_if_chosen, version};
 use crate::{coordinator, paths, runner, service};
@@ -30,6 +31,8 @@ usage: diwork [options] <dir> \"command\"
   --priority N       its place in the queue, higher ones start first (0)
   --timeout TIME     end it after this long, like 90s, 30m or 2h (60m)
   --max-wait TIME    give up when it has not started within this time
+  --output PATH      copied back when it has run on another machine
+  --env NAME         a variable of yours that another machine gets as well
   --detach           print the id of the run and do not wait for it
   --force            do not wait for slots, load or memory, only for locks
   --why              only show where it would start, or why it would not
@@ -45,9 +48,12 @@ diwork cleanup [<days>]      delete the output of runs that is older than that (
 diwork runner list           the machines that run commands
 diwork runner drain <name>   start nothing new there, until: runner resume <name>
 
-diwork coordinator install   install or update the coordinator on this Mac, and start it
-diwork runner install        the same for the runner, which makes this Mac run commands
-  --coordinator local        which one it belongs to, instead of asking
+diwork coordinator install   install or update the coordinator on this machine, and start it
+  --listen ADDRESS           where runners of other machines can connect. Nobody has to
+                             prove who they are there: only for a network that you trust
+diwork runner install        the same for the runner, which makes this machine run commands
+  --coordinator ADDRESS      which one it belongs to, instead of asking. For the one on this
+                             machine: local
 diwork coordinator uninstall remove it, but keep the configuration and the state
 diwork runner uninstall      the same for the runner
   --force                    also when that ends what runs now
@@ -63,6 +69,8 @@ pub struct RunArgs {
     pub command: String,
     pub overrides: Overrides,
     pub max_wait: Option<Duration>,
+    /// Names of variables that go to another machine.
+    pub env: Vec<String>,
     pub detach: bool,
     pub force: bool,
     pub why: bool,
@@ -74,7 +82,7 @@ enum Action {
     Version,
     Coordinator,
     Runner,
-    Run(RunArgs),
+    Run(Box<RunArgs>),
     Status {
         json: bool,
     },
@@ -105,6 +113,7 @@ enum Action {
         on: bool,
     },
     InstallCoordinator {
+        listen: Option<String>,
         force: bool,
     },
     InstallRunner {
@@ -135,7 +144,9 @@ pub fn main() -> ! {
             let state = paths::state_dir()?;
             service::tidy_log(Service::Coordinator, &state);
             say_if_chosen();
-            until_done(async { coordinator::serve(&state).await.map(|()| 0) })
+            let file = paths::config_dir()?.join("coordinator.toml");
+            let listen = load_coordinator(&file)?.listen;
+            until_done(async { coordinator::serve(&state, listen).await.map(|()| 0) })
         }
         Action::Runner => {
             let state = paths::state_dir()?;
@@ -148,7 +159,7 @@ pub fn main() -> ! {
             })
         }
         Action::Run(args) => {
-            let prepared = client::prepare(args)?;
+            let prepared = client::prepare(*args)?;
             until_done(client::run::run(prepared))
         }
         Action::Status { json } => until_done(client::status::status(json, &client::socket()?)),
@@ -170,7 +181,10 @@ pub fn main() -> ! {
         Action::Drain { runner, on } => {
             until_done(client::status::drain(runner, on, &client::socket()?))
         }
-        Action::InstallCoordinator { force } => until_done(service::install_coordinator(force)),
+        Action::InstallCoordinator { listen, force } => {
+            let listen = listen.map(|address| parse_listen(&address)).transpose()?;
+            until_done(service::install_coordinator(listen, force))
+        }
         Action::InstallRunner { coordinator, force } => {
             until_done(service::install_runner(coordinator, force))
         }
@@ -212,10 +226,12 @@ fn parse(args: Vec<OsString>) -> anyhow::Result<Action> {
         Some("priority") => "diwork priority <run> <N>, with a whole number",
         Some("wait") => "diwork wait <run>",
         Some("cleanup") => "diwork cleanup [--dry-run] [<days>], with a whole number",
-        Some("coordinator") => "diwork coordinator install [--force] or uninstall [--force]",
+        Some("coordinator") => {
+            "diwork coordinator install [--listen <address>] [--force] or uninstall [--force]"
+        }
         Some("runner") => {
             "diwork runner list, drain <name>, resume <name>, \
-             install [--coordinator local] [--force] or uninstall [--force]"
+             install [--coordinator <address>] [--force] or uninstall [--force]"
         }
         _ => return parse_run(std::iter::once(first).chain(args)),
     };
@@ -227,7 +243,15 @@ fn parse(args: Vec<OsString>) -> anyhow::Result<Action> {
     if args.iter().any(|a| ["--help", "-h"].contains(a)) {
         return Ok(Action::Help);
     }
-    parse_command(&args).with_context(|| format!("expected {usage}"))
+    let action = parse_command(&args).with_context(|| format!("expected {usage}"))?;
+    if let Action::InstallCoordinator {
+        listen: Some(address),
+        ..
+    } = &action
+    {
+        parse_listen(address)?;
+    }
+    Ok(action)
 }
 
 fn parse_command(args: &[&str]) -> Option<Action> {
@@ -277,10 +301,14 @@ fn parse_command(args: &[&str]) -> Option<Action> {
             runner: name(runner)?,
             on: false,
         },
-        ["runner", "install", ref options @ ..] => install_runner(options)?,
-        ["coordinator", "install", ref options @ ..] => Action::InstallCoordinator {
-            force: only_force(options)?,
-        },
+        ["runner", "install", ref options @ ..] => {
+            let (coordinator, force) = install_options(options, "--coordinator")?;
+            Action::InstallRunner { coordinator, force }
+        }
+        ["coordinator", "install", ref options @ ..] => {
+            let (listen, force) = install_options(options, "--listen")?;
+            Action::InstallCoordinator { listen, force }
+        }
         ["coordinator", "uninstall", ref options @ ..] => Action::Uninstall {
             service: Service::Coordinator,
             force: only_force(options)?,
@@ -301,11 +329,12 @@ fn only_force(options: &[&str]) -> Option<bool> {
     }
 }
 
-fn install_runner(mut options: &[&str]) -> Option<Action> {
-    let (mut coordinator, mut force) = (None, false);
+/// The value of the one option that has one, and `--force`.
+fn install_options(mut options: &[&str], with_value: &str) -> Option<(Option<String>, bool)> {
+    let (mut value, mut force) = (None, false);
     while let [option, rest @ ..] = options {
         options = rest;
-        let address = match option.strip_prefix("--coordinator") {
+        let address = match option.strip_prefix(with_value) {
             None if *option == "--force" && !force => {
                 force = true;
                 continue;
@@ -319,12 +348,12 @@ fn install_runner(mut options: &[&str]) -> Option<Action> {
             None => return None,
         };
         // More likely a forgotten value than an address.
-        if address.is_empty() || address.starts_with('-') || coordinator.is_some() {
+        if address.is_empty() || address.starts_with('-') || value.is_some() {
             return None;
         }
-        coordinator = Some(address.to_string());
+        value = Some(address.to_string());
     }
-    Some(Action::InstallRunner { coordinator, force })
+    Some((value, force))
 }
 
 fn parse_run(mut args: impl Iterator<Item = OsString>) -> anyhow::Result<Action> {
@@ -379,9 +408,8 @@ fn parse_run(mut args: impl Iterator<Item = OsString>) -> anyhow::Result<Action>
             }
             "--timeout" => o.timeout = Some(duration(name, &value()?)?),
             "--max-wait" => run.max_wait = Some(duration(name, &value()?)?),
-            "--output" | "--env" => {
-                bail!("{name} is not supported yet, it comes with remote runners")
-            }
+            "--output" => o.outputs.push(value()?.into()),
+            "--env" => run.env.push(value()?),
             "--help" | "-h" => return Ok(Action::Help),
             "--detach" | "--force" | "--why" | "--version" | "-V" => {
                 ensure!(!has_value, "{name} takes no value");
@@ -408,7 +436,7 @@ fn parse_run(mut args: impl Iterator<Item = OsString>) -> anyhow::Result<Action>
         args.next().is_none(),
         "the command must be a single argument, in quotes"
     );
-    Ok(Action::Run(run))
+    Ok(Action::Run(Box::new(run)))
 }
 
 fn text(arg: OsString) -> anyhow::Result<String> {
@@ -486,13 +514,15 @@ mod tests {
                 locks: vec!["x".into(), "y".into()],
                 priority: Some(-5),
                 timeout: Some(Duration::from_secs(30 * 60)),
+                outputs: Vec::new(),
             },
             max_wait: Some(Duration::from_secs(2 * 60 * 60)),
+            env: Vec::new(),
             detach: true,
             force: true,
             why: true,
         };
-        assert_eq!(parsed(&args).unwrap(), Action::Run(expected));
+        assert_eq!(parsed(&args).unwrap(), Action::Run(Box::new(expected)));
     }
 
     #[test]
@@ -531,7 +561,10 @@ mod tests {
 
     #[test]
     fn each_service_is_installed_and_removed_on_its_own() {
-        let coordinator = |force| Action::InstallCoordinator { force };
+        let coordinator = |force| Action::InstallCoordinator {
+            listen: None,
+            force,
+        };
         let runner = |address: Option<&str>, force| Action::InstallRunner {
             coordinator: address.map(Into::into),
             force,
@@ -540,6 +573,13 @@ mod tests {
         for (args, action) in [
             ("coordinator install", coordinator(false)),
             ("coordinator install --force", coordinator(true)),
+            (
+                "coordinator install --listen 192.0.2.1",
+                Action::InstallCoordinator {
+                    listen: Some("192.0.2.1".into()),
+                    force: false,
+                },
+            ),
             (
                 "coordinator uninstall",
                 uninstall(Service::Coordinator, false),
@@ -573,10 +613,15 @@ mod tests {
         ] {
             let args: Vec<_> = args.split(' ').collect();
             let error = refused(&args);
-            assert!(error.contains("install [--coordinator local]"), "{error}");
+            assert!(
+                error.contains("install [--coordinator <address>]"),
+                "{error}"
+            );
         }
         let error = refused(&["coordinator", "install", "--coordinator", "local"]);
-        assert!(error.contains("diwork coordinator install [--force]"));
+        assert!(error.contains("diwork coordinator install [--listen <address>]"));
+        let error = refused(&["coordinator", "install", "--listen", "0.0.0.0"]);
+        assert!(error.contains("one address of this machine"), "{error}");
     }
 
     #[test]

@@ -67,6 +67,7 @@ impl Run {
             detach: false,
             force: false,
             max_wait_s: None,
+            copy: None,
         };
         Run {
             dir,

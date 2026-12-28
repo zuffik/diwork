@@ -27,7 +27,13 @@ fn machine(dir: &Path, procs: impl ProcSource + 'static) -> Arc<Machine> {
     let cfg = crate::config::load_runner(&path).unwrap();
     let file = RunsFile::new(dir.join("runs.json"));
     let (procs, health) = (Box::new(procs), Box::new(CalmHealth));
-    Arc::new(Machine::new(Arc::new(cfg), procs, health, file))
+    Arc::new(Machine::new(
+        Arc::new(cfg),
+        procs,
+        health,
+        file,
+        PathBuf::new(),
+    ))
 }
 
 fn submit(dir: &Path, command: &str) -> Box<Submit> {

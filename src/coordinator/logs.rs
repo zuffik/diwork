@@ -51,7 +51,7 @@ pub async fn follow(
 
         let runner = match &now.info.state {
             // It has written nothing yet.
-            RunState::Queued | RunState::Assigned => None,
+            RunState::Queued | RunState::Syncing | RunState::Assigned => None,
             RunState::Unknown(_) if now.info.started_at.is_none() => None,
             _ => now.info.runner.as_deref().filter(|_| readable),
         };

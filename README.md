@@ -1,6 +1,6 @@
 # diwork
 
-diwork queues builds, tests and other commands on your own machine.
+diwork queues builds, tests and other commands on your own machines.
 
 One build can use the whole machine. Two or three at once, started from several
 terminals, scripts or coding agents, can use up the memory and freeze it. diwork gives
@@ -39,9 +39,9 @@ slots starts beside the editor. The build starts by itself after the editor is c
 
 ## Installing
 
-diwork runs on macOS. There are no releases yet, so you build it from source. You need
-[Rust](https://www.rust-lang.org/tools/install) 1.89 or newer and the command line tools
-of Xcode (`xcode-select --install`).
+diwork runs on macOS and on Linux with systemd. There are no releases yet, so you build it
+from source. You need [Rust](https://www.rust-lang.org/tools/install) 1.89 or newer and a C
+compiler: on a Mac the command line tools of Xcode (`xcode-select --install`).
 
 > **diwork does not set up your machine.** Compilers, SDKs, Node, Docker, logins and
 > environment variables must be in place on every machine that runs commands. You install
@@ -59,8 +59,8 @@ cargo build --release
 ./target/release/diwork runner install
 ```
 
-The second one looks for coordinators and asks which one to use. For now it finds only the
-one on this machine, so Enter is enough:
+The second one looks for coordinators and asks which one to use. With one machine, Enter is
+enough:
 
 ```text
 ┌  diwork runner install
@@ -93,7 +93,7 @@ The line about `PATH` is left out if the directory is there already.
 If it finds no coordinator, it installs nothing. In a script, name the coordinator:
 `diwork runner install --coordinator local`.
 
-Both services are started by launchd, now and at every login. Because this program comes
+Both services are started by launchd or systemd, now and at every login. Because this program comes
 from a build directory, it is copied to `~/.local/bin/diwork`. The settings of the machine go
 to `~/.config/diwork/runner.toml`, unless you have that file already.
 
@@ -107,6 +107,22 @@ the program goes with the last of the two. Your configuration and the state
 
 Homebrew, `cargo install` from crates.io and a `.deb` package are planned, but do not exist
 yet.
+
+## More than one machine
+
+Commands that you allow can run on another machine, for example the tests of a web shop on a
+Linux box, while your Mac builds. diwork copies the directory there with rsync over SSH, also
+what you have not committed, and the output, the exit code and the files that you name come
+back:
+
+```sh
+diwork coordinator install --listen 192.0.2.1  # an address of this machine
+diwork runner install                          # on the other machine
+```
+
+**Anybody who can reach that address can pretend to be one of your machines**, as nobody has
+to prove who they are: use it only in a network where you trust every machine, like Tailscale. Read
+[Other machines](docs/configuration.md#other-machines) first.
 
 ## First run
 
@@ -171,7 +187,7 @@ kind = "test"
 - There is one run at a time in a directory.
 - Runs that need the same lock never run at the same time. A program that you start without
   diwork can hold a lock too, for example so that there is only one emulator on the machine.
-- Nothing new starts while macOS reports that memory is low, or while the load is above
+- Nothing new starts while the system reports that memory is low, or while the load is above
   1.5 for each core.
 - What already runs is never paused. A run is ended after its time limit, 60 minutes by
   default.
@@ -204,9 +220,10 @@ small client.
 
 ## Limits
 
-- **macOS only for now.** Other systems are planned.
-- **One machine only for now.** Running commands on other machines is planned. Some
-  settings for it can already be written, but they have no effect.
+- **macOS and Linux with systemd.** Other systems are not supported. Linux is new and has been
+  used less.
+- **All commands come from the machine with the coordinator.** Other machines only run them.
+- A run with `--detach` never goes to another machine.
 - **Slots are a promise, not a limit.** diwork decides when a command starts. It does not
   restrict how much processor time or memory the command then uses.
 - It cannot hold back what is started without it. It can only count it.
@@ -222,8 +239,8 @@ small client.
 
 - [rr](https://github.com/rileyhilliard/rr) copies your working tree to other machines over
   SSH, runs a command on one that is free, and streams the output back. It locks a machine
-  for each run, so that others wait or go elsewhere. It is the better choice if you have
-  other machines to run tests on, which diwork cannot use yet.
+  for each run, so that others wait or go elsewhere. It is the better choice if you do not want
+  to install a service on the other machines.
 - [jobd](https://github.com/musharna/jobd) has one queue for several machines and gives each
   job to a worker with enough free graphics memory, memory and processors. It is the better
   choice for GPU jobs on machines with Linux. Its README calls the worker tested on Linux

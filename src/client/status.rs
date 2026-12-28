@@ -149,6 +149,8 @@ fn running(run: &RunInfo, now: SystemTime) -> String {
     // Shown as it is.
     let detail = match &run.state {
         RunState::Unknown(state) => state,
+        RunState::Syncing => "copying there",
+        RunState::Pulling => "copying back",
         _ => &detail,
     };
     let task = task(&run.project, &run.id, &run.kind, detail);
@@ -220,6 +222,7 @@ mod tests {
             name: name.into(),
             online: true,
             version: None,
+            remote: false,
             draining: false,
             slots,
             used: 0,

@@ -5,23 +5,36 @@
 
 use std::fs::File;
 use std::io::{self, Write};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, ensure};
 
-use super::launchd::plist;
 use super::log::{log_of, private_file};
+use super::network;
 use super::program::{Program, content, copied};
 use super::record::Record;
 use super::runs::{Hold, active_runs};
 use super::settings::{Settings, load};
 use super::staged::{Made, Staged, sweep, sweep_behind};
-use super::{BINARY, LOOK_AGAIN, Mac, Service, path_hint};
+use super::{BINARY, LOOK_AGAIN, Machine, Service, path_hint};
+use crate::config::coordinator::check_listen;
+use crate::config::load_coordinator;
 use crate::paths;
 use crate::version::{is_older, version};
 
 const UNLOCKED_WITHIN: Duration = Duration::from_secs(1);
+const LISTENS_WITHIN: Duration = Duration::from_secs(3);
+
+fn coordinator_toml(address: SocketAddr) -> String {
+    format!(
+        "# The addresses of this machine where runners of other machines can connect. Nobody\n\
+         # has to prove who they are there, so only trusted machines may reach them.\n\
+         # After a change run: diwork coordinator install\n\
+         listen = [\"{address}\"]\n"
+    )
+}
 
 /// What an installation will do, as far as that is known from the checks.
 struct Plan {
@@ -32,6 +45,8 @@ struct Plan {
     /// Why the other service has to restart as well.
     other: Option<String>,
     settings: Option<NewSettings>,
+    /// The `coordinator.toml` to write, if any.
+    listen: Option<(SocketAddr, String)>,
     /// The version of the runner beside a new coordinator could not be found out.
     is_unknown: bool,
     /// Why that runner must not be restarted, if it turns out to be old.
@@ -54,8 +69,13 @@ struct NewSettings {
     text: Option<String>,
 }
 
-impl Mac<'_> {
-    pub async fn install_coordinator(&self, force: bool) -> anyhow::Result<()> {
+impl Machine<'_> {
+    /// `listen` is the address for other machines, if one is to be set.
+    pub async fn install_coordinator(
+        &self,
+        listen: Option<SocketAddr>,
+        force: bool,
+    ) -> anyhow::Result<()> {
         let service = Service::Coordinator;
         self.ui.begin("diwork coordinator install");
         self.ui.step("checking this machine");
@@ -65,13 +85,23 @@ impl Mac<'_> {
         let record = Record::load(&self.state);
         self.not_by_hand(service)?;
         let (program, copies) = self.program(&record)?;
+        // It must be valid, or the new one could not start.
+        let known = load_coordinator(&self.coordinator_toml());
+        let listen = match listen {
+            Some(address) => {
+                check_listen(&address)?;
+                let is_new = known.map_or(true, |known| known.listen != [address]);
+                is_new.then(|| (address, coordinator_toml(address)))
+            }
+            None => known.map(|_| None)?,
+        };
         // One that hangs is repaired by this.
         let snapshot = self.snapshot().await.ok().flatten();
         self.interrupt.check()?;
         let mut runner = None;
         if let Some(snapshot) = &snapshot {
-            // Only the runner of this machine can be connected yet.
-            let versions = snapshot.runners.iter().filter_map(|r| r.version.as_deref());
+            let ours = snapshot.runners.iter().filter(|r| !r.remote);
+            let versions = ours.filter_map(|r| r.version.as_deref());
             runner = versions.max_by_key(|v| *v != version());
             let runs = active_runs(snapshot);
             if !runs.is_empty() {
@@ -100,6 +130,7 @@ impl Mac<'_> {
             copies,
             other,
             settings: None,
+            listen,
             is_unknown,
             has_to_stay,
             force,
@@ -125,15 +156,20 @@ impl Mac<'_> {
         self.not_inside_a_run()?;
         let (program, copies) = self.program(&record)?;
         let chosen = self.choose(coordinator, old.chosen.as_deref()).await?;
-        // Only an old one does not say which it is.
+        // Only an old one does not say which it is. One on another machine is not ours to
+        // restart.
         let theirs = chosen.version.as_deref().unwrap_or("older");
-        let other = self.other(service, &program, copies, &record, Some(theirs))?;
+        let theirs = chosen.ssh.is_none().then_some(theirs);
+        let other = self.other(service, &program, copies, &record, theirs)?;
         // Before the question about Xcode, which takes a while.
         if self.is_installed(service)? {
             self.may_end_runs(force).await?;
         }
         let text = match old.is_new() {
-            true => Some((self.default_config)(&chosen.address)),
+            true => Some((self.default_config)(
+                &chosen.address,
+                chosen.ssh.as_deref(),
+            )),
             false => old.with(&chosen.address)?,
         };
         let plan = Plan {
@@ -142,6 +178,7 @@ impl Mac<'_> {
             copies,
             other,
             settings: Some(NewSettings { old, text }),
+            listen: None,
             is_unknown: false,
             has_to_stay: None,
             force,
@@ -151,6 +188,10 @@ impl Mac<'_> {
 
     pub(super) fn runner_toml(&self) -> PathBuf {
         self.config.join("runner.toml")
+    }
+
+    fn coordinator_toml(&self) -> PathBuf {
+        self.config.join("coordinator.toml")
     }
 
     /// Where a copy of the program goes.
@@ -280,7 +321,7 @@ impl Mac<'_> {
         for dir in [&self.agents, &self.config, &self.bin] {
             let is_needed = match dir {
                 _ if dir == &self.agents => true,
-                _ if dir == &self.config => plan.settings.is_some(),
+                _ if dir == &self.config => plan.settings.is_some() || plan.listen.is_some(),
                 _ => plan.copies,
             };
             if is_needed {
@@ -297,8 +338,7 @@ impl Mac<'_> {
         let settings = self.stage_settings(plan.settings.as_ref())?;
         let program = &plan.program.path;
         let staged_list = |service: Service| {
-            let args = ["daemon", service.name()];
-            let text = plist(service, program, &args, &self.state);
+            let text = self.manager.file(service, program, &self.state)?;
             Staged::new(self.list_of(service), 0o644, |file| {
                 file.write_all(text.as_bytes())
             })
@@ -307,6 +347,13 @@ impl Mac<'_> {
         let mut other_list = None;
         if plan.other.is_some() && self.program_of(service.other())?.as_ref() != Some(program) {
             other_list = Some(staged_list(service.other())?);
+        }
+        let mut listen = None;
+        if let Some((_, text)) = &plan.listen {
+            let file = self.coordinator_toml();
+            listen = Some(Staged::new(file, 0o600, |file| {
+                file.write_all(text.as_bytes())
+            })?);
         }
         let mut copy = None;
         if plan.copies {
@@ -360,7 +407,7 @@ impl Mac<'_> {
                     }
                 }
             }
-            let lists = [Some(list), other_list, copy];
+            let lists = [listen, Some(list), other_list, copy];
             lists.into_iter().flatten().try_for_each(Staged::replace)?;
             if let Some(new) = new_copy {
                 record.copies = vec![new];
@@ -394,6 +441,9 @@ impl Mac<'_> {
                 self.answers(&logs[0]).await?;
                 record.runs(coordinator)?;
                 self.ui.done("the coordinator is running");
+                if let Some((address, _)) = &plan.listen {
+                    self.listens(*address).await?;
+                }
             }
             if services == [coordinator] && left.is_none() && plan.is_unknown {
                 // It has been out of reach until now.
@@ -437,6 +487,7 @@ impl Mac<'_> {
                 logs.join(" and ")
             )
         })?;
+        self.linger();
         let other = service.other().name();
         if let Some(why) = &plan.other {
             self.ui
@@ -479,6 +530,35 @@ impl Mac<'_> {
             service.name(),
             version()
         ))
+    }
+
+    /// Says whether others can connect. The address may come later, with its network.
+    async fn listens(&self, address: SocketAddr) -> anyhow::Result<()> {
+        let begin = Instant::now();
+        loop {
+            let error = match self
+                .interrupt
+                .or(network::ask(&address.to_string()))
+                .await?
+            {
+                Ok(_) => {
+                    self.ui.done(&format!(
+                        "runners of other machines can connect to {address}"
+                    ));
+                    return Ok(());
+                }
+                Err(e) => e,
+            };
+            if begin.elapsed() > LISTENS_WITHIN {
+                let log = log_of(Service::Coordinator, &self.state);
+                self.ui.tell(&format!(
+                    "nobody can connect to {address} yet, it goes on trying: {error:#}. See {}",
+                    log.display()
+                ));
+                return Ok(());
+            }
+            tokio::time::sleep(LOOK_AGAIN).await;
+        }
     }
 
     /// For a runner that has just found the new coordinator: why it has to restart, or
