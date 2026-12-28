@@ -148,6 +148,7 @@ impl Place {
             dir,
             project: name.into(),
             command: format!("cd ..; {command}"),
+            agent: None,
             task: TaskSpec {
                 id: name.into(),
                 kind: Kind::Other,

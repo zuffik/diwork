@@ -186,6 +186,7 @@ fn submit(name: &str, weight: u32) -> Submit {
         dir: format!("/work/{name}").into(),
         project: name.into(),
         command: "make".into(),
+        agent: None,
         task: TaskSpec {
             id: name.into(),
             kind: Kind::Other,
@@ -2079,6 +2080,146 @@ async fn a_damaged_run_harms_nobody_else() {
     let _coordinator = Coordinator::start(dir.path()).await;
     let again = status(dir.path()).await;
     assert_eq!(again.runs[..3], now.runs[..3]);
+}
+
+// --- the command and the history ------------------------------------------
+
+async fn history(dir: &Path, request: Request) -> (Vec<RunInfo>, Option<RunId>) {
+    match Peer::connect(dir).await.request(request).await {
+        Response::History { runs, next } => (runs, next),
+        other => panic!("not a history: {other:?}"),
+    }
+}
+
+fn older(before: Option<&str>, limit: u32) -> Request {
+    Request::History {
+        before: before.map(Into::into),
+        limit: Some(limit),
+        project: None,
+        dir: None,
+    }
+}
+
+fn names(runs: &[RunInfo]) -> Vec<&str> {
+    runs.iter().map(|r| r.project.as_str()).collect()
+}
+
+#[tokio::test]
+async fn ended_runs_are_told_page_by_page_also_after_a_restart() {
+    let dir = state_dir();
+    let timing = Timing {
+        keep_ended: Duration::ZERO,
+        ..fast()
+    };
+    let coordinator = Coordinator::start_with(dir.path(), timing.clone()).await;
+    assert_eq!(history(dir.path(), older(None, 5)).await, (vec![], None));
+    let mut runner = box_with_8(dir.path()).await;
+    let mut ids = Vec::new();
+    for (i, name) in ["a", "b", "c", "d", "e"].iter().enumerate() {
+        let (_c, run) = submitted(dir.path(), submit(name, 1)).await;
+        runner.start().await;
+        runner.finished(&run, Some(i as i32), None).await;
+        until(dir.path(), |s| s.runs.is_empty()).await;
+        ids.push(run);
+    }
+    let (_c, active) = submitted(dir.path(), submit("active", 1)).await;
+    runner.start().await;
+    drop(runner);
+    coordinator.stop().await;
+    let _coordinator = Coordinator::start_with(dir.path(), timing).await;
+
+    let (runs, next) = history(dir.path(), older(None, 2)).await;
+    assert_eq!(names(&runs), ["e", "d"]);
+    assert_eq!(next.as_ref(), Some(&ids[3]));
+    let first = &runs[0];
+    assert_eq!(
+        (&first.state, first.exit_code),
+        (&RunState::Finished, Some(4))
+    );
+    assert_eq!((first.command.as_str(), &first.run), ("make", &ids[4]));
+    let (runs, next) = history(dir.path(), older(next.as_deref(), 2)).await;
+    assert_eq!(names(&runs), ["c", "b"]);
+    // Exactly the rest, and nothing after it.
+    let (runs, next) = history(dir.path(), older(next.as_deref(), 1)).await;
+    assert_eq!((names(&runs), next), (vec!["a"], None));
+    // All that has ended is before a run that has not.
+    let (runs, _) = history(dir.path(), older(Some(&active), 200)).await;
+    assert_eq!(runs.len(), 5);
+    // Without a limit, or with none that makes sense.
+    let (runs, _) = history(dir.path(), older(None, 0)).await;
+    assert_eq!(names(&runs), ["e"]);
+    let mut client = Peer::connect(dir.path()).await;
+    client.send(&json!({"api": 1, "type": "history"})).await;
+    match client.recv::<Response>().await {
+        Response::History { runs, next: None } => assert_eq!(runs.len(), 5),
+        other => panic!("{other:?}"),
+    }
+    match client.request(older(Some("r-00000000"), 5)).await {
+        Response::Error { code, .. } => assert_eq!(code, "unknown_run"),
+        other => panic!("{other:?}"),
+    }
+
+    // One that cannot be read is left out.
+    let db = rusqlite::Connection::open(dir.path().join("diwork.db")).unwrap();
+    let garble = "UPDATE runs SET record = 'not json' WHERE run = ?";
+    assert_eq!(db.execute(garble, [&ids[2]]).unwrap(), 1);
+    let (runs, _) = history(dir.path(), older(None, 200)).await;
+    assert_eq!(names(&runs), ["e", "d", "b", "a"]);
+}
+
+#[tokio::test]
+async fn the_history_of_a_project_or_a_directory() {
+    let dir = state_dir();
+    let _coordinator = Coordinator::start(dir.path()).await;
+    let mut runner = box_with_8(dir.path()).await;
+    for path in [
+        "/work/shop",
+        "/work/shop/web",
+        "/work/shop-old",
+        "/work/game",
+    ] {
+        let submit = Submit {
+            dir: path.into(),
+            ..submit(path.rsplit('/').next().unwrap(), 1)
+        };
+        let (_c, run) = submitted(dir.path(), submit).await;
+        runner.start().await;
+        runner.finished(&run, Some(0), None).await;
+        let is_over = |s: &Snapshot| s.runs.iter().all(|r| r.state.is_over());
+        until(dir.path(), is_over).await;
+    }
+    let of = |project: Option<&str>, path: Option<&str>, limit| Request::History {
+        before: None,
+        limit: Some(limit),
+        project: project.map(Into::into),
+        dir: path.map(Into::into),
+    };
+    let (runs, next) = history(dir.path(), of(None, Some("/work/shop"), 9)).await;
+    assert_eq!((names(&runs), next), (vec!["web", "shop"], None));
+    let (runs, _) = history(dir.path(), of(Some("shop"), None, 9)).await;
+    assert_eq!(names(&runs), ["shop"]);
+    let (runs, _) = history(dir.path(), of(Some("game"), Some("/work/shop"), 9)).await;
+    assert!(runs.is_empty());
+    let (runs, next) = history(dir.path(), of(None, Some("/work/shop"), 1)).await;
+    assert_eq!(names(&runs), ["web"]);
+    assert_eq!(next, Some(runs[0].run.clone()));
+}
+
+#[tokio::test]
+async fn a_very_long_command_is_told_only_in_part() {
+    let dir = state_dir();
+    let _coordinator = Coordinator::start(dir.path()).await;
+    let long = Submit {
+        // The cut would be inside of a character.
+        command: format!("x{}", "é".repeat(100_000)),
+        ..submit("long", 1)
+    };
+    let (_c, _) = submitted(dir.path(), long.clone()).await;
+    let shown = status(dir.path()).await.runs.remove(0).command;
+    assert!(shown.len() < 8 * 1024 + 4 && shown.ends_with("é…"));
+    // All of it runs.
+    let mut runner = box_with_8(dir.path()).await;
+    assert_eq!(runner.start().await.1.command, long.command);
 }
 
 // --- a hold of the installer ----------------------------------------------

@@ -27,6 +27,9 @@ const PAGE: usize = 4096;
 /// How long a write waits for another program that writes. Readers are no obstacle.
 const BUSY: Duration = Duration::from_secs(1);
 
+/// Runs with what is stored about them.
+pub type Ended = Vec<(RunId, Option<RunRecord>)>;
+
 pub struct Store {
     db: Connection,
     /// The write-ahead log still holds an environment that was deleted.
@@ -228,6 +231,37 @@ impl Store {
         Ok(())
     }
 
+    /// Runs that have ended, the last one first, after `before` in this order. One that
+    /// cannot be read is `None`. Nothing at all when there never was a run `before`; one
+    /// that goes on has all of them after it.
+    pub fn ended(&self, before: Option<&str>, max: usize) -> anyhow::Result<Option<Ended>> {
+        let place = match before {
+            None => (i64::MAX, i64::MAX),
+            Some(run) => {
+                let place = self
+                    .db
+                    .prepare_cached("SELECT ended_ms, ord FROM runs WHERE run = ?")?
+                    .query_row([run], |r| {
+                        let ended: Option<i64> = r.get(0)?;
+                        Ok((ended.unwrap_or(i64::MAX), r.get(1)?))
+                    })
+                    .optional()?;
+                match place {
+                    Some(place) => place,
+                    None => return Ok(None),
+                }
+            }
+        };
+        let mut query = self.db.prepare_cached(
+            "SELECT run, record FROM runs WHERE (ended_ms, ord) < (?, ?)
+             ORDER BY ended_ms DESC, ord DESC LIMIT ?",
+        )?;
+        let rows = query.query_map(params![place.0, place.1, max as i64], |r| {
+            Ok((r.get(0)?, parse(r.get_ref(1)?).ok()))
+        })?;
+        Ok(Some(rows.collect::<Result<_, _>>()?))
+    }
+
     /// The outer error is one of the database.
     pub fn run(&self, run: &str) -> anyhow::Result<Option<Result<RunRecord, Damaged>>> {
         Ok(self
@@ -256,6 +290,7 @@ fn lost_record(order: u64, run: RunId, json: ValueRef, now: SystemTime) -> RunRe
         dir: PathBuf::new(),
         project: String::new(),
         command: String::new(),
+        agent: None,
         task: TaskSpec {
             id: String::new(),
             kind: Kind::Other,
@@ -328,6 +363,7 @@ mod tests {
                 dir: "/work/app".into(),
                 project: "app".into(),
                 command: "make".into(),
+                agent: None,
                 task: TaskSpec {
                     id: "app".into(),
                     kind: Kind::Build,

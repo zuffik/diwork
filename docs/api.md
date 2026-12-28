@@ -15,6 +15,7 @@ client in about a hundred lines.
 - [Running commands: `submit`, `why`, `attach`, `cancel`, `priority`, `copied`, `nest`,
   `nest_end`](#running-commands)
 - [Runners: `drain`, `hold`](#runners-drain-and-hold)
+- [Old runs: `history`](#old-runs-history)
 - [Old output: `cleanup`](#old-output-cleanup)
 - [Errors](#errors)
 - [Compatibility](#compatibility)
@@ -91,10 +92,10 @@ The answer is a snapshot:
     "external":[]}],
  "runs":[
    {"run":"r-91bc04d2","project":"shop","dir":"/work/shop","id":"ios","kind":"build",
-    "state":"running","runner":"mac","weight":4,"locks":["simulator"],
+    "command":"make ios","agent":"codex","state":"running","runner":"mac","weight":4,"locks":["simulator"],
     "submitted_at":"2026-01-01T17:35:48Z","started_at":"2026-01-01T17:35:50Z"},
    {"run":"r-0c5e77a1","project":"game","dir":"/work/game","id":"build","kind":"build",
-    "state":"queued","weight":4,"submitted_at":"2026-01-01T17:36:10Z",
+    "command":"./build.sh","state":"queued","weight":4,"submitted_at":"2026-01-01T17:36:10Z",
     "waiting_for":"mac: waiting for editor to close"}]}
 ```
 
@@ -128,6 +129,8 @@ equals:
 | `project`, `id` | names for people: the project and the task or label |
 | `dir` | the directory of the command |
 | `kind` | `test`, `e2e`, `build`, `check` or `other` |
+| `command` | what was submitted. Of a very long one only the first 8 KiB, with `…` at the end. **It can contain a password or a token that somebody has typed into it**, so think before you store it, send it on or show it to others. Left out by the first coordinators |
+| `agent` | the coding agent that has started it: `claude`, `codex`, `opencode`, `gemini`, `copilot`, `cursor` or the name of another one. Only a hint, see [below](#who-has-started-it). Left out when diwork knows of none, so most likely a person has started it |
 | `state` | see below |
 | `runner` | where it was assigned. Not there while it waits |
 | `runner_offline` | true when that runner is not connected, so nothing is known about how the run goes. Left out when false |
@@ -155,6 +158,17 @@ The states:
 | `lost` | its runner came back without it, or what was stored about it is damaged. How it ended is not known, or whether it ever started |
 
 The last three are final. A `syncing` or `assigned` run can go back to `queued`.
+
+### Who has started it
+
+`diwork` looks for `agent` when it submits a run. The nearest agent among the processes above
+it counts. If there is none, it goes by the variables that agents set for their commands:
+`AI_AGENT`, which has the name of any agent, `CLAUDECODE`, `CODEX_THREAD_ID`, `CODEX_CI`,
+`OPENCODE`, `GEMINI_CLI` and `CURSOR_AGENT`.
+
+Do not rely on it for anything but showing it. An agent that does neither is not recognised,
+and when a person works in a terminal that an agent has opened, that counts as the agent.
+Nothing is found out about runs that another program submits: it can set `agent` itself.
 
 ## Events: `subscribe`
 
@@ -342,7 +356,8 @@ This is the whole list:
   a lower one again. No event says so, and `used` changes with it. The next event of the
   run has the `weight` of that moment.
 - `version` of a runner that was turned away because of it. `runner.blocked` says so in words, and `runner.free` follows when it stops trying.
-- An ended run disappears from snapshots after a minute. Nothing says so: forget it when
+- An ended run disappears from snapshots after a minute, and is then only in the
+  [history](#old-runs-history). Nothing says so: forget it when
   you like.
 
 If you need the exact numbers, ask for `status` on another connection. Compare `seq`: a
@@ -460,6 +475,7 @@ here, and the command does not wait for it.
 | `dir` | an absolute path, without symbolic links: two runs never share a directory, and the paths are compared as they are |
 | `project` | a name for people and for filters |
 | `command` | what `bash -c` runs |
+| `agent` | the coding agent that it is for, only to show it. Optional |
 | `env` | the variables of the command, `PATH` too. The runner adds those from its own `runner.toml`, which win. Optional: without it, the command has only those and what bash sets by itself, nothing from the environment of the runner. In any case it gets `DIWORK_RUN`, the id of the run |
 | `detach` | true: the run does not depend on this connection. Default false |
 | `force` | true: start it without regard to slots, load and what other programs take. Locks still count. Default false |
@@ -692,6 +708,48 @@ from the moment it connects. What runs there goes on, and may still ask for a di
 ```json request
 {"api":1,"type":"hold","runners":["mac"]}
 ```
+
+## Old runs: `history`
+
+A snapshot has only runs that wait, that are active or that have just ended. This is for all
+others. They are kept for good, also over restarts:
+
+```json request
+{"api":1,"type":"history","limit":2}
+```
+
+```json response
+{"type":"history","next":"r-91bc04d2","runs":[
+   {"run":"r-0c5e77a1","project":"game","dir":"/work/game","id":"build","kind":"build",
+    "command":"./build.sh","state":"cancelled","runner":"mac","weight":4,
+    "submitted_at":"2026-01-01T17:36:10Z","started_at":"2026-01-01T17:38:00Z",
+    "duration_s":180.0,"reason":"timeout"},
+   {"run":"r-91bc04d2","project":"shop","dir":"/work/shop","id":"ios","kind":"build",
+    "command":"make ios","state":"finished","runner":"mac","weight":4,
+    "submitted_at":"2026-01-01T17:35:48Z","started_at":"2026-01-01T17:35:50Z",
+    "exit_code":0,"duration_s":253.1}]}
+```
+
+The run that ended last comes first. Each has the same fields as in a snapshot, and only runs
+that have ended are there. So a run that has just ended is in both: tell them apart by `run`.
+
+All fields of the request are optional:
+
+| Field | Meaning |
+|---|---|
+| `limit` | how many runs at most, 50 without it, and never more than 200 |
+| `before` | only runs that ended before this one. Take `next` of the answer before. The error `unknown_run` if there never was such a run |
+| `project` | only runs with this `project` |
+| `dir` | only runs in this directory or below it, an absolute path without symbolic links |
+
+`next` is there when there may be older ones. **Decide by that, not by the number of runs:**
+with `project` or `dir`, one answer looks only at the last 1000 runs before `before`, so it can
+have few runs or none although there are more.
+
+For the output use [`logs`](#output-logs). It may have been deleted long before. A run is left
+out when what was stored about it cannot be read.
+
+A coordinator from before this request answers `bad_request` and closes the connection.
 
 ## Old output: `cleanup`
 

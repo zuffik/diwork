@@ -2,6 +2,7 @@
 //!
 //! What diwork itself has to say goes to stderr and starts with `diwork: `.
 
+mod agent;
 pub mod cleanup;
 mod copy;
 pub mod events;
@@ -467,6 +468,7 @@ pub fn prepare(args: RunArgs) -> anyhow::Result<Prepared> {
         project: project(&dir),
         dir,
         command: args.command,
+        agent: agent::agent(&env),
         task,
         env,
         detach: args.detach,

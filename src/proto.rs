@@ -86,6 +86,20 @@ pub enum Request {
         offset: u64,
         follow: bool,
     },
+    /// Answers with runs that have ended, the last one first, however long ago.
+    History {
+        /// Only those that ended before this one: `next` of the answer before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<RunId>,
+        /// How many at most, 50 without it, and never more than 200.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+        /// Only runs in this directory or below it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dir: Option<PathBuf>,
+    },
     Cancel {
         run: RunId,
     },
@@ -157,6 +171,10 @@ pub struct Submit {
     pub dir: PathBuf,
     pub project: String,
     pub command: String,
+    /// The coding agent that has started it, as far as the client could tell. Left out when
+    /// it knows of none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
     pub task: TaskSpec,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
@@ -180,6 +198,7 @@ impl std::fmt::Debug for Submit {
             .field("dir", &self.dir)
             .field("project", &self.project)
             .field("command", &self.command)
+            .field("agent", &self.agent)
             .field("task", &self.task)
             .field("env", &self.env.keys().collect::<Vec<_>>())
             .field("detach", &self.detach)
@@ -237,6 +256,14 @@ pub struct RunInfo {
     pub dir: PathBuf,
     pub id: String,
     pub kind: Kind,
+    /// What was submitted. Cut when it is very long, and then it ends with `…`. Not there
+    /// in the first versions.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub command: String,
+    /// The coding agent that has started it, as far as the client could tell. Left out when
+    /// it knows of none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
     pub state: RunState,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runner: Option<String>,
@@ -380,6 +407,10 @@ pub struct RunEvent {
     pub dir: PathBuf,
     pub id: String,
     pub kind: Kind,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
     /// In `run.queued`: the runner that gave the run back.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runner: Option<String>,
@@ -455,6 +486,13 @@ pub enum Response {
     },
     LogEnd,
     Run(RunInfo),
+    History {
+        runs: Vec<RunInfo>,
+        /// The `before` for older ones. Left out when there are none. With a filter there
+        /// may be some although `runs` is empty.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next: Option<RunId>,
+    },
     Why {
         #[serde(skip_serializing_if = "Option::is_none")]
         runner: Option<String>,
@@ -687,6 +725,7 @@ mod tests {
             dir: "/work/webshop".into(),
             project: "webshop".into(),
             command: "make".into(),
+            agent: None,
             task: TaskSpec {
                 id: "app".into(),
                 kind: Kind::Build,
@@ -735,6 +774,8 @@ mod tests {
             dir: "/work/webshop".into(),
             id: "app".into(),
             kind: Kind::Build,
+            command: "make".into(),
+            agent: Some("codex".into()),
             state: RunState::Running,
             runner: Some("box".into()),
             runner_offline: false,
@@ -760,6 +801,8 @@ mod tests {
             started_at: None,
             id: "app".into(),
             kind: Kind::Build,
+            command: "make".into(),
+            agent: Some("codex".into()),
             runner: Some("box".into()),
             weight: 4,
             locks: Vec::new(),
@@ -803,9 +846,9 @@ mod tests {
             "runners":[{"name":"box","online":true,"slots":8,"used":7,"blocked":null,
               "external":[{"name":"editor","slots":3}]}],
             "runs":[
-              {"run":"r-91bc","project":"webshop","dir":"/work/webshop","id":"app","kind":"build",
+              {"run":"r-91bc","project":"webshop","dir":"/work/webshop","id":"app","kind":"build","command":"make","agent":"codex",
                "state":"running","runner":"box","weight":4,"started_at":"2026-01-01T17:35:50Z"},
-              {"run":"r-91bd","project":"game","dir":"/work/game","id":"game-build","kind":"build",
+              {"run":"r-91bd","project":"game","dir":"/work/game","id":"game-build","kind":"build","command":"make","agent":"codex",
                "state":"queued","weight":4,"waiting_for":"box: 1 free slot of 4 needed"}]
         });
         let message = Response::Snapshot(Snapshot {
@@ -885,7 +928,7 @@ mod tests {
         let spec = json!({
             "seq":812,"ts":"2026-01-01T17:40:03Z","type":"run.finished","run":"r-91bc",
             "project":"webshop","dir":"/work/webshop","id":"app","kind":"build","runner":"box",
-            "weight":4,"exit_code":0,"duration_s":253.1
+            "command":"make","agent":"codex","weight":4,"exit_code":0,"duration_s":253.1
         });
         let event = Event {
             seq: 812,
@@ -1015,6 +1058,7 @@ mod tests {
         .unwrap();
         let sent = submit();
         let expected = Submit {
+            agent: None,
             task: TaskSpec {
                 weight_on: BTreeMap::new(),
                 needs: BTreeSet::new(),
@@ -1077,6 +1121,12 @@ mod tests {
                 follow: true,
             },
             Request::Cancel { run: "r-1".into() },
+            Request::History {
+                before: Some("r-1".into()),
+                limit: Some(20),
+                project: Some("webshop".into()),
+                dir: Some("/work/webshop".into()),
+            },
             Request::Priority {
                 run: "r-1".into(),
                 priority: -1,
@@ -1116,6 +1166,10 @@ mod tests {
             },
             Response::LogEnd,
             Response::Run(run_info()),
+            Response::History {
+                runs: vec![run_info()],
+                next: Some("r-91bc".into()),
+            },
             Response::Why {
                 runner: None,
                 reason: "no runner".into(),

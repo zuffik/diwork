@@ -9,7 +9,7 @@ use libc::{SIGINT, SIGKILL, SIGPIPE, SIGTERM};
 use serde_json::{Value, json};
 
 use super::WAIT_FOR_GO;
-use super::harness::{Client, Ended, MOMENT, Place, eventually, wait};
+use super::harness::{Client, Ended, MOMENT, Place, binary, eventually, wait};
 
 /// Starts a detached run and returns its id.
 fn detached(place: &Place, command: &str) -> String {
@@ -54,6 +54,23 @@ fn status_is_plain_text_or_the_snapshot_as_it_came() {
     assert_eq!(snapshot["type"], "snapshot");
     assert_eq!(snapshot["runs"][1]["run"], waiting);
     place.go();
+}
+
+#[test]
+fn the_command_and_its_agent_are_told_and_stay_in_the_history() {
+    let place = Place::running();
+    // Whoever runs these tests, this one is nearer.
+    let mut agent = place.command("/bin/bash");
+    let script = r#"cp /bin/bash codex; ./codex -c '"$DIWORK" work "exit 3"; exit $?'"#;
+    agent.args(["-c", script]).env("DIWORK", binary());
+    let ended = Client::start(agent).end();
+    assert_eq!(ended.code, Some(3), "{ended:?}");
+    let run = &place.runs()[0];
+    let told = |run: &Value| (run["command"].clone(), run["agent"].clone());
+    assert_eq!(told(run), ("exit 3".into(), "codex".into()));
+    let history = place.ask(json!({"api": 1, "type": "history", "limit": 1}));
+    assert_eq!(history["runs"][0], *run);
+    assert!(history.get("next").is_none(), "{history}");
 }
 
 #[test]

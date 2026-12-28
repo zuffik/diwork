@@ -208,6 +208,8 @@ impl RunRecord {
             dir: self.submit.dir.clone(),
             id: self.submit.task.id.clone(),
             kind: self.submit.task.kind.clone(),
+            command: shown(&self.submit.command),
+            agent: self.submit.agent.clone(),
             state: self.state.clone(),
             runner: self.runner.clone(),
             // Only the state knows.
@@ -224,6 +226,19 @@ impl RunRecord {
             copy_to: self.copy_to.clone().filter(|_| self.is_copying()),
         }
     }
+}
+
+/// The longest part of a command that is told to others, in bytes. Every event of the run
+/// has it.
+const SHOWN_COMMAND: usize = 8 * 1024;
+
+fn shown(command: &str) -> String {
+    if command.len() <= SHOWN_COMMAND {
+        return command.into();
+    }
+    let is_end = |i: &usize| command.is_char_boundary(*i);
+    let end = (0..=SHOWN_COMMAND).rev().find(is_end).unwrap_or(0);
+    format!("{}…", &command[..end])
 }
 
 /// What is kept about a runner, so that it is known while it is away.
@@ -306,6 +321,8 @@ impl Run {
             dir: info.dir,
             id: info.id,
             kind: info.kind,
+            command: info.command,
+            agent: info.agent,
             runner: info.runner,
             weight: info.weight,
             locks: info.locks,

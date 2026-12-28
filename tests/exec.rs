@@ -49,6 +49,7 @@ impl Run {
             dir: dir.path().to_path_buf(),
             project: "project".into(),
             command: command.into(),
+            agent: None,
             task: TaskSpec {
                 id: "task".into(),
                 kind: Kind::Other,

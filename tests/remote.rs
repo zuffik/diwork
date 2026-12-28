@@ -228,6 +228,7 @@ fn job(name: &str) -> Submit {
         dir: format!("/work/{name}/app").into(),
         project: name.into(),
         command: "make".into(),
+        agent: None,
         task: TaskSpec {
             id: name.into(),
             kind: Kind::Other,

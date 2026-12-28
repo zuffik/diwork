@@ -723,6 +723,8 @@ mod tests {
             dir: "/work/shop".into(),
             id: "unit".into(),
             kind: Default::default(),
+            command: "make".into(),
+            agent: None,
             state,
             runner: Some("box".into()),
             weight: 1,

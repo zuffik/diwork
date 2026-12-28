@@ -25,8 +25,8 @@ use super::store::Store;
 use crate::config::Kind;
 use crate::paths;
 use crate::proto::{
-    API, ClientRequest, FromRunner, RUNNER_PROTOCOL, Request, Response, RunState, RunnerHello,
-    RunnerInfo, Snapshot, Submit, ToRunner,
+    API, ClientRequest, FromRunner, RUNNER_PROTOCOL, Request, Response, RunInfo, RunState,
+    RunnerHello, RunnerInfo, Snapshot, Submit, ToRunner,
 };
 use crate::runner::trouble::Trouble;
 use crate::version::version;
@@ -308,6 +308,24 @@ async fn converse(conn: &Conn, lines: &mut Reader, w: &mut OwnedWriteHalf) -> io
                 Ok(false) => error("run_ended", format!("{run} has already ended")),
                 Err(why) => missing(&run, why),
             },
+            Request::History {
+                before,
+                limit,
+                project,
+                dir,
+            } => {
+                let limit = limit.unwrap_or(50).clamp(1, 200) as usize;
+                let wanted = |r: &RunInfo| {
+                    project.as_ref().is_none_or(|p| *p == r.project)
+                        && dir.as_ref().is_none_or(|d| r.dir.starts_with(d))
+                };
+                let wanted = (project.is_some() || dir.is_some()).then_some(wanted);
+                let found = core.history(before.as_deref(), limit, wanted);
+                match found.map_err(closed)? {
+                    Some((runs, next)) => Response::History { runs, next },
+                    None => missing(&before.unwrap_or_default(), Missing::Unknown),
+                }
+            }
             Request::Priority { run, priority } => {
                 match core.prioritise(&run, priority).map_err(closed)? {
                     Ok(RunState::Queued) => Response::Ok,

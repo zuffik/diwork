@@ -20,6 +20,11 @@ use crate::proto::{
 
 /// Events kept for `since`.
 const HISTORY: usize = 10_000;
+/// Ended runs, and the `before` for older ones.
+pub type Page = (Vec<RunInfo>, Option<RunId>);
+
+/// How many ended runs one answer with a filter looks at.
+const LOOKED_AT: usize = 1000;
 /// Messages that may wait for one subscriber or runner.
 const QUEUE: usize = 1024;
 /// How much of a log is asked for at once.
@@ -416,6 +421,44 @@ impl Core {
     }
 
     /// Whether the run was still going.
+    /// The last one first. `None` when there never was a run `before`.
+    pub fn history(
+        &self,
+        before: Option<&str>,
+        limit: usize,
+        wanted: Option<impl Fn(&RunInfo) -> bool>,
+    ) -> Result<Option<Page>, Stopped> {
+        // Everybody waits meanwhile, so a filter that finds little gives up early.
+        let look_at = if wanted.is_some() {
+            LOOKED_AT
+        } else {
+            limit + 1
+        };
+        let mut inner = self.lock()?;
+        let ended = match inner.store.ended(before, look_at) {
+            Ok(Some(ended)) => ended,
+            Ok(None) => return Ok(None),
+            Err(e) => {
+                inner.failed = Some(e);
+                return Err(Stopped);
+            }
+        };
+        drop(inner);
+        let (mut runs, mut next) = (Vec::new(), None);
+        let is_all = ended.len() < look_at;
+        let mut ended = ended.into_iter().peekable();
+        while let Some((run, record)) = ended.next() {
+            let info = record.map(|r| r.info());
+            runs.extend(info.filter(|i| wanted.as_ref().is_none_or(|w| w(i))));
+            let is_last = ended.peek().is_none();
+            if is_last && !is_all || runs.len() == limit && !is_last {
+                next = Some(run);
+                break;
+            }
+        }
+        Ok(Some((runs, next)))
+    }
+
     pub fn cancel(&self, run: &str) -> Result<Result<bool, Missing>, Stopped> {
         let mut inner = self.lock()?;
         let going = inner.info(run)?.map(|(info, _)| !info.state.is_over());
