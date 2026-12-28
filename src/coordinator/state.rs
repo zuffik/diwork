@@ -503,7 +503,12 @@ impl State {
                     Some(rfc3339(now.wall.checked_sub(duration).unwrap_or(now.wall)));
             }
             let outputs = record.submit.copy.as_ref().map(|c| !c.outputs.is_empty());
-            if record.copy_to.is_some() && outputs == Some(true) && record.cancel.is_none() {
+            if let Some(copy_to) = &mut record.copy_to
+                && outputs == Some(true)
+                && record.cancel.is_none()
+            {
+                // Not that of the way there, whose `copied` may be repeated.
+                copy_to.id = self.seq;
                 record.state = RunState::Pulling;
                 record.reason = ended.reason;
                 let event = EventBody::RunPulling(self.runs[i].event());

@@ -282,7 +282,8 @@ pub fn resolve(
         outputs.push(output.clone());
     }
     let excluded = [global_copy.exclude, project_copy.exclude].concat();
-    let root = git_root(dir);
+    // A home directory may be a repository as well, and has a lot that is nobody's business.
+    let root = git_root(dir).filter(|root| !holds_home(root));
     let copy = CopySpec {
         root: root.unwrap_or(dir).into(),
         git: root.is_some(),
@@ -327,6 +328,13 @@ fn project_file(dir: &Path) -> anyhow::Result<Option<PathBuf>> {
         .take_while(|a| a.starts_with(root))
         .map(|a| a.join(PROJECT_FILE))
         .find(|p| p.exists()))
+}
+
+/// Whether the home directory is in it, or is it. That is never copied.
+pub fn holds_home(dir: &Path) -> bool {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = home.and_then(|home| home.canonicalize().ok());
+    dir.parent().is_none() || home.is_some_and(|home| home.starts_with(dir))
 }
 
 /// The nearest directory with a `.git`, which is a file in a worktree.

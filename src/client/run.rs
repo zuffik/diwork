@@ -24,6 +24,7 @@ use super::print::{self, Messages, Output, Printing, Room};
 use super::{Asked, Conn, Incoming, Prepared, QUIET, RETRY, is_nested, nested, refusal, say};
 use crate::cli::FAILED;
 use crate::proto::{Request, Response, RunId, RunInfo, RunState};
+use crate::runner::awake::Awake;
 
 /// How long the client tries to get back to the coordinator. Time asleep does not
 /// count.
@@ -134,6 +135,7 @@ async fn follow(
         owner: true,
         copier,
         copying: None,
+        awake: Awake::default(),
         what: Follow::Output,
         next: 0,
         gap_at: None,
@@ -325,6 +327,7 @@ pub(super) async fn attach(
         owner: false,
         copier: None,
         copying: None,
+        awake: Awake::default(),
         what,
         next: 0,
         gap_at: None,
@@ -377,6 +380,8 @@ struct Follower {
     /// Copies for a run on another machine.
     copier: Option<Copier>,
     copying: Option<Copying>,
+    /// This machine has to be there until the outputs of a run elsewhere are back.
+    awake: Awake,
     what: Follow,
     /// Where the output goes on that has not arrived yet.
     next: u64,
@@ -620,6 +625,7 @@ impl Follower {
         }
         // The old one first, as they would write to the same place.
         self.copying = None;
+        self.awake.set(true);
         let runner = info.runner.as_deref().unwrap_or_default();
         self.messages.say(match info.state {
             RunState::Pulling => format!("copying the outputs back from {runner}"),
@@ -636,6 +642,9 @@ impl Follower {
 
     fn going(&mut self, info: RunInfo) {
         self.copy(&info);
+        if info.state == RunState::Queued {
+            self.awake.set(false);
+        }
         if let Some(reason) = info.waiting_for
             && self.is_news(&reason)
         {
@@ -816,6 +825,7 @@ mod tests {
             owner: true,
             copier: None,
             copying: None,
+            awake: Awake::default(),
             what: Follow::Output,
             socket: dir.path().join("diwork.sock"),
             next: 0,

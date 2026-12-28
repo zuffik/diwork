@@ -499,3 +499,24 @@ async fn a_cleanup_leaves_the_copies_in_use() {
     };
     assert_eq!(keep, [copy_name(&job("app")).unwrap()]);
 }
+
+#[tokio::test]
+async fn an_impossible_duration_ends_only_the_run() {
+    for duration_s in [1e10, 1e300, -5.0] {
+        let place = Place::new().await;
+        let mut far = place.runner("far").await;
+        let (_owner, run) = place.submit(job("app")).await;
+        let to = place.until(&run, RunState::Syncing).await.copy_to.unwrap();
+        place.copied(&run, to.id, None).await;
+        assert!(matches!(far.order().await, ToRunner::Start { .. }));
+        far.send(&FromRunner::Finished {
+            run: run.clone(),
+            exit_code: Some(0),
+            reason: None,
+            duration_s,
+            incomplete: false,
+        })
+        .await;
+        place.until(&run, RunState::Finished).await;
+    }
+}

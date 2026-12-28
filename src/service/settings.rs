@@ -95,6 +95,12 @@ pub(super) fn load(runner_toml: &Path) -> anyhow::Result<String> {
     Ok(config.name)
 }
 
+/// The `name` in the text of a `runner.toml`.
+pub(super) fn name_in(text: &str) -> anyhow::Result<String> {
+    let places: Places = toml::from_str(text)?;
+    Ok(places.name.into_inner())
+}
+
 /// Sets `coordinator` and leaves every other character as it is.
 fn with_coordinator(text: &str, address: &str) -> anyhow::Result<String> {
     let places: Places = toml::from_str(text)?;

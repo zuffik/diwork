@@ -30,7 +30,7 @@ use tokio::time::{sleep, timeout};
 pub use print::Closed;
 
 use crate::cli::RunArgs;
-use crate::config::tasks::git_root;
+use crate::config::tasks::{git_root, holds_home};
 use crate::config::{CopySpec, RunnerConfig, load_runner, resolve};
 use crate::paths;
 use crate::proto::{ClientRequest, Request, Response, Snapshot, Submit};
@@ -461,6 +461,7 @@ pub fn prepare(args: RunArgs) -> anyhow::Result<Prepared> {
             &machine,
         )?)));
     }
+    let may_copy = !args.detach && !holds_home(&copy.root);
     let submit = Box::new(Submit {
         origin: machine.name.clone(),
         project: project(&dir),
@@ -472,7 +473,7 @@ pub fn prepare(args: RunArgs) -> anyhow::Result<Prepared> {
         force: args.force,
         max_wait_s: args.max_wait.map(|d| d.as_secs()),
         // Nobody is left to copy for one that is detached.
-        copy: (!args.detach).then_some(CopySpec {
+        copy: may_copy.then_some(CopySpec {
             env: args.env,
             ..copy
         }),

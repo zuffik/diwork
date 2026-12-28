@@ -169,6 +169,9 @@ pub fn error(code: &str, message: impl Into<String>) -> Response {
     }
 }
 
+/// How many connections other machines can have at once.
+const MAX_GUESTS: usize = 64;
+
 /// Takes connections from other machines. The address may come and go with its network.
 async fn network(core: Arc<Core>, address: SocketAddr) {
     let mut trouble = Trouble::default();
@@ -185,6 +188,8 @@ async fn network(core: Arc<Core>, address: SocketAddr) {
         tokio::select! {
             Some(_) = connections.join_next() => {}
             accepted = listener.accept() => match accepted {
+                // Whoever it is, this machine goes on.
+                Ok(_) if connections.len() >= MAX_GUESTS => {}
                 Ok((stream, _)) => {
                     let _ = stream.set_nodelay(true);
                     connections.spawn(guest(core.clone(), stream));

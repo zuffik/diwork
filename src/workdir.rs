@@ -39,6 +39,11 @@ pub fn is_host(ssh: &str) -> bool {
     !ssh.is_empty() && !ssh.starts_with('-') && ssh.chars().all(plain)
 }
 
+/// As one word for a shell.
+pub fn quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

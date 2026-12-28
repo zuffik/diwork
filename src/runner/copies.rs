@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::proto::Submit;
 use crate::runner::runlog::Deleted;
-use crate::workdir::copy_name;
+use crate::workdir::{copy_name, quoted};
 
 /// How long a copy stays that nobody uses.
 pub const KEEP_COPIES: Duration = Duration::from_secs(14 * 24 * 60 * 60);
@@ -54,8 +54,11 @@ pub fn in_copy(submit: &Submit, work: &Path) -> io::Result<(Submit, String)> {
         before += &GIT.replace("ROOT", &there);
     }
     if let Some(prepare) = &copy.prepare {
-        let prepare = quoted(prepare);
-        before += &PREPARE.replace("ROOT", &there).replace("CODE", &prepare);
+        before += &format!(
+            "diwork_said=$( {{ cd {there} && eval {}; }} 2>&1 ) || {{\n",
+            quoted(prepare)
+        );
+        before += NOT_PREPARED;
     }
     let submit = Submit {
         dir: root.join(below),
@@ -76,17 +79,12 @@ diwork_commit() {
 ) >/dev/null 2>&1 || echo "diwork: the copy could not be made a git repository" >&2
 "#;
 
-/// Says something only if it fails.
-const PREPARE: &str = r#"diwork_said=$( { cd ROOT && eval CODE; } 2>&1 ) || {
-  printf '%s\n' "$diwork_said" "diwork: the copy could not be prepared" >&2
+/// `prepare` says something only if it fails.
+const NOT_PREPARED: &str = r#"  printf '%s\n' "$diwork_said" "diwork: the copy could not be prepared" >&2
   exit 125
 }
 unset diwork_said
 "#;
-
-fn quoted(text: &str) -> String {
-    format!("'{}'", text.replace('\'', r"'\''"))
-}
 
 /// Deletes the copies that nobody has used for longer than `age`, except those in `keep`.
 pub fn delete_copies(

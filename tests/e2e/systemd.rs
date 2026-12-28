@@ -233,6 +233,33 @@ fn a_runner_is_installed_for_a_coordinator_of_another_machine() {
         out.end().out().contains("attic  online").then_some(())
     });
 
+    // A run of that coordinator, which the one of this machine does not know.
+    attic
+        .act(async |m| m.install_coordinator(None, false).await)
+        .unwrap();
+    let mut client = place.diwork();
+    client.env("DIWORK_STATE_DIR", desk.path("state"));
+    client.env(
+        "PATH",
+        format!("{}:/usr/bin:/bin", place.path("ssh-bin").display()),
+    );
+    std::fs::create_dir(place.path("ssh-bin")).unwrap();
+    let ssh = place.path("ssh-bin/ssh");
+    let code = "#!/bin/sh\nwhile :; do case \"$1\" in -o|-l) shift 2 ;; -*) shift ;; *) break ;; esac; done\nshift; exec sh -c \"$*\"\n";
+    std::fs::write(&ssh, code).unwrap();
+    std::fs::set_permissions(&ssh, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    client.args(["--on", "attic", "work", "echo go; sleep 60"]);
+    let client = Client::start(client);
+    eventually("the run", || (client.read("out") == b"go\n").then_some(()));
+    let error = attic.act(async |m| m.install_runner(None, false).await);
+    let error = format!("{:#}", error.unwrap_err());
+    assert!(
+        error.contains("this would end what runs now: r-"),
+        "{error}"
+    );
+    client.signal(SIGINT);
+    assert_eq!(client.end().code, Some(130));
+
     // Asked on the wrong machine, it says which one is right.
     let mut wrong = place.diwork();
     wrong

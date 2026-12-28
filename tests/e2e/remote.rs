@@ -243,3 +243,71 @@ fn cleanup_deletes_the_copies() {
     assert!(ended.out().contains("1 copy of a directory"), "{ended:?}");
     assert!(!copy.exists());
 }
+
+#[test]
+fn a_client_that_is_killed_takes_its_copy_with_it() {
+    let far = Far::new("");
+    let slow = far.place.path("slow-ssh");
+    std::fs::write(&slow, "").unwrap();
+    let client = far.client(&["--on", "far", "work", "true"]);
+    client.until_err("copying");
+    let hosts = far.place.path("hosts");
+    eventually("ssh", || hosts.exists().then_some(()));
+    let here = far.place.path("work").display().to_string();
+    let copies = || {
+        let ps = std::process::Command::new("ps")
+            .args(["-axww", "-o", "args"])
+            .output();
+        let ps = String::from_utf8_lossy(&ps.unwrap().stdout).into_owned();
+        ps.lines()
+            .filter(|l| l.contains(&here) && l.contains("rsync"))
+            .count()
+    };
+    assert!(copies() > 0);
+    client.signal(SIGKILL);
+    eventually("the end of rsync", || (copies() == 0).then_some(()));
+}
+
+#[test]
+fn an_output_of_an_earlier_run_does_not_come_back() {
+    let far = Far::new("[copy]\nexclude = [\"made\"]\n");
+    let made = far.place.work("made/app");
+    let args = |command: &'static str| ["--on", "far", "--output", "made/app", "work", command];
+    let first = far
+        .client(&args("mkdir -p made; echo old > made/app"))
+        .end();
+    assert_eq!(first.code, Some(0), "{first:?}");
+    std::fs::write(&made, "newer").unwrap();
+    assert_eq!(far.client(&args("exit 3")).end().code, Some(3));
+    assert_eq!(std::fs::read_to_string(&made).unwrap(), "newer");
+}
+
+#[test]
+fn an_output_that_cannot_be_written_here_is_a_failure() {
+    if unsafe { libc::getuid() } == 0 {
+        return; // root can write anywhere
+    }
+    let far = Far::new("");
+    let dir = far.place.work("made");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o555)).unwrap();
+    let command = "chmod u+w made; echo x > made/app";
+    let args = ["--on", "far", "--output", "made/app", "work", command];
+    let ended = far.client(&args).end();
+    std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o755)).unwrap();
+    assert_eq!(ended.code, Some(125), "{ended:?}");
+}
+
+#[test]
+fn a_name_is_never_a_part_of_the_code() {
+    let far = Far::new("[copy]\nprepare = \"echo ROOT CODE > prepared\"\n");
+    std::fs::create_dir(far.place.path("QRCODE-ROOT")).unwrap();
+    let ended = far
+        .client(&["--on", "far", "QRCODE-ROOT", "cat prepared"])
+        .end();
+    assert_eq!(
+        (ended.code, ended.out()),
+        (Some(0), "ROOT CODE\n"),
+        "{ended:?}"
+    );
+}

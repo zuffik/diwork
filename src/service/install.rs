@@ -16,13 +16,14 @@ use super::network;
 use super::program::{Program, content, copied};
 use super::record::Record;
 use super::runs::{Hold, active_runs};
-use super::settings::{Settings, load};
+use super::settings::{Settings, load, name_in};
 use super::staged::{Made, Staged, sweep, sweep_behind};
 use super::{BINARY, LOOK_AGAIN, Machine, Service, path_hint};
 use crate::config::coordinator::check_listen;
-use crate::config::load_coordinator;
+use crate::config::{load_coordinator, load_runner};
 use crate::paths;
 use crate::version::{is_older, version};
+use crate::workdir::{is_host, is_plain};
 
 const UNLOCKED_WITHIN: Duration = Duration::from_secs(1);
 const LISTENS_WITHIN: Duration = Duration::from_secs(3);
@@ -90,8 +91,17 @@ impl Machine<'_> {
         let listen = match listen {
             Some(address) => {
                 check_listen(&address)?;
-                let is_new = known.map_or(true, |known| known.listen != [address]);
-                is_new.then(|| (address, coordinator_toml(address)))
+                let known = known.map(|known| known.listen).unwrap_or_default();
+                let gone = known.iter().filter(|a| **a != address);
+                let gone: Vec<_> = gone.map(|a| a.to_string()).collect();
+                if !gone.is_empty() {
+                    self.ui.tell(&format!(
+                        "it will no longer listen on {}. For several addresses, edit {}",
+                        gone.join(", "),
+                        self.coordinator_toml().display()
+                    ));
+                }
+                (known != [address]).then(|| (address, coordinator_toml(address)))
             }
             None => known.map(|_| None)?,
         };
@@ -161,6 +171,15 @@ impl Machine<'_> {
         let theirs = chosen.version.as_deref().unwrap_or("older");
         let theirs = chosen.ssh.is_none().then_some(theirs);
         let other = self.other(service, &program, copies, &record, theirs)?;
+        if let Some(ssh) = &chosen.ssh {
+            let work = self.state.join("work");
+            ensure!(
+                is_plain(&work.to_string_lossy()) && (!old.is_new() || is_host(ssh)),
+                "neither the name of the user nor the path {} may have characters that a shell \
+                 needs quotes for, as commands of another machine run there",
+                work.display()
+            );
+        }
         // Before the question about Xcode, which takes a while.
         if self.is_installed(service)? {
             self.may_end_runs(force).await?;
@@ -172,6 +191,16 @@ impl Machine<'_> {
             )),
             false => old.with(&chosen.address)?,
         };
+        let name = match &text {
+            Some(text) => name_in(text)?,
+            None => load(&self.runner_toml())?,
+        };
+        ensure!(
+            !chosen.runners.contains(&name) || self.has_runner()?,
+            "another machine with the name {name} is connected to that coordinator. Give this one \
+             another `name` in {}, a new file needs `slots` as well",
+            self.runner_toml().display()
+        );
         let plan = Plan {
             service,
             program,
@@ -350,7 +379,9 @@ impl Machine<'_> {
         }
         let mut listen = None;
         if let Some((_, text)) = &plan.listen {
+            // The file itself, if this is a link.
             let file = self.coordinator_toml();
+            let file = file.canonicalize().unwrap_or(file);
             listen = Some(Staged::new(file, 0o600, |file| {
                 file.write_all(text.as_bytes())
             })?);
@@ -570,6 +601,10 @@ impl Machine<'_> {
         force: bool,
     ) -> Option<Result<(Hold, String), String>> {
         let runner = Service::Runner;
+        if load_runner(&self.runner_toml()).is_ok_and(|config| config.is_remote()) {
+            // It never connects to this one.
+            return None;
+        }
         let is_there = self.is_installed(runner);
         match is_there.and_then(|is_there| Ok(is_there && self.is_loaded(runner)?)) {
             Ok(true) => {}

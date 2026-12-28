@@ -10,8 +10,9 @@ use super::interrupt::Cancelled;
 use super::log::log_of;
 use super::network::{self, Peer};
 use super::{LOOK_AGAIN, Machine, Service};
-use crate::proto::LOCAL;
+use crate::proto::{LOCAL, Snapshot};
 use crate::version::version;
+use crate::workdir::is_host;
 
 /// How long one that launchd has just started may take to listen.
 const LISTENS_WITHIN: Duration = Duration::from_secs(5);
@@ -26,6 +27,8 @@ pub(super) struct Candidate {
     pub version: Option<String>,
     /// How it reaches this machine with ssh, if it is on another one.
     pub ssh: Option<String>,
+    /// The runners of other machines that are connected to it.
+    pub runners: Vec<String>,
 }
 
 impl Machine<'_> {
@@ -56,7 +59,7 @@ impl Machine<'_> {
                 name: address.clone(),
                 address: address.clone(),
             };
-            let one = self.remote(peer, snapshot.version, ours.ip());
+            let one = self.remote(peer, snapshot, ours.ip());
             self.ui
                 .done(&format!("the coordinator at {address} answers"));
             return Ok(one);
@@ -108,13 +111,18 @@ impl Machine<'_> {
         }
     }
 
-    fn remote(&self, peer: Peer, version: Option<String>, ours: IpAddr) -> Candidate {
+    fn remote(&self, peer: Peer, snapshot: Snapshot, ours: IpAddr) -> Candidate {
+        let address = Some(ours.to_string()).filter(|a| is_host(a));
+        // An IPv6 address is none that rsync takes as it is.
+        let address = address.unwrap_or_else(|| self.host.clone());
+        let online = snapshot.runners.into_iter().filter(|r| r.online);
         Candidate {
             name: peer.name,
             place: format!("at {}", peer.address),
             address: peer.address,
-            version,
-            ssh: Some(format!("{}@{ours}", self.user)),
+            version: snapshot.version,
+            ssh: Some(format!("{}@{address}", self.user)),
+            runners: online.map(|r| r.name).collect(),
         }
     }
 
@@ -134,7 +142,7 @@ impl Machine<'_> {
             found.extend(
                 others
                     .into_iter()
-                    .map(|(peer, snapshot, ours)| self.remote(peer, snapshot.version, ours.ip())),
+                    .map(|(peer, snapshot, ours)| self.remote(peer, snapshot, ours.ip())),
             );
         }
         Ok((found, troubles))
@@ -187,6 +195,7 @@ impl Machine<'_> {
             place: "this machine".into(),
             version: snapshot.version,
             ssh: None,
+            runners: Vec::new(),
         }))
     }
 }

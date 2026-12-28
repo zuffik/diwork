@@ -5,7 +5,7 @@
 //! task, `Service`, decides everything. What takes long is done by others, which
 //! report back with an `Event`.
 
-mod awake;
+pub(crate) mod awake;
 mod copies;
 pub mod exec;
 pub mod external;

@@ -78,7 +78,8 @@ its version before, is reported and not refused.
 
 While a runner is installed or removed, nothing new starts there. What waits starts
 afterwards. Commands [inside of an active run](#diwork-inside-of-diwork) still start, as they
-are a part of it. `diwork runner drain` is a separate thing and stays as you have set it.
+are a part of it. If the coordinator is on another machine, a command can start in the last
+moment, and is ended then. `diwork runner drain` is a separate thing and stays as you have set it.
 
 Ctrl+C or Esc cancels an installation until the first change. After that it is completed,
 as stopping half way would leave no service running. If it is killed nevertheless, install
@@ -170,7 +171,8 @@ diwork runner install
 
 It looks for coordinators on this machine and on those of its Tailscale network, and asks
 which one to use. In any other network name it: `--coordinator 192.0.2.1`. If none answers,
-nothing is installed. Look at `ssh` in the new `runner.toml`.
+nothing is installed. Look at `ssh` in the new `runner.toml`. Each machine needs a `name`
+of its own.
 
 **Which commands go there.** Only those that say what they need: with a
 [task](#a-task), `--needs` or `--on`. Anything else runs on the machine where you give it, and
@@ -184,11 +186,13 @@ leaves in the directory. Give such a task `needs` or `outputs`, or use `--on`.
    repository that it is in, also what you have not committed. What is not there any more is
    deleted in the copy. See [Copy](#copy) for what is left out.
 2. If it is a repository, the copy becomes one of its own, with everything in one commit, as
-   many tools ask git for files. It does not have your history or your branches.
+   many tools ask git for files. It does not have your history or your branches. A repository
+   that has your home directory in it is never copied, only the directory of the command.
 3. `prepare` runs. If it fails, the exit code is 125.
 4. The command runs in the copy. It gets the variables of its own machine, and of yours only
    those named with `--env NAME`.
-5. `outputs` are copied back, also when the command has failed. If one is missing, that is said (not if
+5. `outputs` are copied back, also when the command has failed. Before the command, those of an
+   earlier run are deleted in the copy. If one is missing, that is said (not if
    the other machine is a Mac with the `rsync` of Apple). If
    they cannot be copied, the exit code is 125.
 
@@ -611,7 +615,7 @@ and with `keep_children = true` in the task none are.
 
 ## When the coordinator or the runner is away
 
-- **There is no coordinator when you start `diwork`:** it asks launchd to start it. If that
+- **There is no coordinator when you start `diwork`:** it asks launchd or systemd to start it. If that
   does not help within 5 seconds, it ends with 125 and the command does not run. The
   message has the last line of `coordinator.log`, or says that nothing is installed.
 - **The coordinator goes away later:** the command goes on, and `diwork` tries to connect

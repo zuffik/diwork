@@ -87,8 +87,17 @@ impl Machine<'_> {
             Ok(Some(mut snapshot)) => {
                 let others = snapshot.runners.iter().filter(|r| r.remote);
                 let others: Vec<_> = others.map(|r| Some(r.name.clone())).collect();
+                // The coordinator of the runner may be on another machine.
+                let theirs = runner::living_runs(&self.state).into_iter().map(|r| r.run);
+                let theirs =
+                    theirs.filter(|run| !far && snapshot.runs.iter().all(|r| r.run != *run));
+                let theirs = theirs.collect::<Vec<_>>();
                 snapshot.runs.retain(|r| far || !others.contains(&r.runner));
-                active_runs(&snapshot)
+                let ours = Some(active_runs(&snapshot)).filter(|runs| !runs.is_empty());
+                ours.into_iter()
+                    .chain(theirs)
+                    .collect::<Vec<_>>()
+                    .join(", ")
             }
             // The runner goes on without it.
             Ok(None) => {

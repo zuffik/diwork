@@ -140,7 +140,7 @@ fn quoted(path: &Path) -> String {
 }
 
 /// The unit of a service that runs `exe`. Only the runner knows which processes belong to
-/// a run and ends them itself, and one that takes too much memory must not end the others.
+/// a run and ends them itself, also those that a crash has left. One that takes too much memory must not end the others.
 pub fn unit_file(service: Service, exe: &Path, state: &Path) -> anyhow::Result<String> {
     let name = service.name();
     let log = log_of(service, state);
@@ -158,7 +158,7 @@ pub fn unit_file(service: Service, exe: &Path, state: &Path) -> anyhow::Result<S
          ExecStart={exe} daemon {name}\n\
          Restart=always\n\
          RestartSec=1\n\
-         KillMode=mixed\n\
+         KillMode=process\n\
          TimeoutStopSec={STOP_TIMEOUT_S}\n\
          OOMPolicy=continue\n\
          LimitNOFILE=65536\n\

@@ -454,6 +454,9 @@ pub fn since(then: SystemTime, now: SystemTime) -> Duration {
     now.duration_since(then).unwrap_or_default()
 }
 
+/// The same for a time that no calendar has, as it would panic: times come from runners.
 pub fn rfc3339(t: SystemTime) -> String {
+    let year_9999 = SystemTime::UNIX_EPOCH + Duration::from_secs(253_402_300_799);
+    let t = t.clamp(SystemTime::UNIX_EPOCH, year_9999);
     humantime::format_rfc3339_seconds(t).to_string()
 }
