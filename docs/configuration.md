@@ -197,6 +197,9 @@ has the emulator open. `diwork status` then says `mac: lock emulator held by emu
   others out as well. Name the lock in the task all the same. Otherwise the script starts
   while another emulator is open, and a `diwork` inside of it
   [cannot use the lock](#diwork-inside-of-diwork).
+- A run that only opens the program and ends gives its lock back at once. If the program is not
+  there yet, another run can start in between. So let the command wait until the process of
+  the program exists, and use `when = "running"` for it.
 - **diwork cannot keep you from opening the program** while a run holds the lock. Then both
   are open.
 

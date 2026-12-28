@@ -188,7 +188,8 @@ so `run.finished` can come without `run.started`, for example when the runner wa
 in between. `run.assigned` and `run.queued` can alternate.
 
 `run.queued`: a run waits. It is sent again when the reason in `waiting_for` changes, at
-most every 5 seconds for one run, and at once when its `priority` changes. It may also mean
+most every 5 seconds for one run, and at once when its `priority` changes; the reason may then still be the old one for up to
+5 seconds. It may also mean
 that a runner gave the run back, which is then in `runner`. The run waits again and belongs
 to no runner: this is the only event in which `runner` is not the runner of the run.
 
@@ -436,7 +437,7 @@ here, and the command does not wait for it.
 | `command` | what `bash -c` runs |
 | `env` | the variables of the command, `PATH` too. The runner adds those from its own `runner.toml`, which win. Optional: without it, the command has only those and what bash sets by itself, nothing from the environment of the runner. In any case it gets `DIWORK_RUN`, the id of the run |
 | `detach` | true: the run does not depend on this connection. Default false |
-| `force` | true: start it without regard to slots, load and other programs. Default false |
+| `force` | true: start it without regard to slots, load and what other programs take. Locks still count. Default false |
 | `max_wait_s` | cancel it if it has not started after this many seconds. Time in which the machine of the coordinator sleeps does not count, except when the coordinator restarts meanwhile. Default: wait forever |
 | `task` | see below |
 

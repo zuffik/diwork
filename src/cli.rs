@@ -31,7 +31,7 @@ usage: diwork [options] <dir> \"command\"
   --timeout TIME     end it after this long, like 90s, 30m or 2h (60m)
   --max-wait TIME    give up when it has not started within this time
   --detach           print the id of the run and do not wait for it
-  --force            start it without regard to slots, load and other programs
+  --force            do not wait for slots, load or memory, only for locks
   --why              only show where it would start, or why it would not
 
 diwork status [--json]       what runs where, and why something waits
