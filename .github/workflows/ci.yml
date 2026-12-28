@@ -36,6 +36,12 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      # Here and not in a job of its own: GitHub is often short of Macs.
+      - name: Compile with the rust-version of Cargo.toml
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -er '.packages[0].rust_version')
+          rustup toolchain install "$version" --profile minimal --no-self-update
+          cargo "+$version" check --locked
 
   linux:
     name: Tests (${{ matrix.runner }})
@@ -53,20 +59,6 @@ jobs:
       - run: rustup default stable
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
-
-  minimum-rust:
-    name: Oldest supported Rust
-    runs-on: macos-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Compile with the rust-version of Cargo.toml
-        run: |
-          version=$(cargo metadata --no-deps --format-version 1 | jq -er '.packages[0].rust_version')
-          rustup toolchain install "$version" --profile minimal --no-self-update
-          cargo "+$version" check --locked
 
   package:
     name: Package (${{ matrix.target }})

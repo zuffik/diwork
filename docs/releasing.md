@@ -70,6 +70,7 @@ step takes only exactly `true`, and nothing else happens without it. Without the
 | Event | What happens |
 |---|---|
 | the first push, or any other push to `main` | only the checks of `ci.yml` |
+| the checks fail because GitHub had no machine for a job | `retry.yml` runs those jobs again, at most 7 times |
 | a pull request | only the checks, without secrets |
 | a tag pushed by hand | nothing |
 | **Run workflow** on `Release pull request` | the job is skipped |
@@ -197,7 +198,9 @@ the way out.
 - **"also changed …":** the pull request changed files that do not belong to a release. Nothing is
   released. Look at them. If they are right, merge any small change from a branch
   `release-fix-…`, see the next point.
-- **A check, or the build:** nothing is released yet. If it was chance, use Re-run failed jobs.
+- **A check, or the build:** nothing is released yet. If it was chance, or a job
+  "was not acquired by Runner" (GitHub had no Mac free), use Re-run failed jobs: `retry.yml`
+  does that only for `CI`, not for `Release`.
   Otherwise fix it on a branch with a name like `release-fix-build` in this repository and
   merge its pull request. That merge releases the version in `Cargo.toml`, whatever files it
   changes, so nobody but you should have such a branch.

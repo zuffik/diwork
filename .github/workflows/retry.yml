@@ -1,0 +1,39 @@
+# Runs the jobs of the CI again that never got a machine.
+#
+# GitHub cancels a job that has waited 15 minutes for a Mac, and the CI then counts as failed
+# though nothing was checked. A job that did start is never repeated: its failure is real.
+name: Retry
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  retry:
+    name: Jobs without a machine
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 8
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write # to run jobs again
+    steps:
+      # Nothing of the repository is checked out: this token may write.
+      - name: Run them again
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: repos/${{ github.repository }}/actions/runs/${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          jobs=$(gh api --paginate "$RUN/attempts/$ATTEMPT/jobs?per_page=100" --jq '.jobs[]' | jq -s '
+            [.[] | select(.conclusion != "success" and .conclusion != "skipped")]
+            | {waited: map(select(.conclusion == "cancelled" and (.runner_id // 0) == 0)) | length,
+               all: length}')
+          echo "$jobs"
+          if jq -e '.all > 0 and .waited == .all' <<< "$jobs" > /dev/null; then
+            gh api -X POST "$RUN/rerun-failed-jobs"
+          else
+            echo "Some job did start: nothing is repeated."
+          fi
