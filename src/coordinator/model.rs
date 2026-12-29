@@ -118,6 +118,8 @@ pub enum Input {
         runner: String,
         on: bool,
     },
+    /// Removes a runner, see `State::may_forget`.
+    Forget(String),
     /// Nothing new starts on these runners until the connection `holder` is gone.
     Hold {
         holder: u64,
@@ -144,6 +146,7 @@ pub enum Effect {
     ToRunner(String, ToRunner),
     Emit(Box<Event>),
     Persist(RunId),
+    /// Also after it was forgotten: then nothing of it stays stored.
     PersistRunner(String),
 }
 

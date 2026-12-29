@@ -1412,7 +1412,9 @@ impl App {
         } else {
             let runner = fields.remove("runner").unwrap();
             let name = runner.as_str().unwrap();
-            if kind == "runner.online" {
+            if kind == "runner.forgotten" {
+                self.runners.remove(name);
+            } else if kind == "runner.online" {
                 fields.insert("name".into(), runner.clone());
                 fields.insert("online".into(), json!(true));
                 self.runners.insert(name.into(), event);
@@ -1590,6 +1592,10 @@ fn a_snapshot_and_events_give_the_next_snapshot() {
         let effects = sim.apply(input);
         check(&sim, what, effects);
     }
+    let effects = sim.apply(Input::RunnerDown("box".into()));
+    check(&sim, "gone", effects);
+    let effects = sim.apply(Input::Forget("box".into()));
+    check(&sim, "forgotten", effects);
     // Nothing was left out.
     let all = [
         "external.started",
@@ -1602,6 +1608,7 @@ fn a_snapshot_and_events_give_the_next_snapshot() {
         "run.started",
         "runner.blocked",
         "runner.draining",
+        "runner.forgotten",
         "runner.free",
         "runner.offline",
         "runner.online",
@@ -2081,6 +2088,64 @@ async fn a_damaged_run_harms_nobody_else() {
     let _coordinator = Coordinator::start(dir.path()).await;
     let again = status(dir.path()).await;
     assert_eq!(again.runs[..3], now.runs[..3]);
+}
+
+// --- a runner that is gone ------------------------------------------------
+
+#[tokio::test]
+async fn a_runner_is_forgotten_for_good_unless_it_is_needed() {
+    let dir = state_dir();
+    let timing = Timing {
+        restart_grace: Duration::ZERO,
+        ..fast()
+    };
+    let coordinator = Coordinator::start_with(dir.path(), timing).await;
+    let names = async || {
+        let runners = status(dir.path()).await.runners;
+        runners.into_iter().map(|r| r.name).collect::<Vec<_>>()
+    };
+    let only_there = |name: &str| {
+        let mut submit = submit(name, 1);
+        submit.task.on = Some("box".into());
+        submit
+    };
+    let forget = async |name: &str| {
+        let request = Request::Forget {
+            runner: name.into(),
+        };
+        match Peer::connect(dir.path()).await.request(request).await {
+            Response::Ok => "ok".to_string(),
+            Response::Error { code, .. } => code,
+            other => panic!("{other:?}"),
+        }
+    };
+    let _other = runner(dir.path(), hello("other", 8)).await;
+    let boxed = box_with_8(dir.path()).await;
+    assert_eq!(forget("attic").await, "unknown_runner");
+    assert_eq!(forget("box").await, "runner_in_use");
+    // It may come back with this run.
+    let (_c, run) = submitted(dir.path(), owned(only_there("app"))).await;
+    until_state(dir.path(), &run, RunState::Assigned).await;
+    drop(boxed);
+    until(dir.path(), |s| !s.runners[0].online).await;
+    assert_eq!(forget("box").await, "runner_in_use");
+    ask(dir.path(), Request::Cancel { run }).await;
+    let boxed = box_with_8(dir.path()).await;
+    until(dir.path(), |s| s.runs.iter().all(|r| r.state.is_over())).await;
+    drop(boxed);
+    until(dir.path(), |s| !s.runners[0].online).await;
+    let (_c, waiting) = submitted(dir.path(), only_there("late")).await;
+    assert_eq!(forget("box").await, "ok");
+    assert_eq!(names().await, ["other"]);
+    let ended = until_state(dir.path(), &waiting, RunState::Cancelled).await;
+    let reason = "no known runner can take it: there is no box, only other";
+    assert_eq!(ended.reason.as_deref(), Some(reason));
+    assert_eq!(forget("box").await, "unknown_runner");
+    coordinator.stop().await;
+    let _coordinator = Coordinator::start(dir.path()).await;
+    assert_eq!(names().await, ["other"]);
+    let _boxed = box_with_8(dir.path()).await;
+    assert_eq!(names().await, ["box", "other"]);
 }
 
 // --- the command and the history ------------------------------------------

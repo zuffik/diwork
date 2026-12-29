@@ -102,6 +102,7 @@ fn render(event: &Event) -> String {
         RunnerFree(e) => ("runner.free", e.runner.clone()),
         RunnerDraining(e) => ("runner.draining", e.runner.clone()),
         RunnerResumed(e) => ("runner.resumed", e.runner.clone()),
+        RunnerForgotten(e) => ("runner.forgotten", e.runner.clone()),
         ExternalStarted(e) => ("external.started", external(e)),
         ExternalStopped(e) => ("external.stopped", external(e)),
     };

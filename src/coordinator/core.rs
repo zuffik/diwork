@@ -11,7 +11,7 @@ use anyhow::bail;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::model::{Effect, Input, Nested, Now, Timing};
-use super::state::State;
+use super::state::{Kept, State};
 use super::store::{Damaged, Store};
 use crate::proto::{
     Cleaned, Event, EventBody, FinishedRun, FromRunner, LogRecord, RunEvent, RunId, RunInfo,
@@ -166,7 +166,8 @@ impl Filter {
             }
             EventBody::RunnerFree(e)
             | EventBody::RunnerDraining(e)
-            | EventBody::RunnerResumed(e) => self.wants_runner(&e.runner),
+            | EventBody::RunnerResumed(e)
+            | EventBody::RunnerForgotten(e) => self.wants_runner(&e.runner),
             EventBody::RunnerBlocked { runner, .. } => self.wants_runner(runner),
             EventBody::ExternalStarted(e) | EventBody::ExternalStopped(e) => {
                 self.wants_runner(&e.runner)
@@ -230,7 +231,7 @@ impl Core {
             cleanups: HashMap::new(),
             next_id: 0,
         };
-        inner.store.save(inner.state.seq(), &[], &[])?;
+        inner.store.save(inner.state.seq(), &[], &[], &[])?;
         if inner.apply(Input::Tick).is_err() {
             return Err(inner.failed.unwrap_or_else(|| anyhow::anyhow!("stopped")));
         }
@@ -530,6 +531,15 @@ impl Core {
         Ok(known)
     }
 
+    pub fn forget(&self, runner: String) -> Result<Result<(), Kept>, Stopped> {
+        let mut inner = self.lock()?;
+        let may = inner.state.may_forget(&runner);
+        if may.is_ok() {
+            inner.apply(Input::Forget(runner))?;
+        }
+        Ok(may)
+    }
+
     /// Whether this is the name of a runner that uses the socket.
     pub fn is_ours(&self, runner: &str) -> Result<bool, Stopped> {
         let inner = self.lock()?;
@@ -690,11 +700,14 @@ impl Inner {
             }
         }
         let runs: Vec<_> = runs.iter().filter_map(|r| self.state.record(r)).collect();
-        let runners: Vec<_> = runners
-            .iter()
+        let (known, forgotten): (Vec<_>, Vec<_>) = runners
+            .into_iter()
+            .partition(|r| self.state.runner_record(r).is_some());
+        let known: Vec<_> = known
+            .into_iter()
             .filter_map(|r| self.state.runner_record(r))
             .collect();
-        self.store.save(self.state.seq(), &runs, &runners)
+        self.store.save(self.state.seq(), &runs, &known, &forgotten)
     }
 
     fn publish(&mut self, event: Arc<Event>) {

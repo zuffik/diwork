@@ -174,6 +174,13 @@ impl Plan {
             // Whoever calls itself like this machine is not this machine.
             .filter(|r| q.task.on.is_some() || q.task.described || !r.remote)
             .collect();
+        // Perhaps a wrong name, or one from before. This machine itself may be on its way.
+        if let (true, Some(name)) = (known.is_empty() && !self.runners.is_empty(), &q.task.on) {
+            let names: Vec<&str> = self.runners.iter().map(|r| r.name.as_str()).collect();
+            return Outcome::Reject {
+                reason: format!("there is no {name}, only {}", names.join(", ")),
+            };
+        }
         if known.is_empty() {
             return Outcome::Wait {
                 reason: match only {
@@ -980,7 +987,7 @@ mod tests {
         );
         assert_eq!(
             outcome(on(1, "attic"), &runners, &[]),
-            "wait: attic: not connected"
+            "reject: there is no attic, only mac, box"
         );
     }
 

@@ -175,7 +175,10 @@ fn a_drained_runner_starts_nothing_until_it_is_resumed() {
     assert_eq!(state(&place, &run), "queued");
     quiet(&place.client(["runner", "resume", "box"]).end());
     assert_eq!(place.client(["wait", &run]).end().code, Some(0));
-    for command in ["drain", "resume"] {
+    let ended = place.client(["runner", "forget", "box"]).end();
+    assert_eq!(ended.code, Some(125));
+    assert_eq!(ended.err(), "diwork: box is connected\n");
+    for command in ["drain", "resume", "forget"] {
         let ended = place.client(["runner", command, "attic"]).end();
         ended.failed_with("there is no runner attic");
     }

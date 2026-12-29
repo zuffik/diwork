@@ -99,7 +99,7 @@ impl Store {
         let lost = saved.runs.iter().filter(|r| lost.contains(&r.0.order));
         let lost: Vec<_> = lost.map(|r| (&r.0, None)).collect();
         if !lost.is_empty() {
-            self.save(saved.seq, &lost, &[])?;
+            self.save(saved.seq, &lost, &[], &[])?;
         }
         Ok(saved)
     }
@@ -175,6 +175,7 @@ impl Store {
         seq: u64,
         runs: &[(&RunRecord, Option<&Env>)],
         runners: &[&RunnerRecord],
+        forgotten: &[&String],
     ) -> anyhow::Result<()> {
         let tx = self.db.transaction()?;
         let mut deleted = 0;
@@ -206,6 +207,10 @@ impl Store {
         for record in runners {
             tx.prepare_cached("INSERT OR REPLACE INTO runners (name, record) VALUES (?, ?)")?
                 .execute(params![record.config.name, serde_json::to_string(record)?])?;
+        }
+        for name in forgotten {
+            tx.prepare_cached("DELETE FROM runners WHERE name = ?")?
+                .execute([name])?;
         }
         tx.prepare_cached("INSERT OR REPLACE INTO last_event (id, seq) VALUES (1, ?)")?
             .execute([seq as i64])?;
@@ -421,7 +426,7 @@ mod tests {
         };
         let secret = env("x");
         store
-            .save(7, &[(&waiting, Some(&secret)), (&ended, None)], &[])
+            .save(7, &[(&waiting, Some(&secret)), (&ended, None)], &[], &[])
             .unwrap();
         drop(store);
 
@@ -471,13 +476,13 @@ mod tests {
         for i in 1..=count {
             let run = record(i, RunState::Queued);
             store
-                .save(i, &[(&run, Some(&env(&value(i))))], &[])
+                .save(i, &[(&run, Some(&env(&value(i))))], &[], &[])
                 .unwrap();
             // The older half goes while the younger half is still coming.
             if i > count / 2 {
                 let gone = i - count / 2;
                 let run = record(gone, RunState::Running);
-                store.save(i, &[(&run, None)], &[]).unwrap();
+                store.save(i, &[(&run, None)], &[], &[]).unwrap();
                 let bytes = on_disk();
                 for old in 1..=gone {
                     assert!(!bytes.contains(&mark(old)), "{old} after {gone}");

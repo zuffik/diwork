@@ -20,7 +20,7 @@ use tokio::time::{MissedTickBehavior, sleep, timeout};
 use super::core::{Conn, Core, Filter, First, Missing, NotNested};
 use super::logs::{Mode, closed, follow};
 use super::model::{Nested, UsedDir};
-use super::state::Timing;
+use super::state::{Kept, Timing};
 use super::store::Store;
 use crate::config::Kind;
 use crate::paths;
@@ -346,6 +346,17 @@ async fn converse(conn: &Conn, lines: &mut Reader, w: &mut OwnedWriteHalf) -> io
                     false => error("unknown_runner", message),
                 }
             }
+            Request::Forget { runner } => match core.forget(runner.clone()).map_err(closed)? {
+                Ok(()) => Response::Ok,
+                Err(Kept::Unknown) => {
+                    error("unknown_runner", format!("there is no runner {runner}"))
+                }
+                Err(Kept::Connected) => error("runner_in_use", format!("{runner} is connected")),
+                Err(Kept::Runs(run)) => {
+                    let message = format!("{run} is on {runner}, which may come back with it");
+                    error("runner_in_use", message)
+                }
+            },
             Request::Cleanup {
                 older_than_s,
                 dry_run,

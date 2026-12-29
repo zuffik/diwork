@@ -81,6 +81,11 @@ afterwards. Commands [inside of an active run](#diwork-inside-of-diwork) still s
 are a part of it. If the coordinator is on another machine, a command can start in the last
 moment, and is ended then. `diwork runner drain` is a separate thing and stays as you have set it.
 
+**Another name, or a machine that is gone.** The coordinator remembers every machine that has
+connected once. After you have changed `name` in `runner.toml`, or do not use a machine any more,
+remove the old one: `diwork runner forget <name>`. Otherwise `--on` with the old name waits
+for it, instead of failing at once. Also change the name in `weight_on` and `prefer` of your tasks.
+
 Ctrl+C or Esc cancels an installation until the first change. After that it is completed,
 as stopping half way would leave no service running. If it is killed nevertheless, install
 either service again: that restarts whatever still has to. It also starts the other service

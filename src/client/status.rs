@@ -56,6 +56,18 @@ pub async fn drain(runner: String, on: bool, socket: &Path) -> anyhow::Result<i3
     }
 }
 
+/// Removes a machine that does not come back.
+pub async fn forget(runner: String, socket: &Path) -> anyhow::Result<i32> {
+    let mut conn = Conn::open_and_compare(socket).await?;
+    match conn.ask(Request::Forget { runner }).await? {
+        Response::Ok => Ok(0),
+        Response::Error { code, .. } if code == "bad_request" => {
+            bail!("the coordinator is older than this diwork and must be restarted first")
+        }
+        other => bail!(refusal(other)),
+    }
+}
+
 /// A line for each runner with all that takes its slots, then one for each run
 /// that waits, in the order of the queue. Runs that have ended are left out.
 pub fn render_status(s: &Snapshot, now: SystemTime) -> String {

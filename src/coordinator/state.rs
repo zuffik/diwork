@@ -18,6 +18,15 @@ use crate::workdir::copy_name;
 /// The longest pause before a runner is given a run again that it keeps refusing.
 const MAX_RETRY_S: u64 = 30;
 
+/// Why a runner cannot be forgotten.
+#[derive(Debug, PartialEq)]
+pub enum Kept {
+    Unknown,
+    Connected,
+    /// This run is there, and perhaps more.
+    Runs(RunId),
+}
+
 /// Everything the coordinator knows. There is one, behind one mutex.
 pub struct State {
     timing: Timing,
@@ -127,6 +136,13 @@ impl State {
                     self.refresh_blocked(&runner, now);
                 }
             }
+            Input::Forget(runner) => {
+                if self.may_forget(&runner).is_ok() {
+                    self.runners.remove(&runner);
+                    self.effects.push(Effect::PersistRunner(runner.clone()));
+                    self.emit(EventBody::RunnerForgotten(RunnerEvent { runner }), now);
+                }
+            }
             Input::Hold { holder, runners } => {
                 self.holds.entry(holder).or_default().extend(runners);
                 self.refresh_holds(now);
@@ -193,6 +209,20 @@ impl State {
 
     pub fn runner_record(&self, runner: &str) -> Option<&RunnerRecord> {
         self.runners.get(runner).map(|r| &r.record)
+    }
+
+    pub fn may_forget(&self, runner: &str) -> Result<(), Kept> {
+        let known = self.runners.get(runner).ok_or(Kept::Unknown)?;
+        if known.online {
+            return Err(Kept::Connected);
+        }
+        // They wait for it to come back.
+        let is_there =
+            |r: &&Run| r.record.state.is_active() && r.record.runner.as_deref() == Some(runner);
+        match self.runs.iter().find(is_there) {
+            Some(run) => Err(Kept::Runs(run.record.run.clone())),
+            None => Ok(()),
+        }
     }
 
     /// Where the run would start now, or `None` and why it would not.

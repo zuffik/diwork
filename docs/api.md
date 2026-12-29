@@ -14,7 +14,7 @@ client in about a hundred lines.
 - [Output: `logs`](#output-logs)
 - [Running commands: `submit`, `why`, `attach`, `cancel`, `priority`, `copied`, `nest`,
   `nest_end`](#running-commands)
-- [Runners: `drain`, `hold`](#runners-drain-and-hold)
+- [Runners: `drain`, `hold`, `forget`](#runners-drain-hold-and-forget)
 - [Old runs: `history`](#old-runs-history)
 - [Old output: `cleanup`](#old-output-cleanup)
 - [Errors](#errors)
@@ -62,7 +62,7 @@ last one is complete:
 
 | Request | Its answer is complete after |
 |---|---|
-| `status`, `why`, `cancel`, `copied`, `drain`, `hold`, `cleanup`, `nest`, `nest_end` | one message |
+| `status`, `why`, `cancel`, `copied`, `drain`, `hold`, `forget`, `cleanup`, `nest`, `nest_end` | one message |
 | `submit` with `detach` | one message |
 | `submit` without `detach`, `attach` | the last `run`, or an `error` instead of the first message |
 | `logs` | `log_end` or `error` |
@@ -112,7 +112,7 @@ snapshot.
 | `online` | whether it is connected. If not, `slots`, `used`, `capabilities` and `external` are as they were last known |
 | `version` | the version of diwork that it runs, while it is connected, and also while it tries to connect and is turned away because of that version. Left out otherwise |
 | `remote` | true when it is on another machine than the coordinator. Left out when false |
-| `draining` | true when nothing new may start there, see [`drain`](#runners-drain-and-hold). Left out when false |
+| `draining` | true when nothing new may start there, see [`drain`](#runners-drain-hold-and-forget). Left out when false |
 | `slots` | how many slots it has |
 | `used` | how many are taken, by runs and by programs outside of diwork. May be more than `slots` |
 | `blocked` | why nothing new starts there, apart from full slots, or null. For example `draining`, `memory is low`, `memory is critically low`, `load is too high`. A text for people |
@@ -333,6 +333,12 @@ the new value of `blocked` in the snapshot.
 
 ```json event
 {"seq":823,"ts":"2026-01-01T17:46:40Z","type":"runner.resumed","runner":"mac"}
+```
+
+`runner.forgotten`: somebody has [removed](#runners-drain-hold-and-forget) it. Forget it as well.
+
+```json event
+{"seq":823,"ts":"2026-01-01T17:46:50Z","type":"runner.forgotten","runner":"attic"}
 ```
 
 ### Programs outside of diwork
@@ -695,7 +701,7 @@ A coordinator from before these requests answers `bad_request`. `diwork` then en
 125 instead of running a nested command in another directory, until the coordinator is
 restarted with the new version.
 
-## Runners: `drain` and `hold`
+## Runners: `drain`, `hold` and `forget`
 
 Nothing new starts on a runner that drains; what runs there goes on. This is remembered
 over restarts. `"on":false` ends it.
@@ -715,6 +721,19 @@ from the moment it connects. What runs there goes on, and may still ask for a di
 ```json request
 {"api":1,"type":"hold","runners":["mac"]}
 ```
+
+A runner that has connected once stays in every snapshot, with `online` false while it is away.
+`forget` removes one that does not come back, for example because it has another name now:
+
+```json request
+{"api":1,"type":"forget","runner":"attic"}
+```
+
+The answer is `ok`, or the error `runner_in_use` while it is connected or has a run that is
+active. A run that waits only for this runner (`on`) is refused then, unless no other
+runner is left. Old runs keep its name. If it
+connects again, it is there again, as if for the first time. A coordinator from before this
+request answers `bad_request` and closes the connection.
 
 ## Old runs: `history`
 
@@ -796,7 +815,8 @@ Decide by `code`. The `message` is for people and may change.
 | `damaged_run` | the run has ended, but what was stored about it cannot be read | stays |
 | `run_ended` | `cancel` or `priority` for a run that has already ended | stays |
 | `not_waiting` | `priority` for a run that has a runner already | stays |
-| `unknown_runner` | `drain` for a runner that has never connected | stays |
+| `unknown_runner` | `drain` or `forget` for a runner that has never connected | stays |
+| `runner_in_use` | `forget` for a runner that is connected or has active runs | stays |
 | `not_copying` | `copied`: the run does not wait for this copy | stays |
 | `not_running` | `nest`: the run waits or has already ended | stays |
 | `directory_in_use` | `nest`: another run uses the directory | stays |

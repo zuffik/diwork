@@ -47,6 +47,7 @@ diwork cleanup [<days>]      delete the output of runs that is older than that (
   --dry-run                  only show how much that would be
 diwork runner list           the machines that run commands
 diwork runner drain <name>   start nothing new there, until: runner resume <name>
+diwork runner forget <name>  remove a machine that is gone or has another name now
 
 diwork coordinator install   install or update the coordinator on this machine, and start it
   --listen ADDRESS           where runners of other machines can connect. Nobody has to
@@ -111,6 +112,9 @@ enum Action {
     Drain {
         runner: String,
         on: bool,
+    },
+    Forget {
+        runner: String,
     },
     InstallCoordinator {
         listen: Option<String>,
@@ -181,6 +185,7 @@ pub fn main() -> ! {
         Action::Drain { runner, on } => {
             until_done(client::status::drain(runner, on, &client::socket()?))
         }
+        Action::Forget { runner } => until_done(client::status::forget(runner, &client::socket()?)),
         Action::InstallCoordinator { listen, force } => {
             let listen = listen.map(|address| parse_listen(&address)).transpose()?;
             until_done(service::install_coordinator(listen, force))
@@ -230,7 +235,7 @@ fn parse(args: Vec<OsString>) -> anyhow::Result<Action> {
             "diwork coordinator install [--listen <address>] [--force] or uninstall [--force]"
         }
         Some("runner") => {
-            "diwork runner list, drain <name>, resume <name>, \
+            "diwork runner list, drain <name>, resume <name>, forget <name>, \
              install [--coordinator <address>] [--force] or uninstall [--force]"
         }
         _ => return parse_run(std::iter::once(first).chain(args)),
@@ -300,6 +305,9 @@ fn parse_command(args: &[&str]) -> Option<Action> {
         ["runner", "resume", runner] => Action::Drain {
             runner: name(runner)?,
             on: false,
+        },
+        ["runner", "forget", runner] => Action::Forget {
+            runner: name(runner)?,
         },
         ["runner", "install", ref options @ ..] => {
             let (coordinator, force) = install_options(options, "--coordinator")?;

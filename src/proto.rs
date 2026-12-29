@@ -112,6 +112,11 @@ pub enum Request {
         runner: String,
         on: bool,
     },
+    /// Removes a runner that is not connected and has no runs, for example one that has
+    /// another name now. It is new when it ever connects again.
+    Forget {
+        runner: String,
+    },
     /// Deletes the output of old runs on every runner that is connected. That of a run
     /// that is active, or has just ended, is kept.
     Cleanup {
@@ -401,6 +406,9 @@ pub enum EventBody {
     RunnerDraining(RunnerEvent),
     #[serde(rename = "runner.resumed")]
     RunnerResumed(RunnerEvent),
+    /// It is not in snapshots any more.
+    #[serde(rename = "runner.forgotten")]
+    RunnerForgotten(RunnerEvent),
     #[serde(rename = "external.started")]
     ExternalStarted(ExternalEvent),
     #[serde(rename = "external.stopped")]
@@ -1029,6 +1037,7 @@ mod tests {
             (EventBody::RunnerFree(runner()), "runner.free"),
             (EventBody::RunnerDraining(runner()), "runner.draining"),
             (EventBody::RunnerResumed(runner()), "runner.resumed"),
+            (EventBody::RunnerForgotten(runner()), "runner.forgotten"),
             (EventBody::ExternalStarted(external()), "external.started"),
             (EventBody::ExternalStopped(external()), "external.stopped"),
         ] {
@@ -1153,6 +1162,9 @@ mod tests {
             Request::Drain {
                 runner: "box".into(),
                 on: true,
+            },
+            Request::Forget {
+                runner: "box".into(),
             },
             Request::RunnerHello(RunnerHello {
                 protocol: RUNNER_PROTOCOL,
