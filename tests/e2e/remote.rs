@@ -39,7 +39,7 @@ impl Far {
         std::fs::set_permissions(&ssh, PermissionsExt::from_mode(0o755)).unwrap();
         let runner = format!(
             "name = \"far\"\ncoordinator = \"{address}\"\nssh = \"me@far.example\"\n\
-             max_load_per_core = 1000.0\nslots = 8\n[env]\nDIWORK_CONFIG_DIR = \"{here}/far-config\"\n"
+             slots = 8\n[env]\nDIWORK_CONFIG_DIR = \"{here}/far-config\"\n"
         );
         std::fs::write(place.path("far-config/runner.toml"), runner).unwrap();
         let path = format!("{here}/bin:/usr/bin:/bin:/usr/sbin:/sbin");

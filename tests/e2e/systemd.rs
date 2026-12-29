@@ -128,9 +128,7 @@ impl Systemd<'_> {
             user: "me".into(),
             path: "/bin".into(),
             default_config: &|coordinator, ssh| {
-                let more = "\nmax_load_per_core = 1000.0\n";
                 default_config(coordinator, ssh, self.name, 8, &["linux"])
-                    .replace("\n#max_load_per_core = 1.5\n", more)
             },
             peers: &|| self.peers.clone(),
             online_within: Duration::from_secs(30),

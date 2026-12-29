@@ -6,7 +6,7 @@ use super::exec::{Running, hold_starts};
 use super::lifecycle::follow;
 use super::procs::{Proc, start_time};
 use super::*;
-use crate::proto::Submit;
+use crate::proto::{Pressure, Submit};
 
 /// Ends a test that hangs.
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -20,13 +20,23 @@ impl ProcSource for Procs {
 }
 
 fn machine(dir: &Path, procs: impl ProcSource + 'static) -> Arc<Machine> {
-    let config = "name = \"box\"\nslots = 8\n\
-                  [[external]]\nname = \"build\"\nprocess = [\"make\"]\nslots = 4\n";
+    machine_with(dir, "", procs, CalmHealth)
+}
+
+/// With more settings.
+fn machine_with(
+    dir: &Path,
+    more: &str,
+    procs: impl ProcSource + 'static,
+    health: impl Health + 'static,
+) -> Arc<Machine> {
+    let external = "[[external]]\nname = \"build\"\nprocess = [\"make\"]\nslots = 4\n";
+    let config = format!("name = \"box\"\nslots = 8\n{more}{external}");
     let path = dir.join("runner.toml");
     std::fs::write(&path, config).unwrap();
     let cfg = crate::config::load_runner(&path).unwrap();
     let file = RunsFile::new(dir.join("runs.json"));
-    let (procs, health) = (Box::new(procs), Box::new(CalmHealth));
+    let (procs, health) = (Box::new(procs), Box::new(health));
     Arc::new(Machine::new(
         Arc::new(cfg),
         procs,
@@ -53,6 +63,23 @@ async fn sleeping(dir: &Path, machine: &Arc<Machine>) -> (Running, watch::Receiv
     let (submit, log) = (submit(dir, "exec sleep 60"), dir.join("log"));
     let started = machine.start("r-1", submit, log, GRACE, Arc::default());
     started.await.unwrap().unwrap()
+}
+
+struct Busy;
+
+impl Health for Busy {
+    fn read(&mut self) -> (Pressure, f64) {
+        (Pressure::Normal, 100_000.0)
+    }
+}
+
+#[tokio::test]
+async fn the_load_matters_only_with_a_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    for (more, too_high) in [("", false), ("max_load_per_core = 3.0\n", true)] {
+        let machine = machine_with(dir.path(), more, Procs(Vec::new()), Busy);
+        assert_eq!(machine.look().await.load_high, too_high, "{more}");
+    }
 }
 
 #[test]

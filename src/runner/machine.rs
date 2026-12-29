@@ -48,7 +48,7 @@ struct Eyes {
     starting: bool,
     file: RunsFile,
     /// A load average above this is too high.
-    max_load: f64,
+    max_load: Option<f64>,
 }
 
 impl Machine {
@@ -68,7 +68,7 @@ impl Machine {
             runs: BTreeMap::new(),
             starting: false,
             file,
-            max_load: cfg.max_load_per_core * cores as f64,
+            max_load: cfg.max_load_per_core.map(|max| max * cores as f64),
         };
         let nothing_seen = RunnerReport {
             external: Vec::new(),
@@ -142,7 +142,7 @@ impl Machine {
             observed: observed.runs,
             run_locks: observed.run_locks,
             pressure,
-            load_high: load > eyes.max_load,
+            load_high: eyes.max_load.is_some_and(|max| load > max),
         };
         self.report.send_if_modified(|last| {
             let changed = *last != report;

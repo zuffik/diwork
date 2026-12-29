@@ -210,7 +210,7 @@ fn hello(name: &str) -> RunnerHello {
             capabilities: BTreeSet::new(),
             nice: 0,
             start_on_memory_warning: false,
-            max_load_per_core: 1.5,
+            max_load_per_core: Some(1.5),
             external: Vec::new(),
             ssh: Some("user@far.example".into()),
             work: Some("/home/user/work".into()),

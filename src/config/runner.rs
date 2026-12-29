@@ -24,7 +24,9 @@ pub struct RunnerConfig {
     pub nice: i32,
     pub env: BTreeMap<String, String>,
     pub start_on_memory_warning: bool,
-    pub max_load_per_core: f64,
+    /// Nothing new starts above this load average for each core. `None`: the load does
+    /// not matter, only the slots do.
+    pub max_load_per_core: Option<f64>,
     pub external: Vec<ExternalRule>,
     /// Executable file names of programs that never belong to a run, even if one
     /// started them. Compared exactly.
@@ -109,8 +111,7 @@ struct RunnerFile {
     env: BTreeMap<String, String>,
     #[serde(default)]
     start_on_memory_warning: bool,
-    #[serde(default = "default_max_load")]
-    max_load_per_core: f64,
+    max_load_per_core: Option<f64>,
     #[serde(default)]
     external: Vec<ExternalFile>,
     #[serde(default)]
@@ -142,10 +143,6 @@ fn unix() -> String {
 
 fn default_max_log() -> String {
     "1GB".to_string()
-}
-
-fn default_max_load() -> f64 {
-    1.5
 }
 
 /// Capability names of the machine this binary runs on.
@@ -200,7 +197,7 @@ fn validate(file: RunnerFile) -> anyhow::Result<RunnerConfig> {
     ensure!(!file.name.is_empty(), "`name` must not be empty");
     ensure!(file.slots > 0, "`slots` must be at least 1");
     ensure!(
-        file.max_load_per_core > 0.0,
+        file.max_load_per_core.is_none_or(|max| max > 0.0),
         "`max_load_per_core` must be above 0"
     );
     if let Some(ssh) = &file.ssh {
@@ -291,7 +288,7 @@ mod tests {
         assert_eq!(c.coordinator, "unix");
         assert_eq!((c.priority, c.nice), (0, 0));
         assert!(!c.start_on_memory_warning);
-        assert_eq!(c.max_load_per_core, 1.5);
+        assert_eq!(c.max_load_per_core, None);
         assert_eq!((c.setup, c.ssh), (None, None));
         assert!(c.env.is_empty() && c.shared.is_empty());
         assert_eq!(c.max_log, 1_000_000_000);
@@ -348,7 +345,7 @@ mod tests {
         assert!(c.capabilities.contains("node"));
         assert_eq!(c.setup.as_deref(), Some("true"));
         assert!(c.start_on_memory_warning);
-        assert_eq!(c.max_load_per_core, 2.0);
+        assert_eq!(c.max_load_per_core, Some(2.0));
         assert_eq!(c.ssh.as_deref(), Some("user@host.example"));
         assert_eq!(c.env["A"], "1");
         assert_eq!(c.shared, ["cache-server"]);

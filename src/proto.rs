@@ -650,7 +650,8 @@ pub struct RunnerPublic {
     pub capabilities: BTreeSet<String>,
     pub nice: i32,
     pub start_on_memory_warning: bool,
-    pub max_load_per_core: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_load_per_core: Option<f64>,
     pub external: Vec<ExternalRule>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ssh: Option<String>,
@@ -770,7 +771,7 @@ mod tests {
             nice: 10,
             env: BTreeMap::from([("TOKEN".into(), SECRET.into())]),
             start_on_memory_warning: false,
-            max_load_per_core: 1.5,
+            max_load_per_core: Some(1.5),
             external: Vec::new(),
             shared: Vec::new(),
             max_log: 1_000_000_000,

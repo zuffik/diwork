@@ -94,7 +94,7 @@ slots = 8
 capabilities = ["xcode", "node"]
 nice = 5
 start_on_memory_warning = false
-max_load_per_core = 1.5
+max_load_per_core = 3.0
 setup = 'export PATH="/opt/example/bin:$PATH"'
 max_log = "1GB"
 coordinator = "unix"
@@ -118,7 +118,7 @@ block_from = 4
 | `capabilities` | list of strings | `[]` | What a task can ask for with `needs`. Any names you like. The system (`macos`) and the processor (`arm64`, `x86_64`) are always added |
 | `nice` | whole number | `0` | How much commands give way to other programs, up to 20. A negative value has no effect without the right to it |
 | `start_on_memory_warning` | true or false | `false` | Whether to start something new while the system reports that memory is getting low. When it is critically low, nothing starts in any case |
-| `max_load_per_core` | number above 0 | `1.5` | Nothing new starts while the load average of the last minute, divided by the number of cores, is above this |
+| `max_load_per_core` | number above 0 | none | Nothing new starts while the load average of the last minute, divided by the number of cores, is above this. Without it the load does not matter, only the slots do. The load average also counts what waits, so it can be high while the processor is nearly idle, above all on a Mac |
 | `setup` | string | none | Shell code for `bash`, run before every command in the same shell. If it fails, the command runs all the same |
 | `env` | table of strings | empty | Variables for every command. They win over those of whoever starts it |
 | `external` | list of tables | empty | [Programs outside of diwork](#programs-outside-of-diwork) |

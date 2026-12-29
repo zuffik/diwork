@@ -41,8 +41,9 @@ capabilities = {capabilities}
 # Whether to start something new while the system reports that memory is getting low.
 #start_on_memory_warning = false
 
-# Nothing new starts while the load is higher than this for each core.
-#max_load_per_core = 1.5
+# Only the slots decide how much runs at once. With this, nothing new starts either while
+# the load average of the last minute is higher than this for each core.
+#max_load_per_core = 3.0
 
 # Where the coordinator is, as chosen when this was installed: "unix" for this machine,
 # or the address of another one.
@@ -174,7 +175,10 @@ mod tests {
             (all.coordinator.as_str(), all.max_log),
             ("unix", plain.max_log)
         );
-        assert_eq!(all.max_load_per_core, plain.max_load_per_core);
+        assert_eq!(
+            (all.max_load_per_core, plain.max_load_per_core),
+            (Some(3.0), None)
+        );
         assert_eq!(all.start_on_memory_warning, plain.start_on_memory_warning);
     }
 }

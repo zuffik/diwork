@@ -187,8 +187,8 @@ kind = "test"
 - There is one run at a time in a directory.
 - Runs that need the same lock never run at the same time. A program that you start without
   diwork can hold a lock too, for example so that there is only one emulator on the machine.
-- Nothing new starts while the system reports that memory is low, or while the load is above
-  1.5 for each core.
+- Nothing new starts while the system reports that memory is low. The load does not matter,
+  unless you set a limit for it: the slots decide.
 - What already runs is never paused. A run is ended after its time limit, 60 minutes by
   default.
 - `--force` starts a run without regard to slots, memory, load and what other programs take. It

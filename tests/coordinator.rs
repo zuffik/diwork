@@ -235,7 +235,7 @@ fn config(name: &str, slots: u32) -> RunnerPublic {
         capabilities: BTreeSet::new(),
         nice: 0,
         start_on_memory_warning: false,
-        max_load_per_core: 1.5,
+        max_load_per_core: Some(1.5),
         external: Vec::new(),
         ssh: None,
         work: None,

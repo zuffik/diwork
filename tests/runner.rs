@@ -455,7 +455,7 @@ fn config() -> RunnerConfig {
         nice: 0,
         env: BTreeMap::new(),
         start_on_memory_warning: false,
-        max_load_per_core: 1.5,
+        max_load_per_core: Some(1.5),
         external: vec![rule("editor", "Editor", Some(4))],
         shared: Vec::new(),
         max_log: 1_000_000_000,
